@@ -910,7 +910,8 @@ proc setRawInputMode(): bool =
     if tcGetAttr(fd, addr savedOrigTerm) != 0:
       return false
     var raw = savedOrigTerm
-    raw.c_lflag = raw.c_lflag and not Cflag(ICANON or ECHO or ISIG)
+    # Extended line discipline can consume Ctrl+O as VDISCARD.
+    raw.c_lflag = raw.c_lflag and not Cflag(ICANON or ECHO or ISIG or IEXTEN)
     raw.c_iflag = raw.c_iflag and not Cflag(IXON or ICRNL)
     raw.c_cc[VMIN] = 1.char
     raw.c_cc[VTIME] = 0.char

@@ -47,6 +47,7 @@ proc buildSystemPrompt*(input: PromptBuildInput): string =
               seenRules.incl(trimmed)
               ruleLines.add("- " & trimmed)
 
+      ruleLines.add("- Batch independent read-only tool calls (read, grep, find, ls) in parallel in a single turn.")
       ruleLines.add("- Be concise and direct in your responses.")
       ruleLines.add("- Show file paths clearly when reading or modifying files.")
 

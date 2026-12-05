@@ -1,7 +1,7 @@
 # Comprehensive unit & E2E tests for TUI width/wrapping, InputEditor, Markdown/Syntax renderer, Gemini SSE, Prompt Templates, Fuzzy Edit, Session Tree/Export, and `--mode rpc`.
 
 import std/[json, options, os, osproc, sequtils, streams, strutils, tables, unittest]
-import ../src/ni/[amber_theme, types, config, trust, provider, tools, skills, mcp, session, agent, terminal_io, keybindings, editor, markdown, viewport, tui, session_ops, rewind, workspace_diff]
+import ../src/ni/[amber_theme, types, config, trust, provider, tools, skills, mcp, session, agent, terminal_io, keybindings, editor, markdown, viewport, tui, session_ops, rewind, workspace_diff, prompt]
 
 proc readRpcOutput(stream: Stream): string =
   ## Windows pipes can return a short read between two JSONL responses.
@@ -346,20 +346,23 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
     check fitScreenRow("\x1b]8;;bad\xC2\x9Ctitle\x07link", 20) == "link"
     check visibleWidth(fitScreenRow("\x1b[31m中文", 3)) == 2
 
-  test "Tool completions update the matching header in place":
+  test "Tool completions use their own arguments and keep errors visible":
     let t = newTranscript()
     let vp = DockViewport(transcript: t, fullScreen: true, suspended: true)
     let emit = makeInteractiveEventPrinter(false, vp)
     emit(AgentEvent(kind: aekToolStart, toolCallId: "a", toolName: "edit", toolArgs: %*{"path": "a.nim"}))
     emit(AgentEvent(kind: aekToolStart, toolCallId: "b", toolName: "read", toolArgs: %*{"path": "b.nim"}))
-    check stripAnsi(t.lines[0]) == "  · Edit · a.nim"
+    check t.lines.len == 0
     emit(AgentEvent(kind: aekToolEnd, endToolCallId: "b", endToolName: "read",
       toolOutput: ToolOutput(isError: true, content: @[textBlock("Missing file")])))
     emit(AgentEvent(kind: aekToolEnd, endToolCallId: "a", endToolName: "edit",
       toolOutput: ToolOutput(diff: "--- a/a.nim\n+++ b/a.nim\n@@ -1 +1,2 @@\n-old\n+new\n+line")))
-    check stripAnsi(t.lines[0]) == "  ✓ Edit · a.nim +2 −1"
+    check stripAnsi(t.lines[0]) == "  ✗ Explored 1 file (b.nim) failed"
     check stripAnsi(t.lines[1]) == "  ✗ Read · b.nim"
     check stripAnsi(t.lines[2]).strip() == "Missing file"
+    check "Edited 1 file (a.nim)" in stripAnsi(t.lines[3])
+    check t.toggleCollapsibleBlock()
+    check stripAnsi(t.lines[4]) == "  ✓ Edit · a.nim +2 −1"
 
   test "Submitted user rows fill the current width and preserve literal prompt symbols":
     let prevColors = colorsActive()
@@ -1281,3 +1284,24 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     let revPolicy = newSecurityPolicy(getTempDir(), getTempDir(), smBalanced)
     expect ValueError:
       discard readReviewDiff(getTempDir(), revPolicy, "--output=/tmp/evil")
+
+  test "Prompt guidance and display of redundant cd prefixes":
+    let reg = newToolRegistry(@["read", "write", "edit", "bash", "grep", "find", "ls"], includePowerShell = false)
+    let sysPrompt = buildSystemPrompt(PromptBuildInput(
+      cwd: "/tmp/demo-repo",
+      toolRegistry: reg
+    ))
+    check "Batch independent read-only tool calls" in sysPrompt
+    check "omit redundant 'cd <cwd> && ' prefixes" in sysPrompt
+    check "Use grep instead of shell grep/rg" in sysPrompt
+    check "read whole files or generous line ranges" in sysPrompt
+
+    let cwd = "/Users/zhimoe/code/ni-agent"
+    check stripLeadingCwdCd("cd /Users/zhimoe/code/ni-agent && git status", cwd) == "git status"
+    check stripLeadingCwdCd("cd \"/Users/zhimoe/code/ni-agent/\" && git log -5", cwd) == "git log -5"
+    check stripLeadingCwdCd("cd '/Users/zhimoe/code/ni-agent'; ls -la", cwd) == "ls -la"
+    check stripLeadingCwdCd("cd /Users/zhimoe/other && ls", cwd) == "cd /Users/zhimoe/other && ls"
+    check summarizeToolArgs("bash", %*{"command": "cd /Users/zhimoe/code/ni-agent && git log --oneline -5"}, cwd) ==
+      "git log --oneline -5"
+
+    check summarizeToolArgs("bash", %*{"command": "printf 'one\ntwo'"}, cwd) == "printf 'one\ntwo'"

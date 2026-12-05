@@ -120,21 +120,45 @@ proc addCollapsibleBlock*(t: Transcript, id: string, collapsedLines, expandedLin
   ## Append a collapsible block (starting collapsed) into the current segment.
   if collapsedLines.len == 0:
     return
-  let seg = t.segments.high
-  let startAt = t.lines.len
+  let start = t.prunedLines + t.lines.len
   t.addLines(collapsedLines)
-  if startAt < t.lines.len:
+  let startAt = start - t.prunedLines
+  if startAt >= 0:
     t.collapsibleBlocks.add(CollapsibleBlock(
       id: id,
       startLine: startAt,
       currentLen: collapsedLines.len,
-      segIdx: seg,
+      segIdx: t.currentSegment(),
       collapsedLines: collapsedLines,
       expandedLines: expandedLines,
       expanded: false
     ))
     if t.collapsibleBlocks.len > MaxCollapsibleBlocks:
       t.collapsibleBlocks.delete(0)
+
+proc updateLastCollapsibleBlock*(t: Transcript, id: string, collapsedLines, expandedLines: seq[string]): bool =
+  ## Update an activity at the transcript tail without copying preceding history.
+  if t.collapsibleBlocks.len == 0:
+    return false
+  let index = t.collapsibleBlocks.high
+  let blk = t.collapsibleBlocks[index]
+  if blk.id != id or blk.startLine + blk.currentLen != t.lines.len or
+      blk.segIdx != t.currentSegment():
+    return false
+  let replacement = if blk.expanded: expandedLines else: collapsedLines
+  let delta = replacement.len - blk.currentLen
+  t.lines.setLen(blk.startLine)
+  t.lineSeg.setLen(blk.startLine)
+  for line in replacement:
+    t.lines.add(line)
+    t.lineSeg.add(blk.segIdx)
+  t.collapsibleBlocks[index].currentLen = replacement.len
+  t.collapsibleBlocks[index].collapsedLines = collapsedLines
+  t.collapsibleBlocks[index].expandedLines = expandedLines
+  if t.scrollUp > 0:
+    t.scrollUp = max(0, t.scrollUp + delta)
+  t.pruneOldLines()
+  true
 
 proc toggleCollapsibleBlock*(t: Transcript, idx = -1, setExpanded = none(bool)): bool =
   ## Toggle or set expansion state of a stored collapsible block (-1 = latest).

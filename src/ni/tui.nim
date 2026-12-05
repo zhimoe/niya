@@ -16,6 +16,7 @@ type
     workingPhase: string
     workingDetail: string
     workingStarted: MonoTime
+    thoughtStarted: MonoTime
     drawnWorkingTick: int64
     contextRevision: tuple[session: SessionManager, leafId: string, config: ConfigBundle, window: int]
     contextPct: int
@@ -126,7 +127,7 @@ proc buildSlashCommandDefs*(rt: AgentRuntime): seq[SlashCommandDef] =
     SlashCommandDef(name: "diff", description: "Show staged, unstaged, and untracked workspace changes", source: "builtin"),
     SlashCommandDef(name: "plan", argumentHint: "[task|approve|off]", description: "Toggle read-only Plan Mode or draft & approve an execution plan", source: "builtin"),
     SlashCommandDef(name: "review", argumentHint: "[base-ref]", description: "Run read-only code review on current diff or base ref", source: "builtin"),
-    SlashCommandDef(name: "expand", argumentHint: "[last|all|collapse]", description: "Expand or collapse truncated tool outputs (or press Ctrl+O)", source: "builtin"),
+    SlashCommandDef(name: "expand", argumentHint: "[last|all|collapse]", description: "Expand or collapse transcript details (or press Ctrl+O)", source: "builtin"),
     SlashCommandDef(name: "paste", argumentHint: "[clear]", description: "Attach PNG image from OS clipboard (or press Ctrl+V)", source: "builtin"),
     SlashCommandDef(name: "search", argumentHint: "[query]", description: "Search the full active conversation", source: "builtin"),
     SlashCommandDef(name: "new", description: "Start a brand-new session", source: "builtin"),
@@ -243,17 +244,45 @@ const FrameIntervalMs = 17
 
 const ThinkingFrameMs = 100
 
+proc oneLine(text: string): string =
+  fitScreenRow(strutils.splitWhitespace(stripAnsi(text)).join(" "), high(int))
+
+proc thoughtPreview(text: string): string =
+  # Limit the text examined on every stream delta. The full text is kept for expansion.
+  let start = utf8BoundaryBefore(text, max(0, text.len - 512))
+  oneLine(text[start .. ^1])
+
+proc thoughtCaption(preview: string, width: int, elapsedMs = -1'i64, mark = "○"): string =
+  var label = mark & " Thought"
+  if elapsedMs >= 60_000:
+    label.add(" for " & $(elapsedMs div 60_000) & "m " & $(elapsedMs div 1000 mod 60) & "s")
+  elif elapsedMs >= 0:
+    label.add(" for " & $(elapsedMs div 1000) & "." & $(elapsedMs div 100 mod 10) & "s")
+  result = styleBrand(label)
+  let room = width - visibleWidth(label) - 3
+  if room > 0 and preview.len > 0:
+    let cols = visibleWidth(preview)
+    let detail = if cols > room:
+      truncateVisible("…" & selectScreenCells(preview, cols - room + 1, cols), room, ellipsis = "")
+    else: preview
+    result.add(styleMuted(" (" & detail & ")"))
+
 proc workingTick(vp: DockViewport): int64 =
   if vp.workingPhase.len == 0: return 0
+  if vp.workingPhase == "Thought":
+    return (getMonoTime() - vp.thoughtStarted).inMilliseconds div ThinkingFrameMs
   let elapsed = getMonoTime() - vp.workingStarted
   if vp.workingPhase == "Thinking": elapsed.inMilliseconds div ThinkingFrameMs
   else: elapsed.inSeconds
 
-proc formatWorkingStatus(vp: DockViewport, tick: int64): string =
+proc formatWorkingStatus(vp: DockViewport, tick: int64, width: int): string =
   if vp.workingPhase.len == 0:
     return ""
   if vp.workingPhase == "Interrupting":
     return styleWarning("Interrupting…")
+  if vp.workingPhase == "Thought":
+    return thoughtCaption(vp.workingDetail, width, tick * ThinkingFrameMs,
+      ThinkingFrames[tick mod ThinkingFrames.len])
   let thinking = vp.workingPhase == "Thinking"
   let seconds = if thinking: tick * ThinkingFrameMs div 1000 else: tick
   let mark = if thinking: ThinkingFrames[tick mod ThinkingFrames.len] else: "·"
@@ -274,7 +303,8 @@ proc paintScreen(vp: DockViewport) =
   let snap = rt.statusSnapshot()
   vp.contextPct = snap.contextPct
   let tick = vp.workingTick()
-  var status = buildEditorStatus(rt, vp.gitBranch, vp.formatWorkingStatus(tick), snap.contextPct, vp.pendingImages.len)
+  var status = buildEditorStatus(rt, vp.gitBranch, vp.formatWorkingStatus(tick, min(cols - 1, 300) - 2),
+    snap.contextPct, vp.pendingImages.len)
   status.queuedMessages.add(vp.queuedShellCommands)
   var caret: EditorCaret
   var frame = vp.transcript.composeScreen(vp.ed, status, cols, rows, addr caret)
@@ -378,6 +408,9 @@ proc pollDockKey(vp: DockViewport, timeoutMs: int): Option[KeyEvent] =
     result = pollRawKeyNonBlocking(timeoutMs)
 
 proc handleDockKey(vp: DockViewport, ev: KeyEvent): Option[EditorOutcome] =
+  if ev.kind == kkCtrlO and vp.isDockedActive() and not vp.ed.searchingHistory():
+    discard vp.transcript.toggleCollapsibleBlock()
+    return none(EditorOutcome)
   if ev.kind in {kkMousePress, kkMouseDrag, kkMouseRelease, kkMouseOther}:
     if vp.isDockedActive() and vp.drawnFrame.len > 0:
       let point: ScreenPoint = (clamp(ev.mouse.row, 0, vp.drawnFrame.high),
@@ -472,15 +505,63 @@ proc beginUserTurn*(vp: DockViewport, displayText: string, cols: int) =
 
 # Diff & tool call formatting
 
-proc summarizeToolArgs(name: string, args: JsonNode): string =
+proc normalizeSlashPath(p: string): string =
+  result = p.replace('\\', '/').strip()
+  while result.len > 1 and result.endsWith('/'):
+    result.setLen(result.len - 1)
+
+proc stripLeadingCwdCd*(cmd, cwd: string): string =
+  ## Strip redundant leading `cd <cwd> && ` or `cd <cwd>; ` prefixes from shell commands.
+  let trimmed = cmd.strip()
+  if trimmed.len == 0 or cwd.len == 0:
+    return trimmed
+  if not trimmed.startsWith("cd "):
+    return trimmed
+  var i = 3
+  while i < trimmed.len and trimmed[i] in {' ', '\t'}:
+    inc i
+  if i >= trimmed.len:
+    return trimmed
+  var target = ""
+  if trimmed[i] in {'"', '\''}:
+    let q = trimmed[i]
+    inc i
+    let start = i
+    while i < trimmed.len and trimmed[i] != q:
+      inc i
+    if i >= trimmed.len:
+      return trimmed
+    target = trimmed[start ..< i]
+    inc i
+  else:
+    let start = i
+    while i < trimmed.len and trimmed[i] notin {' ', '\t', ';', '&'}:
+      inc i
+    target = trimmed[start ..< i]
+  let normTarget = normalizeSlashPath(target)
+  let normCwd = normalizeSlashPath(cwd)
+  if normTarget != normCwd and normTarget != ".":
+    return trimmed
+  while i < trimmed.len and trimmed[i] in {' ', '\t'}:
+    inc i
+  if i + 1 < trimmed.len and trimmed[i] == '&' and trimmed[i + 1] == '&':
+    i += 2
+  elif i < trimmed.len and trimmed[i] == ';':
+    inc i
+  else:
+    return trimmed
+  while i < trimmed.len and trimmed[i] in {' ', '\t'}:
+    inc i
+  if i < trimmed.len: trimmed[i .. ^1] else: trimmed
+
+proc summarizeToolArgs*(name: string, args: JsonNode, cwd = ""): string =
   if args.isNil or args.kind != JObject:
     return ""
   case name
   of "read", "write", "edit":
     args{"path"}.getStr("")
   of "bash", "powershell":
-    let c = args{"command"}.getStr("").strip().replace("\n", " ")
-    if c.len > 72: c[0 ..< utf8BoundaryBefore(c, 69)] & "..." else: c
+    stripLeadingCwdCd(args{"command"}.getStr(""), cwd)
   of "grep", "find":
     args{"pattern"}.getStr("") & (if args.hasKey("path"): " in " & args{"path"}.getStr("") else: "")
   of "ls":
@@ -517,23 +598,6 @@ proc toolResultCaption(caption: string, isError: bool, diff: string): string =
     elif inHunk and line.startsWith("-"): inc removed
   if added > 0: result.add(" " & styleSuccess("+" & $added))
   if removed > 0: result.add(" " & styleError("−" & $removed))
-
-type PendingToolRows = Table[string, tuple[row: int, caption: string]]
-
-proc addToolRow(t: Transcript, pending: var PendingToolRows, id, name, args: string) =
-  let caption = toolCaption(name, args)
-  pending[id] = (t.prunedLines + t.lines.len, caption)
-  t.addLines(["  " & styleMuted("· ") & caption])
-
-proc finishToolRow(t: Transcript, pending: var PendingToolRows, id, name: string, isError: bool, diff: string) =
-  var call: tuple[row: int, caption: string]
-  if pending.pop(id, call):
-    let idx = call.row - t.prunedLines
-    if idx >= 0 and idx < t.lines.len:
-      t.lines[idx] = "  " & toolResultCaption(call.caption, isError, diff)
-  else:
-    # A resumed or imported branch can contain an unmatched tool result.
-    t.addLines(["  " & toolResultCaption(toolCaption(name, ""), isError, diff)])
 
 proc formatColoredDiffLines*(diff: string, width = 0): seq[string] =
   ## Format unified diff lines with colored +/- styling.
@@ -591,12 +655,143 @@ proc renderThinkingLines(text: string, cols: int): seq[string] =
   for line in text.strip().splitLines():
     result.add(wrapAnsiText(styleMuted(line), max(28, cols - 4), firstIndent = "  ", contIndent = "  "))
 
+proc addThought(t: Transcript, text: string, cols: int, elapsedMs = -1'i64, entryId = "") =
+  let segment = t.beginSegment(segThinking, entryId = entryId)
+  let caption = "  " & thoughtCaption(thoughtPreview(text), cols - 3, elapsedMs)
+  t.addCollapsibleBlock("thought:" & $(t.prunedSegments + segment), @[caption],
+    @[caption] & renderThinkingLines(text, cols))
+
+type
+  ToolActivityKind = enum
+    activityOther, activityExplore, activityCommand, activityEdit
+  ToolDisplay = object
+    name, args: string
+  ToolActivityGroup = object
+    kind: ToolActivityKind
+    id: string
+    calls: seq[ToolDisplay]
+    details: seq[string]
+
+proc activityKind(name: string): ToolActivityKind =
+  case name
+  of "read", "grep", "find", "ls": activityExplore
+  of "bash", "powershell": activityCommand
+  of "edit", "write": activityEdit
+  else: activityOther
+
+proc runningToolLabel(name: string): string =
+  case activityKind(name)
+  of activityCommand: "Running command…"
+  of activityExplore: "Exploring…"
+  of activityEdit: "Editing files…"
+  of activityOther: "Running " & oneLine(name)
+
+proc counted(count: int, singular, plural: string): string =
+  $count & " " & (if count == 1: singular else: plural)
+
+proc activitySummary(kind: ToolActivityKind, calls: openArray[ToolDisplay], isError = false): string =
+  var parts, previews: seq[string]
+  var files = initHashSet[string]()
+  var searches, listings, unknownFiles = 0
+  for call in calls:
+    case call.name
+    of "grep", "find": inc searches
+    of "ls": inc listings
+    of "read", "edit", "write":
+      if call.args.len == 0:
+        inc unknownFiles
+      elif not files.containsOrIncl(call.args) and previews.len < 2:
+        previews.add(oneLine(lastPathPart(call.args.replace('\\', '/'))))
+    of "bash", "powershell":
+      if call.args.len > 0 and previews.len < 2:
+        previews.add(truncateVisible(oneLine(call.args), if calls.len == 1: 44 else: 24))
+    else: discard
+  let label = case kind
+    of activityExplore: "Explored"
+    of activityCommand: "Ran"
+    of activityEdit: "Edited"
+    of activityOther: ""
+  let fileCount = files.len + unknownFiles
+  if fileCount > 0: parts.add(counted(fileCount, "file", "files"))
+  if searches > 0: parts.add(counted(searches, "search", "searches"))
+  if listings > 0: parts.add(counted(listings, "listing", "listings"))
+  if kind == activityCommand and (calls.len > 1 or previews.len == 0):
+    parts.add(counted(calls.len, "command", "commands"))
+  result = "  " & (if isError: styleError("✗") else: styleTool("●")) & " " & styleTool(label)
+  if parts.len > 0: result.add(" " & parts.join(", "))
+  if previews.len > 0: result.add(styleMuted(" (" & previews.join(", ") & ")"))
+  if isError: result.add(" " & styleError("failed"))
+
+proc appendOutputLines(lines: var seq[string], output: string, cols: int, isError: bool) =
+  const MaxOutputLines = 40
+  let text = stripAnsi(output).strip(leading = false, chars = {'\r', '\n'})
+  if text.len == 0: return
+  let rows = text.splitLines()
+  for i in 0 ..< min(rows.len, MaxOutputLines):
+    let line = fitScreenRow(rows[i], max(2, cols - 5))
+    lines.add("    " & (if isError: styleError(line) else: styleMuted(line)))
+  if rows.len > MaxOutputLines:
+    lines.add("    " & styleMuted("… (" & $(rows.len - MaxOutputLines) & " more lines)"))
+
+proc addToolActivity(t: Transcript, group: var ToolActivityGroup, id, entryId: string,
+                     call: ToolDisplay, output: ToolOutput, cols: int, expandable: bool) =
+  let kind = activityKind(call.name)
+  let blockId = "tool:" & id
+  let detail = oneLine(call.args)
+  let caption = "  " & toolResultCaption(toolCaption(oneLine(call.name), detail), output.isError, output.diff)
+  var details: seq[string]
+  if output.isError or (expandable and kind == activityCommand):
+    details.appendOutputLines(collectText(output.content), cols, output.isError)
+  if not output.isError:
+    details.add(formatColoredDiffLines(output.diff, max(8, cols - 1)))
+    for line in subagentResultSummary(call.name, output):
+      details.add(styleMuted("    " & oneLine(line)))
+    if output.activatedTools.len > 0:
+      details.add("    " & styleSuccess("+ Activated tools: ") & oneLine(output.activatedTools.join(", ")))
+
+  if not expandable or kind == activityOther or output.isError:
+    group = ToolActivityGroup()
+    discard t.beginSegment(segTool, call.name, entryId)
+    let heading = if kind == activityOther: caption else: activitySummary(kind, [call], output.isError)
+    let body = if kind == activityOther: details else: @[caption] & details
+    if expandable and body.len > 4:
+      t.addCollapsibleBlock(blockId, @[heading] & body[0 ..< 4] &
+        @["    " & styleMuted("… (Ctrl+O to expand)")], @[heading] & body)
+    else:
+      t.addLines(@[if expandable: heading else: caption])
+      t.addLines(if expandable: body else: details)
+    return
+
+  var itemLines = @[caption]
+  if kind == activityCommand and (call.args.contains('\n') or visibleWidth(detail) > cols - 14):
+    itemLines = @[]
+    for line in stripAnsi(call.args).splitLines():
+      itemLines.add(wrapAnsiText(styleMuted(fitScreenRow(line, high(int))), max(8, cols - 1),
+        firstIndent = "    ", contIndent = "    "))
+  itemLines.add(details)
+
+  if group.kind == kind:
+    group.calls.add(call)
+    group.details.add(itemLines)
+    let heading = activitySummary(kind, group.calls)
+    if t.updateLastCollapsibleBlock(group.id, @[heading & styleHint(" (Ctrl+O to expand)")],
+        @[heading & styleHint(" (Ctrl+O to collapse)")] & group.details):
+      return
+
+  group = ToolActivityGroup(kind: kind, id: blockId, calls: @[call], details: itemLines)
+  discard t.beginSegment(segTool, call.name, entryId)
+  let heading = activitySummary(kind, group.calls)
+  t.addCollapsibleBlock(blockId, @[heading & styleHint(" (Ctrl+O to expand)")],
+    @[heading & styleHint(" (Ctrl+O to collapse)")] & itemLines)
+
 proc restoreTranscript(vp: DockViewport, banner: openArray[string] = []) =
   let (cols, _) = terminalSize()
   vp.transcript = newTranscript()
   vp.activeTailLines.setLen(0)
   vp.transcript.addLines(banner)
-  var pending: PendingToolRows
+  var pending: OrderedTable[string, ToolDisplay]
+  var group: ToolActivityGroup
+  let cwd = vp.rt.cfg.cwd
   for entry in vp.rt.session.activeBranchEntries():
     if entry.kind == sekCompaction:
       discard vp.transcript.beginSegment(segNotice, "Context compacted", entry.id)
@@ -611,39 +806,31 @@ proc restoreTranscript(vp: DockViewport, banner: openArray[string] = []) =
       vp.transcript.addLines(renderUserPromptBlock(text, cols))
     of mrAssistant:
       let thinking = stripAnsi(collectThinking(msg.assistantBlocks))
-      if thinking.len > 0 and not vp.rt.cfg.settings.hideThinkingBlock:
-        discard vp.transcript.beginSegment(segThinking, entryId = entry.id)
-        vp.transcript.addLines(renderThinkingLines(thinking, cols) & @[""])
+      if thinking.strip().len > 0 and not vp.rt.cfg.settings.hideThinkingBlock:
+        if vp.fullScreen:
+          vp.transcript.addThought(thinking, cols, entryId = entry.id)
+        else:
+          discard vp.transcript.beginSegment(segThinking, entryId = entry.id)
+          vp.transcript.addLines(renderThinkingLines(thinking, cols) & @[""])
       let text = stripAnsi(collectText(msg.assistantBlocks))
       if text.len > 0:
         discard vp.transcript.beginSegment(segAssistant, msg.model, entry.id)
         vp.transcript.addLines(indentLines(renderMarkdown(text, max(20, cols - 4))) & @[""])
       for call in collectToolCalls(msg.assistantBlocks):
-        discard vp.transcript.beginSegment(segTool, call.name, entry.id)
-        let args = stripAnsi(summarizeToolArgs(call.name, call.arguments))
-        vp.transcript.addToolRow(pending, call.id, call.name, args)
+        pending[call.id] = ToolDisplay(name: call.name, args: summarizeToolArgs(call.name, call.arguments, cwd))
       if msg.errorMessage.len > 0:
         discard vp.transcript.beginSegment(segNotice, entryId = entry.id)
         vp.transcript.addLines(@[styleError("  ✗ " & stripAnsi(msg.errorMessage))])
     of mrToolResult:
-      if not pending.hasKey(msg.toolCallId):
-        discard vp.transcript.beginSegment(segTool, msg.toolName, entry.id)
-      vp.transcript.finishToolRow(pending, msg.toolCallId, msg.toolName, msg.isError, msg.diff)
-      if msg.isError:
-        let output = stripAnsi(collectText(msg.resultBlocks)).splitLines()
-        if output.len > 0:
-          discard vp.transcript.beginSegment(segTool, msg.toolName, entry.id)
-          vp.transcript.addLines(@["    " & styleError(output[0])])
-      elif msg.diff.len > 0:
-        discard vp.transcript.beginSegment(segTool, msg.toolName, entry.id)
-        vp.transcript.addLines(formatColoredDiffLines(stripAnsi(msg.diff)))
-      else:
-        let states = subagentResultSummary(msg.toolName, ToolOutput(content: msg.resultBlocks))
-        if states.len > 0:
-          discard vp.transcript.beginSegment(segTool, msg.toolName, entry.id)
-          for state in states: vp.transcript.addLines([styleMuted("    " & state)])
+      let call = pending.getOrDefault(msg.toolCallId, ToolDisplay(name: msg.toolName))
+      pending.del(msg.toolCallId)
+      vp.transcript.addToolActivity(group, msg.toolCallId, entry.id, call,
+        ToolOutput(content: msg.resultBlocks, isError: msg.isError, diff: msg.diff), cols, vp.fullScreen)
     of mrSystem:
       discard
+  for call in pending.values:
+    discard vp.transcript.beginSegment(segTool, call.name)
+    vp.transcript.addLines(["  " & styleMuted("· ") & toolCaption(oneLine(call.name), oneLine(call.args))])
   if vp.fullScreen: vp.redrawDock()
   else: vp.redrawDock(vp.transcript.lines)
 
@@ -793,7 +980,7 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
         else: discard
       of aekToolStart:
         if inText: mdStream.finishStream(); inText = false
-        let argSummary = summarizeToolArgs(ev.toolName, ev.toolArgs)
+        let argSummary = oneLine(summarizeToolArgs(ev.toolName, ev.toolArgs))
         if inThinking:
           stdout.writeLine("")
           inThinking = false
@@ -801,7 +988,8 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
       of aekToolEnd:
         stdout.writeLine(toolResultCaption(toolCaption(ev.endToolName, ""), ev.toolOutput.isError, ev.toolOutput.diff))
         if ev.toolOutput.isError:
-          stdout.writeLine("  " & styleError(collectText(ev.toolOutput.content).splitLines()[0]))
+          let lines = collectText(ev.toolOutput.content).splitLines()
+          if lines.len > 0: stdout.writeLine("  " & styleError(lines[0]))
         elif ev.toolOutput.diff.len > 0:
           renderColoredDiff(ev.toolOutput.diff)
         for line in subagentResultSummary(ev.endToolName, ev.toolOutput):
@@ -818,17 +1006,18 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
   # Docked TUI streaming printer: streams rendered Markdown & tool calls above the fixed bottom input bar
   var thinkingBuf = ""
   var inText = false
-  var pending: PendingToolRows
+  var pending: Table[string, ToolDisplay]
+  var group: ToolActivityGroup
   var firstTurnSegment = 0
   var mdStream = newStreamMarkdownRenderer()
 
-  proc flushThinkingAboveDock() =
-    if thinkingBuf.strip().len > 0 and not hideThinking:
-      let (cols, _) = terminalSize()
-      vp.activeTailLines.setLen(0)
-      discard vp.transcript.beginSegment(segThinking)
-      vp.redrawDock(renderThinkingLines(thinkingBuf, cols) & @[""])
-    thinkingBuf = ""
+  proc flushThinkingAboveDock(cols: int) =
+    if thinkingBuf.len == 0: return
+    let text = stripAnsi(thinkingBuf)
+    thinkingBuf.setLen(0)
+    if text.strip().len == 0: return
+    let elapsedMs = (getMonoTime() - vp.thoughtStarted).inMilliseconds
+    vp.transcript.addThought(text, cols, elapsedMs)
 
   proc flushTextAboveDock() =
     if inText:
@@ -862,6 +1051,7 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
     of aekTurnStart:
       firstTurnSegment = vp.transcript.prunedSegments + vp.transcript.segments.len
       thinkingBuf = ""
+      vp.thoughtStarted = getMonoTime()
       inText = false
       mdStream = newStreamMarkdownRenderer(max(28, cols - 4))
       vp.setWorkingStatus("Thinking")
@@ -872,17 +1062,17 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
       case sev.kind
       of sekThinkingDelta:
         if not hideThinking:
+          if inText:
+            flushTextAboveDock()
+            vp.thoughtStarted = getMonoTime()
           thinkingBuf.add(sev.thinkingDelta)
-          let tailWrapped = renderThinkingLines(thinkingBuf, cols)
-          if tailWrapped.len > maxErasable:
-            vp.activeTailLines = tailWrapped[tailWrapped.len - maxErasable .. ^1]
-          else:
-            vp.activeTailLines = tailWrapped
+          let preview = thoughtPreview(thinkingBuf)
+          if preview.len > 0:
+            vp.setWorkingStatus("Thought", preview)
           vp.redrawDock()
 
       of sekTextDelta:
-        if thinkingBuf.len > 0:
-          flushThinkingAboveDock()
+        flushThinkingAboveDock(cols)
         if not inText:
           discard vp.transcript.beginSegment(segAssistant, vp.rt.currentModel.id)
         inText = true
@@ -893,22 +1083,23 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
         vp.redrawDock(indentLines(committed, "  "))
 
       of sekToolCallStart:
-        if thinkingBuf.len > 0:
-          flushThinkingAboveDock()
+        flushThinkingAboveDock(cols)
         if inText:
           flushTextAboveDock()
         vp.setWorkingStatus("Preparing tool", sev.callName)
         vp.redrawDock()
 
       of sekError:
-        thinkingBuf = ""
+        flushThinkingAboveDock(cols)
         if inText:
           flushTextAboveDock()
+        vp.setWorkingStatus()
         vp.activeTailLines.setLen(0)
         discard vp.transcript.beginSegment(segNotice)
         vp.redrawDock(@["  " & styleError("✗ " & sev.errorMsg), ""])
 
       of sekRetryStart:
+        flushThinkingAboveDock(cols)
         if inText:
           flushTextAboveDock()
         vp.activeTailLines.setLen(0)
@@ -916,45 +1107,29 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
         vp.redrawDock(@["  " & styleWarning("⟳ Retry " & $sev.retryAttempt & "/" & $sev.retryLimit &
           " in " & formatFloat(sev.retryDelayMs.float / 1000.0, ffDecimal, 1) & "s")])
 
+      of sekRetryEnd:
+        vp.thoughtStarted = getMonoTime()
+        vp.setWorkingStatus("Thinking")
+        vp.redrawDock()
+
       else:
         discard
 
     of aekToolStart:
-      if thinkingBuf.len > 0:
-        flushThinkingAboveDock()
+      flushThinkingAboveDock(cols)
       if inText:
         flushTextAboveDock()
-      let argSummary = summarizeToolArgs(ev.toolName, ev.toolArgs)
-      vp.setWorkingStatus("Running " & ev.toolName, argSummary)
-      discard vp.transcript.beginSegment(segTool, ev.toolName & (if argSummary.len > 0: " " & argSummary else: ""))
-      vp.transcript.addToolRow(pending, ev.toolCallId, ev.toolName, argSummary)
+      let cwd = if vp.rt.isNil: "" else: vp.rt.cfg.cwd
+      let args = summarizeToolArgs(ev.toolName, ev.toolArgs, cwd)
+      pending[ev.toolCallId] = ToolDisplay(name: ev.toolName, args: args)
+      vp.setWorkingStatus(runningToolLabel(ev.toolName), truncateVisible(oneLine(args), 72))
       vp.redrawDock()
 
     of aekToolEnd:
-      vp.transcript.finishToolRow(pending, ev.endToolCallId, ev.endToolName, ev.toolOutput.isError, ev.toolOutput.diff)
-      var commit: seq[string] = @[]
-      if ev.toolOutput.isError:
-        let errLines = collectText(ev.toolOutput.content).splitLines()
-        for idx, el in errLines.pairs:
-          commit.add("    " & styleError(el))
-          if idx >= 40:
-            commit.add("    " & styleMuted("… (" & $(errLines.len - idx - 1) & " more lines)"))
-            break
-      else:
-        if ev.toolOutput.diff.len > 0:
-          for dl in formatColoredDiffLines(ev.toolOutput.diff):
-            commit.add("  " & dl)
-        for line in subagentResultSummary(ev.endToolName, ev.toolOutput):
-          commit.add(styleMuted("    " & line))
-        if ev.toolOutput.activatedTools.len > 0:
-          commit.add("    " & styleSuccess("+ Activated tools: ") & ev.toolOutput.activatedTools.join(", "))
-      if vp.fullScreen and commit.len > 6:
-        var collapsed = commit[0 ..< 4]
-        collapsed.add("    " & styleMuted("… +" & $(commit.len - 4) & " hidden lines (Ctrl+O or /expand to toggle)"))
-        vp.transcript.addCollapsibleBlock(ev.endToolCallId, collapsed, commit)
-        vp.redrawDock()
-      else:
-        vp.redrawDock(commit)
+      let call = pending.getOrDefault(ev.endToolCallId, ToolDisplay(name: ev.endToolName))
+      pending.del(ev.endToolCallId)
+      vp.transcript.addToolActivity(group, ev.endToolCallId, "", call, ev.toolOutput, cols, expandable = true)
+      vp.redrawDock()
 
     of aekCompaction:
       if ev.summaryText.len == 0: return
@@ -962,12 +1137,15 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
       vp.redrawDock(@["  " & styleBrand("⟳ Auto-compacted conversation (" & $ev.tokensBefore & " est. tokens summarized)")])
 
     of aekTurnEnd:
-      if thinkingBuf.len > 0:
-        flushThinkingAboveDock()
+      pending.clear()
+      flushThinkingAboveDock(cols)
       if inText:
         flushTextAboveDock()
 
     of aekAssistantEnd:
+      flushThinkingAboveDock(cols)
+      if vp.workingPhase == "Thought":
+        vp.setWorkingStatus("Generating")
       let startSeg = max(0, firstTurnSegment - vp.transcript.prunedSegments)
       for i in startSeg ..< vp.transcript.segments.len:
         vp.transcript.segments[i].entryId = ev.assistantEntryId
@@ -977,6 +1155,7 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
       vp.printAboveDock("  " & styleBrand(ev.text))
 
     of aekRunEnd:
+      flushThinkingAboveDock(cols)
       vp.setWorkingStatus()
       vp.activeTailLines.setLen(0)
       if ev.finalMessage.stopReason in {srLength, srTurnLimit, srToolUse, srBudgetLimit, srTimeout, srSchemaError}:
@@ -1304,7 +1483,7 @@ const helpSections: seq[HelpSection] = @[
     ("/diff", "Show staged, unstaged, and untracked changes"),
     ("/copy [last|code|diff|N]", "Copy a reply, code block, or edit diff"),
     ("/paste [clear]", "Attach a PNG from the clipboard (Ctrl+V)"),
-    ("/expand [last|all|collapse]", "Expand or collapse tool output (Ctrl+O)"),
+    ("/expand [last|all|collapse]", "Expand or collapse transcript details (Ctrl+O)"),
   ]),
   ("Resources", @[
     ("/skills · /prompts · /mcp", "List skills, prompt templates, or MCP servers"),
@@ -1343,7 +1522,7 @@ const hotkeySections: seq[HelpSection] = @[
     ("Home · End", "Jump to the oldest line or the live tail"),
   ]),
   ("Output", @[
-    ("Ctrl+O", "Expand or collapse the latest tool output"),
+    ("Ctrl+O", "Expand or collapse the latest transcript details"),
     ("Ctrl+V", "Attach a clipboard PNG to the next prompt"),
   ]),
 ]
@@ -1917,10 +2096,6 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           vp.redrawDock()
         continue
       let ev = event.get
-      if ev.kind == kkCtrlO and not ed.searchingHistory():
-        if vp.transcript.toggleCollapsibleBlock():
-          vp.redrawDock()
-        continue
       if ev.kind == kkCtrlV and not ed.searchingHistory():
         let clip = readClipboardImage()
         if clip.ok:
@@ -2113,11 +2288,11 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         if modeArg == "all":
           let n = vp.transcript.toggleAllCollapsibleBlocks(expandAll = true)
           if n > 0: vp.redrawDock()
-          else: vp.printAboveDock("  " & styleMuted("No collapsed tool outputs to expand."))
+          else: vp.printAboveDock("  " & styleMuted("No collapsed details to expand."))
         elif modeArg in ["collapse", "hide", "none"]:
           let n = vp.transcript.toggleAllCollapsibleBlocks(expandAll = false)
           if n > 0: vp.redrawDock()
-          else: vp.printAboveDock("  " & styleMuted("No expanded tool outputs to collapse."))
+          else: vp.printAboveDock("  " & styleMuted("No expanded details to collapse."))
         else:
           if vp.transcript.toggleCollapsibleBlock():
             vp.redrawDock()

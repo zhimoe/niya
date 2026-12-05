@@ -55,6 +55,9 @@ def drag_copy(master, row, first, last, expected):
 start_model = threading.Event()
 resume_model = threading.Event()
 unicode_prompt = "中文🙂"
+activity_prompt = "Show tool activity"
+send_next_thought = threading.Event()
+finish_thought = threading.Event()
 model_requests = []
 
 
@@ -68,6 +71,10 @@ class ModelServer(http.server.BaseHTTPRequestHandler):
         self.wfile.write(f"{len(payload):x}\r\n".encode() + payload + b"\r\n")
         self.wfile.flush()
 
+    def send_delta(self, delta, reason=None):
+        choice = {"delta": delta, "finish_reason": reason}
+        self.write_chunk(("data: " + json.dumps({"choices": [choice]}) + "\n\n").encode())
+
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         model_requests.append(request["messages"])
@@ -78,6 +85,31 @@ class ModelServer(http.server.BaseHTTPRequestHandler):
         if request["messages"][-1]["content"] == unicode_prompt:
             choice = {"delta": {"content": "echo:" + unicode_prompt}, "finish_reason": "stop"}
             self.write_chunk(("data: " + json.dumps({"choices": [choice]}) + "\n\n").encode())
+            self.write_chunk(b"data: [DONE]\n\n")
+            self.write_chunk(b"")
+            return
+        if any(msg["role"] == "user" and msg["content"] == activity_prompt for msg in request["messages"]):
+            if request["messages"][-1]["role"] == "tool":
+                self.send_delta({"content": "Activity complete"}, "stop")
+            else:
+                self.send_delta({"reasoning_content": "First thought"})
+                send_next_thought.wait(timeout=6)
+                self.send_delta({"reasoning_content": "\nChecking 中文🙂 next"})
+                finish_thought.wait(timeout=6)
+                calls = [
+                    ("read", {"path": "first.txt"}),
+                    ("read", {"path": "second.txt"}),
+                    ("bash", {"command": "printf command-output"}),
+                    ("bash", {"command": "cat first.txt"}),
+                    ("edit", {"path": "second.txt",
+                              "edits": [{"oldText": "second file", "newText": "new text"}]}),
+                    ("bash", {"command": "false"}),
+                ]
+                self.send_delta({"tool_calls": [
+                    {"index": i, "id": f"activity-{i}", "type": "function",
+                     "function": {"name": name, "arguments": json.dumps(args)}}
+                    for i, (name, args) in enumerate(calls)
+                ]}, "tool_calls")
             self.write_chunk(b"data: [DONE]\n\n")
             self.write_chunk(b"")
             return
@@ -165,7 +197,7 @@ with tempfile.TemporaryDirectory(prefix="ni-scroll-") as tmp, \
         executable.write_text("#!/bin/sh\n/bin/cat >/dev/null\n")
         executable.chmod(0o755)
     env["PATH"] = str(mock_bin) + os.pathsep + env["PATH"]
-    command = [sys.argv[1], "--no-session", "--no-mcp", "--agent-dir", str(agent_dir),
+    command = [sys.argv[1], "--no-session", "--no-mcp", "--tools", "read,bash,edit", "--agent-dir", str(agent_dir),
                "--model", "local-test/stream", "--session", str(session)]
     process = subprocess.Popen(command, cwd=workspace, env=env, stdin=slave, stdout=slave, stderr=slave)
     try:
@@ -328,9 +360,50 @@ with tempfile.TemporaryDirectory(prefix="ni-scroll-") as tmp, \
             diff_end = read_repaints(master, marker=b"+untracked-content")
             assert b"Untracked files" in diff_end and b"\x1b[2J" not in diff_end
         assert len(model_requests) == 1
+
+        (workspace / "first.txt").write_text("first file\n")
+        (workspace / "second.txt").write_text("second file\n")
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 80, 0, 0))
+        read_repaints(master, marker=b"\x1b[2J")
+        os.write(master, b"\x1b[F")
+        os.write(master, activity_prompt.encode() + b"\r")
+        thought = read_repaints(master, marker=b"First thought", stop_on_marker=True)
+        activity_screen = {}
+        apply_repaints(activity_screen, thought)
+        thought_row = next(row for row in activity_screen if b"Thought for" in activity_screen[row])
+        duration = rb"Thought for ([\d.]+)s"
+        first_time = float(re.search(duration, activity_screen[thought_row])[1])
+        elapsed = read_repaints(master, marker=b"Thought for", stop_on_marker=True)
+        assert set(re.findall(rb"\x1b\[(\d+);1H", elapsed)) == {str(thought_row).encode()}, elapsed
+        assert float(re.search(duration, elapsed)[1]) > first_time
+        send_next_thought.set()
+        excerpt = "Checking 中文🙂 next".encode()
+        update = read_repaints(master, marker=excerpt, stop_on_marker=True)
+        assert set(re.findall(rb"\x1b\[(\d+);1H", update)) == {str(thought_row).encode()}, update
+        assert b"\x1b[2J" not in update
+        finish_thought.set()
+        completed = read_repaints(master, marker=b"Activity complete")
+        apply_repaints(activity_screen, completed)
+        collapsed = b"\n".join(activity_screen.values())
+        for heading in (b"Thought for", b"Explored 2 files (first.txt, second.txt)",
+                        b"Ran 2 commands", b"Edited 1 file (second.txt)", b"Ran (false) failed"):
+            assert heading in collapsed, collapsed
+        assert b"first file" not in collapsed and b"+new text" not in collapsed
+        assert (workspace / "second.txt").read_text() == "new text\n"
+        os.write(master, b"/expand all\r")
+        expanded = read_repaints(master, marker=b"+new text")
+        assert b"Ctrl+O to collapse" in expanded and b"command-output" in expanded
+        # Expanding with the keyboard can be undone with the same Ctrl+O binding.
+        os.write(master, b"\x0f")
+        toggled = read_repaints(master, marker=b"Edited 1 file (second.txt)")
+        assert b"Ctrl+O to expand" in toggled and b"+new text" not in toggled
+        os.write(master, b"\x0f")
+        assert b"Ctrl+O to collapse" in read_repaints(master, marker=b"+new text")
     finally:
         start_model.set()
         resume_model.set()
+        send_next_thought.set()
+        finish_thought.set()
         process.terminate()
         process.wait(timeout=5)
         os.close(master)

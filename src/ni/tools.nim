@@ -1248,7 +1248,7 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
     name: "read",
     description: "Read the contents of a file (text or PNG/JPG/GIF/WebP image). Text output is capped at 2000 lines or 50KB; use offset (1-indexed) and limit for large files.",
     snippet: "Read file contents",
-    guidelines: @["Use read to examine files instead of cat or sed."],
+    guidelines: @["Use read to examine files instead of shell commands like cat, head, tail, or sed; read whole files or generous line ranges rather than tiny slices."],
     exposure: teDirect,
     namespace: "builtin",
     parameters: %*{
@@ -1315,9 +1315,12 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
 
   reg.tools["bash"] = AgentTool(
     name: "bash",
-    description: "Execute a shell command in the workspace directory (Bash on Linux/macOS, Git Bash on Windows).",
+    description: "Execute a shell command in the workspace directory (Bash on Linux/macOS, Git Bash on Windows). Commands already start in <cwd>, so do not prepend 'cd <cwd> && '.",
     snippet: "Execute shell commands (git, build, test, etc.)",
-    guidelines: @["Prefer dedicated read/edit/grep/find/ls tools over shell commands for routine file inspection."],
+    guidelines: @[
+      "Do not use bash for routine file reading, searching, or listing (cat, sed, head, tail, grep, rg, find, ls); use the dedicated read/grep/find/ls tools instead.",
+      "Commands in bash already run in <cwd>; omit redundant 'cd <cwd> && ' prefixes."
+    ],
     exposure: teDirect,
     namespace: "builtin",
     parameters: %*{
@@ -1354,7 +1357,7 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
     name: "grep",
     description: "Search file contents for a regex or literal string pattern. Uses ripgrep when installed with a built-in pure-Nim fallback.",
     snippet: "Search file contents for patterns",
-    guidelines: @[],
+    guidelines: @["Use grep instead of shell grep/rg to search file contents."],
     exposure: teDirect,
     namespace: "builtin",
     parameters: %*{
@@ -1377,7 +1380,7 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
     name: "find",
     description: "Find files in the workspace matching a glob pattern (`*`, `?`, `**`).",
     snippet: "Find files by glob pattern",
-    guidelines: @[],
+    guidelines: @["Use find instead of shell find to locate files by glob pattern."],
     exposure: teDirect,
     namespace: "builtin",
     parameters: %*{
@@ -1396,7 +1399,7 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
     name: "ls",
     description: "List directory entries sorted alphabetically with '/' appended to directories.",
     snippet: "List directory contents",
-    guidelines: @[],
+    guidelines: @["Use ls instead of shell ls to inspect directory contents."],
     exposure: teDirect,
     namespace: "builtin",
     parameters: %*{
