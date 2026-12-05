@@ -4,7 +4,7 @@ import std/[algorithm, atomics, json, monotimes, options, os, sequtils, sets, st
 when not defined(windows):
   from std/posix import STDOUT_FILENO, SIGTERM, SIGHUP, write, exitnow, signal
 from std/unicode import toLower
-import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, event_json, terminal_io, keybindings, editor, markdown, viewport, utf8, release_info, herdr, workspace_diff, subagents, subagent_profiles, rewind, taint, goal, session_ops, turn_runner, jsonschema]
+import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, event_json, terminal_io, keybindings, editor, markdown, viewport, utf8, release_info, herdr, program_status, workspace_diff, subagents, subagent_profiles, rewind, taint, goal, session_ops, turn_runner, jsonschema]
 
 type
   DockViewport* = ref object
@@ -1720,13 +1720,18 @@ proc reloadRuntimeResources(rt: AgentRuntime, vp: DockViewport) =
   vp.printAboveDock(lines)
 
 proc runAgentTurnDocked(vp: DockViewport, prompt: string, explicitFiles: openArray[string] = [],
-                        extraImages: openArray[ContentBlock] = []) =
+                        extraImages: openArray[ContentBlock] = []): ProgramStatus =
   ## Run an agent prompt on a background worker thread while the main thread drives
   ## live keyboard/mouse input, rendering, status animation, and modal dialogs.
   let rt = vp.rt
   let runAbort = newAbortFlag()
   sigintAbortRequested.store(false, moRelease)
   activeTurnRunning.store(true, moRelease)
+  defer:
+    activeTurnRunning.store(false, moRelease)
+    sigintAbortRequested.store(false, moRelease)
+    vp.setWorkingStatus()
+    vp.activeTailLines.setLen(0)
   vp.workingStarted = getMonoTime()
 
   let interactive = isInteractiveTerminal()
@@ -1744,12 +1749,9 @@ proc runAgentTurnDocked(vp: DockViewport, prompt: string, explicitFiles: openArr
   )
 
   defer:
-    runAbort.aborted = true
+    if not runner.isFinished():
+      runAbort.aborted = true
     discard runner.waitAndClose()
-    activeTurnRunning.store(false, moRelease)
-    sigintAbortRequested.store(false, moRelease)
-    vp.setWorkingStatus()
-    vp.activeTailLines.setLen(0)
 
   proc handleModal(req: TurnInteraction) =
     if req.isNil:
@@ -1815,6 +1817,13 @@ proc runAgentTurnDocked(vp: DockViewport, prompt: string, explicitFiles: openArr
     vp.flushPaint()
 
   vp.ed.invalidateFileCache()
+  let (reply, error) = runner.waitAndClose()
+  if error.len == 0 and reply.role == mrAssistant:
+    completedProgramStatus(reply.stopReason)
+  elif runAbort.aborted:
+    psIdle
+  else:
+    psError
 
 proc pollKeysDuringCommand(vp: DockViewport, deferredText: var string): bool =
   ## Keep the editor and Esc alive while a slow slash command is on the main
@@ -1836,34 +1845,41 @@ proc pollKeysDuringCommand(vp: DockViewport, deferredText: var string): bool =
         deferredText = outcome.get.text
     vp.redrawDock()
 
-proc wrapHerdrAsk(reporter: HerdrReporter, ask: AskQuestionCallback): AskQuestionCallback =
-  proc(questions: seq[AskQuestionItem]): seq[AskQuestionAnswer] =
-    let previous = reporter.state
+template withBlockedStatus(reporter: HerdrReporter, status: ProgramStatusReporter,
+                           waiting: ProgramStatus, body: untyped): untyped =
+  block:
+    let previousHerdr = if reporter.isNil: hsUnreported else: reporter.state
+    let previousStatus = status.state
     reporter.report(hsBlocked)
-    defer: reporter.report(previous)
-    ask(questions)
+    status.report(waiting)
+    defer:
+      status.report(previousStatus)
+      reporter.report(previousHerdr)
+    body
 
-proc wrapHerdrPermission(reporter: HerdrReporter,
-                         permission: PermissionPromptCallback): PermissionPromptCallback =
+proc wrapInteractiveAsk(reporter: HerdrReporter, status: ProgramStatusReporter,
+                        ask: AskQuestionCallback): AskQuestionCallback =
+  proc(questions: seq[AskQuestionItem]): seq[AskQuestionAnswer] =
+    withBlockedStatus(reporter, status, psWaitQuestion):
+      ask(questions)
+
+proc wrapInteractivePermission(reporter: HerdrReporter, status: ProgramStatusReporter,
+                               permission: PermissionPromptCallback): PermissionPromptCallback =
   proc(action: PermissionAction, target, reason: string): PermissionDecision =
-    let previous = reporter.state
-    reporter.report(hsBlocked)
-    defer: reporter.report(previous)
-    permission(action, target, reason)
+    withBlockedStatus(reporter, status, psWaitPermission):
+      permission(action, target, reason)
 
 proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq[string] = @[],
                          noAltScreen = false): int =
   ## Run the interactive editor in a fixed viewport or the terminal's regular scrollback.
   installCtrlCHandler()
   let reporter = newHerdrReporter()
+  let programStatus = newProgramStatusReporter()
   let ask = rt.askQuestion
   let permission = rt.security.prompt
-  if not reporter.isNil:
-    if not ask.isNil:
-      rt.askQuestion = wrapHerdrAsk(reporter, ask)
-    if not permission.isNil:
-      rt.security.prompt = wrapHerdrPermission(reporter, permission)
   defer:
+    if programStatus.state in {psWorking, psWaitPermission, psWaitQuestion, psWaitAuth}:
+      programStatus.report(psIdle)
     rt.askQuestion = ask
     rt.security.prompt = permission
     reporter.close()
@@ -1921,6 +1937,18 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
     modelItems = buildModelAutocompleteItems(rt)
   )
   let vp = newDockViewport(rt, ed, noAltScreen)
+  if not reporter.isNil or not programStatus.isNil:
+    # Docked turns invoke these callbacks on the terminal thread through TurnRunner.
+    if not ask.isNil or vp.fullScreen:
+      var promptAsk = ask
+      if promptAsk.isNil:
+        promptAsk = promptAskQuestionsInteractive
+      rt.askQuestion = wrapInteractiveAsk(reporter, programStatus, promptAsk)
+    if not permission.isNil or vp.fullScreen:
+      var promptPermission = permission
+      if promptPermission.isNil:
+        promptPermission = interactiveSecurityPrompt
+      rt.security.prompt = wrapInteractivePermission(reporter, programStatus, promptPermission)
   if vp.fullScreen:
     enterFullScreen()
     enterRawTerminalMode()
@@ -1940,6 +1968,8 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
       return true
 
     reporter.report(hsWorking)
+    programStatus.report(psWorking)
+    var shellStatus = psError
     let runAbort = newAbortFlag()
     sigintAbortRequested.store(false, moRelease)
     activeTurnRunning.store(true, moRelease)
@@ -1950,6 +1980,9 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
       vp.setWorkingStatus()
       vp.activeTailLines.setLen(0)
       vp.redrawDock()
+      if not programStatus.isNil:
+        vp.flushPaint(immediate = true)
+      programStatus.report(shellStatus)
       reporter.report(hsIdle)
     runAbort.onIdle = proc(): bool =
       var shouldAbort = sigintAbortRequested.load(moAcquire) or sigintExitRequested.load(moAcquire)
@@ -2027,6 +2060,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           vp.transcript.segments[idx].entryId = entryId
     vp.redrawDock(lines)
     ed.invalidateFileCache()
+    shellStatus = if res.aborted: psIdle elif res.exitCode == 0: psDone else: psError
     true
 
   proc runTurn(prompt: string, explicitFiles: seq[string] = @[]) =
@@ -2036,25 +2070,33 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
     vp.pendingImages.setLen(0)
     let usageBefore = rt.session.totalUsage
     let startedAt = getMonoTime()
-    if vp.fullScreen:
-      runAgentTurnDocked(vp, prompt, explicitFiles, turnImages)
-      while vp.queuedShellCommands.len > 0:
-        let command = vp.queuedShellCommands[0]
-        vp.queuedShellCommands.delete(0)
-        discard tryRunShell(command)
-    else:
-      let runAbort = newAbortFlag()
-      sigintAbortRequested.store(false, moRelease)
-      activeTurnRunning.store(true, moRelease)
-      runAbort.onIdle = proc(): bool =
-        sigintAbortRequested.load(moAcquire) or sigintExitRequested.load(moAcquire)
+    block:
+      programStatus.report(psWorking)
+      var finalStatus = psError
       defer:
-        runAbort.onIdle = nil
-        activeTurnRunning.store(false, moRelease)
+        if not programStatus.isNil:
+          vp.flushPaint(immediate = true)
+        programStatus.report(finalStatus)
+      if vp.fullScreen:
+        finalStatus = runAgentTurnDocked(vp, prompt, explicitFiles, turnImages)
+      else:
+        let runAbort = newAbortFlag()
         sigintAbortRequested.store(false, moRelease)
-      discard rt.runPrompt(prompt, explicitFiles,
-        onEvent = makeInteractiveEventPrinter(rt.cfg.settings.hideThinkingBlock), abort = runAbort,
-        extraImages = turnImages)
+        activeTurnRunning.store(true, moRelease)
+        runAbort.onIdle = proc(): bool =
+          sigintAbortRequested.load(moAcquire) or sigintExitRequested.load(moAcquire)
+        defer:
+          runAbort.onIdle = nil
+          activeTurnRunning.store(false, moRelease)
+          sigintAbortRequested.store(false, moRelease)
+        let reply = rt.runPrompt(prompt, explicitFiles,
+          onEvent = makeInteractiveEventPrinter(rt.cfg.settings.hideThinkingBlock), abort = runAbort,
+          extraImages = turnImages)
+        finalStatus = completedProgramStatus(reply.stopReason)
+    while vp.queuedShellCommands.len > 0:
+      let command = move(vp.queuedShellCommands[0])
+      vp.queuedShellCommands.delete(0)
+      discard tryRunShell(command)
     let receipt = formatUsageReceipt(usageDelta(rt.session.totalUsage, usageBefore),
       (getMonoTime() - startedAt).inMilliseconds)
     if receipt.len > 0:
@@ -2072,6 +2114,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
       runTurn(text)
 
   vp.restoreTranscript(banner)
+  programStatus.report(psIdle)
   if initialPrompt.strip().len > 0 or initialFiles.len > 0:
     let (cols, _) = terminalSize()
     if initialPrompt.strip().len > 0:
@@ -2132,11 +2175,13 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
   while true:
     if sigintExitRequested.load(moAcquire):
       vp.suspendDock()
+      programStatus.report(psIdle)
       return 130
     let outcome = if vp.fullScreen: readDockedInput()
       else: ed.readPromptInteractive(buildEditorStatus(rt, vp.gitBranch, pendingImageCount = vp.pendingImages.len))
     if sigintExitRequested.load(moAcquire):
       vp.suspendDock()
+      programStatus.report(psIdle)
       return 130
     case outcome.kind
     of eokEof:
@@ -2146,6 +2191,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
       let count = sigintCount.fetchAdd(1, moAcquireRelease) + 1
       if count >= 2:
         vp.suspendDock()
+        programStatus.report(psIdle)
         return 130
       vp.printAboveDock(styleMuted("  (Press Ctrl+C again or Ctrl+D to exit)"))
       continue
@@ -2392,16 +2438,22 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         let prov = if arg.len > 0: arg else: rt.currentModel.provider
         suspendEditor()
         var savedMsg = ""
+        var loginStatus = psError
+        defer: programStatus.report(loginStatus)
         try:
           stdout.write("  " & styleBrand("Enter API key for '" & prov & "' (or !command / $ENV_VAR): "))
           stdout.flushFile()
           var k = ""
+          programStatus.report(psWaitAuth)
           if readSecretTerminalLine(k) and k.strip().len > 0:
             saveApiKeyCredential(rt.cfg.agentDir, prov, k.strip())
             rt.cfg.auth = loadAuthFile(rt.cfg.agentDir / "auth.json", rt.cfg.diagnostics)
             rt.refreshStatusSnapshot()
             ed.modelItems = buildModelAutocompleteItems(rt)
             savedMsg = "  " & styleSuccess("✓ Saved credential for '" & prov & "' in " & (rt.cfg.agentDir / "auth.json"))
+            loginStatus = psDone
+          else:
+            loginStatus = psIdle
         finally:
           resumeEditor()
         if savedMsg.len > 0:
