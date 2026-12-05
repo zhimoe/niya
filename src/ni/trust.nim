@@ -1,7 +1,9 @@
 # Project trust store (~/.pi/agent/trust.json) and core runtime security policies.
 
-import std/[json, options, os, strutils, strtabs, tables, algorithm]
-import ./[types, config]
+import std/[json, options, os, osproc, streams, strutils, strtabs, tables, algorithm, tempfiles, times]
+when defined(windows):
+  import std/winlean
+import ./[types, config, sha256]
 
 const ProtectedProjectEntries = [
   "settings.json",
@@ -35,6 +37,32 @@ type
     prdAsk = "ask"
     prdDeny = "deny"
 
+  FileVersion = object
+    exists: bool
+    id: tuple[device: DeviceId, file: FileId]
+    size: BiggestInt
+    modified, changed: Time
+    permissions: set[FilePermission]
+    links: BiggestInt
+    digest: string
+
+  GitFileState = object
+    known, clean: bool
+    head, index: string
+
+  SessionFile = object
+    version: FileVersion
+    git: GitFileState
+
+  FileWritePermit* = object
+    error*: string
+    path, original, directoryGrant, reason: string
+    action: PermissionAction
+    version: FileVersion
+    git: GitFileState
+    parentIdentity: tuple[device: DeviceId, file: FileId]
+    track, rememberOutputDir: bool
+
   SecurityPolicy* = ref object
     cwd*: string
     agentDir*: string
@@ -46,6 +74,27 @@ type
     sandboxWrap*: CommandSandboxProc
     workspaceReadsOnly*: bool
     rules*: PermissionRules
+    sessionFiles: Table[string, SessionFile]
+    sessionOutputDirs: Table[string, tuple[device: DeviceId, file: FileId]]
+    scratchDir*: string
+    scratchShell*: CommandSandboxProc
+
+proc sessionPermissionLabel*(action: PermissionAction): string =
+  case action
+  of paEditExistingFile: "Allow editing this file for the session"
+  of paCreateOutsideFile: "Allow new files in this directory for the session"
+  else: ""
+
+proc resetSessionPermissions*(policy: SecurityPolicy) =
+  if policy.isNil:
+    return
+  policy.sessionFiles.clear()
+  policy.sessionOutputDirs.clear()
+  if policy.scratchDir.len > 0:
+    try: removeDir(policy.scratchDir)
+    except OSError: discard
+    policy.scratchDir = ""
+    policy.scratchShell = nil
 
 proc canonicalKey*(p: string): string =
   ## Normalize a directory or file path for trust comparisons (case-insensitive on Windows).
@@ -214,7 +263,10 @@ proc checkFileRead*(policy: SecurityPolicy, path: string): string =
   if policy.isNil:
     return ""
   if policy.sandboxMode != sandboxOff or policy.workspaceReadsOnly:
-    if not isPathWithinDir(policy.cwd, path) or isPathWithinDir(policy.agentDir, path):
+    let inScratch = policy.mode == smBalanced and not policy.workspaceReadsOnly and
+      policy.scratchDir.len > 0 and isPathWithinDir(policy.scratchDir, path)
+    if (not inScratch and not isPathWithinDir(policy.cwd, path)) or
+        (policy.agentDir.len > 0 and isPathWithinDir(policy.agentDir, path)):
       return "Sandbox only allows file tools to access the workspace: " & path
     if policy.workspaceReadsOnly and policy.isSensitivePath(path).sensitive:
       return "Subagents cannot read sensitive workspace files: " & path
@@ -232,15 +284,19 @@ proc checkFileRead*(policy: SecurityPolicy, path: string): string =
       return policy.askOrDeny(paSensitiveFile, path, sensReason)
   ""
 
-proc processEnvironment*(policy: SecurityPolicy): StringTableRef =
+proc processEnvironment*(policy: SecurityPolicy, scratchOnly = false): StringTableRef =
   result = newStringTable(modeCaseSensitive)
   for key, value in envPairs():
-    if policy.isNil or policy.sandboxMode == sandboxOff or
+    if (not scratchOnly and (policy.isNil or policy.sandboxMode == sandboxOff)) or
         key in ["PATH", "HOME", "USER", "SHELL", "TERM", "LANG", "TZ"] or key.startsWith("LC_"):
       result[key] = value
-  if not policy.isNil and policy.sandboxTempDir.len > 0:
+  if not policy.isNil:
+    let temp = if scratchOnly: policy.scratchDir else: policy.sandboxTempDir
     for key in ["TMPDIR", "TMP", "TEMP"]:
-      result[key] = policy.sandboxTempDir
+      if temp.len > 0:
+        result[key] = temp
+    if policy.scratchDir.len > 0:
+      result["NI_SCRATCH_DIR"] = policy.scratchDir
 
 proc wrapProcess*(policy: SecurityPolicy, exe: string, args: seq[string], cwd: string):
     tuple[exe: string, args: seq[string]] =
@@ -419,7 +475,7 @@ proc askOrDeny(policy: SecurityPolicy, action: PermissionAction, target, reason:
     return "Blocked by user security prompt: " & reason
   "Blocked by security policy (" & $policy.mode & " mode, non-interactive): " & reason
 
-proc checkFileMutation*(policy: SecurityPolicy, targetPath: string, isEdit: bool): string =
+proc legacyFileMutation(policy: SecurityPolicy, targetPath: string, isEdit: bool): string =
   ## Return "" when writing/editing targetPath is allowed, or an error description when denied.
   if policy.isNil:
     return ""
@@ -453,6 +509,288 @@ proc checkFileMutation*(policy: SecurityPolicy, targetPath: string, isEdit: bool
     return policy.askOrDeny(act, targetPath, "Strict mode requires confirmation for file modifications")
 
   ""
+
+proc fileVersion(path: string): FileVersion =
+  let info = try: getFileInfo(path, followSymlink = false)
+    except OSError as e:
+      if not fileExists(path) and not dirExists(path) and not symlinkExists(path):
+        return
+      raise e
+  if info.kind != pcFile or info.isSpecial:
+    raise newException(IOError, "Expected a regular file: " & path)
+  result = FileVersion(exists: true, id: info.id, size: info.size,
+    modified: info.lastWriteTime, changed: info.creationTime,
+    permissions: info.permissions, links: info.linkCount)
+  if info.size <= MaxFileSnapshotBytes:
+    let file = open(path)
+    defer: file.close()
+    var data = newString(int(info.size) + 1)
+    let count = file.readChars(data)
+    if count != info.size:
+      raise newException(IOError, "File changed while checking permissions: " & path)
+    data.setLen(count)
+    result.digest = sha256Hex(data)
+
+proc gitRoot(path: string): string =
+  var dir = path
+  while dir.len > 0:
+    let marker = dir / ".git"
+    if dirExists(marker) or fileExists(marker) or symlinkExists(marker):
+      return dir
+    let parent = parentDir(dir)
+    if parent == dir:
+      break
+    dir = parent
+
+proc gitFileState(root, path: string, version: FileVersion): GitFileState =
+  let git = findExe("git")
+  if git.len == 0:
+    return
+  let env = newStringTable(modeCaseSensitive)
+  for key, value in envPairs():
+    if not key.toUpperAscii().startsWith("GIT_"):
+      env[key] = value
+  env["GIT_OPTIONAL_LOCKS"] = "0"
+  let rel = relativePath(path, root).replace(DirSep, '/')
+
+  proc run(args: seq[string], input = ""): tuple[output: string, code: int] =
+    let child = startProcess(git, workingDir = root, env = env,
+      args = @["--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false"] & args,
+      options = {poStdErrToStdOut})
+    defer: child.close()
+    if input.len > 0:
+      child.inputStream.write(input)
+      child.inputStream.close()
+    let output = child.outputStream.readAll()
+    (output, child.waitForExit())
+
+  try:
+    # Compare raw objects. This also detects edits to assume-unchanged files and
+    # avoids invoking project-defined Git filters or external diff helpers.
+    let index = run(@["ls-files", "--stage", "-z", "--", rel])
+    let headRef = run(@["rev-parse", "--verify", "--quiet", "HEAD"])
+    if index.code != 0 or headRef.code notin [0, 1]:
+      return
+    let head = if headRef.code == 0: run(@["ls-tree", "-z", headRef.output.strip(), "--", rel])
+      else: ("", 0)
+    if head.code != 0:
+      return
+    result.known = true
+    result.head = head.output
+    result.index = index.output
+    if not version.exists:
+      result.clean = head.output.len == 0 and index.output.len == 0
+      return
+    if version.digest.len == 0 or version.links != 1 or
+        head.output.count('\0') != 1 or index.output.count('\0') != 1:
+      return
+    let headFields = head.output.split('\t', 1)[0].splitWhitespace()
+    let indexFields = index.output.split('\t', 1)[0].splitWhitespace()
+    if headFields.len != 3 or indexFields.len != 3 or headFields[1] != "blob" or indexFields[2] != "0" or
+        headFields[0] notin ["100644", "100755"] or headFields[0] != indexFields[0] or headFields[2] != indexFields[1]:
+      return
+    when not defined(windows):
+      if (fpUserExec in version.permissions) != (indexFields[0] == "100755"):
+        return
+    let hash = run(@["hash-object", "--no-filters", "--", rel])
+    result.clean = hash.code == 0 and hash.output.strip() == indexFields[1]
+    if result.clean or hash.code != 0:
+      return
+    let contents = readFile(path)
+    if "\r\n" notin contents or '\0' in contents:
+      return
+    let normalized = contents.replace("\r\n", "\n")
+    if '\r' in normalized:
+      return
+    # Account for standard Git line endings without executing filter drivers.
+    let attrs = run(@["check-attr", "-z", "text", "eol", "filter", "working-tree-encoding", "ident", "--", rel])
+    let parts = attrs.output.split('\0')
+    if attrs.code != 0 or parts.len != 16 or parts[2] notin ["set", "auto", "unspecified"] or
+        parts[8] notin ["unset", "unspecified"] or parts[11] notin ["unset", "unspecified"] or
+        parts[14] notin ["unset", "unspecified"]:
+      return
+    if parts[2] == "unspecified" and parts[5] notin ["lf", "crlf"]:
+      let autocrlf = run(@["config", "--type=bool", "--get", "core.autocrlf"])
+      if autocrlf.code != 0 or autocrlf.output.strip() != "true":
+        let setting = run(@["config", "--get", "core.autocrlf"])
+        if setting.code != 0 or setting.output.strip().toLowerAscii() != "input":
+          return
+    let cleanHash = run(@["hash-object", "--no-filters", "--stdin"], normalized)
+    result.clean = cleanHash.code == 0 and cleanHash.output.strip() == indexFields[1]
+  except CatchableError:
+    result = GitFileState()
+
+proc systemTempPath(path: string): bool =
+  let temp = getTempDir()
+  if temp.len > 0 and dirExists(temp):
+    let root = safeCanonicalPath(temp)
+    if path != root and parentDir(root).len > 0 and root != safeCanonicalPath(getHomeDir()) and
+        isPathWithinDir(root, path):
+      return true
+  when defined(posix):
+    for root in ["/tmp", "/var/tmp"]:
+      if dirExists(root) and not pathsEqualPlatform(root, path) and isPathWithinDir(root, path):
+        return true
+  false
+
+proc beginFileMutation*(policy: SecurityPolicy, targetPath: string, isEdit: bool): FileWritePermit =
+  result.path = targetPath
+  if policy.isNil or policy.mode != smBalanced:
+    result.error = policy.legacyFileMutation(targetPath, isEdit)
+    return
+  if policy.sandboxMode == sandboxReadOnly or policy.workspaceReadsOnly:
+    result.error = "Read-only sandbox prohibits editing workspace files"
+    return
+  try:
+    result.original = targetPath
+    result.path = safeCanonicalPath(targetPath)
+    let path = result.path
+    if symlinkExists(targetPath):
+      result.error = "Write to the resolved file directly: " & targetPath
+      return
+    let (rule, matched) = policy.evaluatePermissionRules(if isEdit: "edit" else: "write", targetPath)
+    if rule == prdDeny:
+      result.error = "Blocked by permission deny rule (" & matched & "): " & targetPath
+      return
+    result.error = policy.checkFileRead(targetPath)
+    if result.error.len > 0:
+      return
+    let segments = path.replace('\\', '/').toLowerAscii().split('/')
+    let originalSegments = normalizedPath(targetPath).replace('\\', '/').toLowerAscii().split('/')
+    let (sensitive, why) = policy.isSensitivePath(path)
+    if sensitive or ".git" in segments or ".git" in originalSegments or
+        (policy.agentDir.len > 0 and isPathWithinDir(policy.agentDir, path)):
+      result.error = policy.askOrDeny(paSensitiveFile, path,
+        if sensitive: why else: "Modifies protected Git or agent metadata")
+      if result.error.len == 0:
+        result.version = fileVersion(path)
+      return
+    if rule == prdAsk:
+      let action = if isEdit: paFileEdit else: paFileWrite
+      result.error = policy.askOrDeny(action, path, "Matched permission ask rule: " & matched)
+      if result.error.len == 0:
+        result.version = fileVersion(path)
+      return
+
+    result.version = fileVersion(path)
+    let inside = isPathWithinDir(policy.cwd, path)
+    let scratch = policy.scratchDir.len > 0 and isPathWithinDir(policy.scratchDir, path)
+    let root = gitRoot(parentDir(path))
+    let projectGit = inside and root.len > 0 and root == gitRoot(safeCanonicalPath(policy.cwd))
+    if projectGit:
+      result.git = gitFileState(root, path, result.version)
+    let previous = policy.sessionFiles.getOrDefault(path)
+    if previous.version.exists:
+      if previous.version == result.version and previous.git.known == result.git.known and
+          previous.git.head == result.git.head and previous.git.index == result.git.index:
+        result.track = true
+        return
+      result.action = paEditExistingFile
+      result.reason = "File changed outside this Ni session"
+    elif scratch or (inside and root.len == 0 and not result.version.exists) or
+        (projectGit and result.git.clean) or
+        (not inside and root.len == 0 and not result.version.exists and systemTempPath(path)):
+      result.track = true
+      return
+    elif result.version.exists:
+      result.action = paEditExistingFile
+      result.reason = if projectGit: "File has changes Ni cannot attribute to this session"
+        elif inside: "Existing file in a non-Git or nested workspace"
+        else: "Existing file outside the workspace"
+    elif root.len == 0 or not inside:
+      let parent = parentDir(path)
+      if dirExists(parent):
+        let identity = getFileInfo(parent).id
+        if policy.sessionOutputDirs.hasKey(parent) and policy.sessionOutputDirs[parent] == identity:
+          result.directoryGrant = parent
+          result.parentIdentity = identity
+          result.track = true
+          return
+        result.action = paCreateOutsideFile
+        result.directoryGrant = parent
+        result.parentIdentity = identity
+      else:
+        result.action = paOutsideWorkspace
+      result.reason = if result.directoryGrant.len > 0: "Create file in " & result.directoryGrant
+        else: "Create file outside the workspace"
+    else:
+      result.action = if projectGit: paEditExistingFile else: paOutsideWorkspace
+      result.reason = "The target has a Git entry or its Git state could not be verified"
+  except CatchableError as e:
+    result.error = "Cannot check write permissions: " & e.msg
+
+proc confirmFileMutation*(policy: SecurityPolicy, permit: var FileWritePermit, diff = ""): string =
+  if permit.error.len > 0 or permit.reason.len == 0:
+    return permit.error
+  let reason = if diff.len > 0: permit.reason & "\n" & diff else: permit.reason
+  if policy.prompt.isNil:
+    return "Blocked by security policy (balanced mode, non-interactive): " & permit.reason
+  case policy.prompt(permit.action, permit.path, reason)
+  of pdAllow: discard
+  of pdAllowSession:
+    permit.track = permit.action.sessionPermissionLabel().len > 0
+    if not permit.track:
+      return "This operation requires one-time approval"
+    permit.rememberOutputDir = permit.action == paCreateOutsideFile
+  of pdDeny: return "Blocked by user security prompt: " & permit.reason
+  ""
+
+proc needsConfirmation*(permit: FileWritePermit): bool =
+  permit.reason.len > 0
+
+proc checkFileMutation*(policy: SecurityPolicy, targetPath: string, isEdit: bool): string =
+  var permit = policy.beginFileMutation(targetPath, isEdit)
+  policy.confirmFileMutation(permit)
+
+proc commitFileMutation*(policy: SecurityPolicy, permit: FileWritePermit, content: string) =
+  if policy.isNil or policy.mode != smBalanced:
+    writeFile(permit.path, content)
+    return
+  let path = permit.path
+  let parent = parentDir(path)
+  if safeCanonicalPath(permit.original) != path:
+    raise newException(IOError, "Target path changed before write: " & path)
+  if parent.len > 0 and not dirExists(parent):
+    createDir(parent)
+  let (file, temp) = createTempFile(".ni-write-", "", parent)
+  defer:
+    if fileExists(temp):
+      try: removeFile(temp)
+      except OSError: discard
+  try: file.write(content)
+  finally: file.close()
+  if getFileSize(temp) != content.len:
+    raise newException(IOError, "Could not write all bytes to " & path)
+  if permit.version.exists:
+    setFilePermissions(temp, permit.version.permissions)
+  if permit.git.known:
+    let now = gitFileState(gitRoot(parent), path, permit.version)
+    if not now.known or now.head != permit.git.head or now.index != permit.git.index:
+      raise newException(IOError, "Git state changed before write. Review its current version: " & path)
+  if symlinkExists(permit.original) or safeCanonicalPath(permit.original) != path or
+      fileVersion(path) != permit.version or
+      (permit.directoryGrant.len > 0 and getFileInfo(parent).id != permit.parentIdentity):
+    raise newException(IOError, "Target changed before write. Review its current version: " & path)
+  if permit.version.exists:
+    moveFile(temp, path)
+  else:
+    # Publish the complete file without overwriting a concurrent creation.
+    when defined(windows):
+      if moveFileW(newWideCString(temp), newWideCString(path)) == 0:
+        raiseOSError(osLastError(), path)
+    else:
+      createHardlink(temp, path)
+      removeFile(temp)
+  policy.sessionFiles.del(path)
+  if permit.rememberOutputDir:
+    policy.sessionOutputDirs[parent] = permit.parentIdentity
+  if permit.track:
+    try:
+      let saved = fileVersion(path)
+      if saved.digest.len > 0 and saved.digest == sha256Hex(content):
+        policy.sessionFiles[path] = SessionFile(version: saved, git: permit.git)
+    except CatchableError:
+      discard # The write succeeded. An unverified version will need approval next time.
 
 proc normalizeCommandForCheck(cmd: string): string =
   ## Lowercase, strip simple shell quote obfuscation, and collapse whitespace.
@@ -532,7 +870,7 @@ proc classifyDangerousCommand*(cmd: string): tuple[dangerous: bool, reason: stri
       return (true, why)
   (false, "")
 
-proc checkShellExecution*(policy: SecurityPolicy, command: string): string =
+proc checkShellExecution*(policy: SecurityPolicy, command: string, extraReason = ""): string =
   ## Return "" when executing shell command is allowed, or an error description when denied.
   if policy.isNil:
     return ""
@@ -540,10 +878,14 @@ proc checkShellExecution*(policy: SecurityPolicy, command: string): string =
   if ruleDec == prdDeny:
     return "Blocked by permission deny rule (" & matchedRule & ")"
   let (isDang, why) = classifyDangerousCommand(command)
-  if isDang:
-    return policy.askOrDeny(paShellCommand, command, why)
-  if ruleDec == prdAsk:
-    return policy.askOrDeny(paShellCommand, command, "Matched permission ask rule: " & matchedRule)
+  let reason = if isDang: why
+    elif ruleDec == prdAsk: "Matched permission ask rule: " & matchedRule
+    else: ""
+  if extraReason.len > 0:
+    return policy.askOrDeny(paShellCommand, command,
+      if reason.len > 0: reason & "\n" & extraReason else: extraReason)
+  if reason.len > 0:
+    return policy.askOrDeny(paShellCommand, command, reason)
   if ruleDec == prdAllow:
     return ""
   if policy.mode == smStrict:

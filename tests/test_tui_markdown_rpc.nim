@@ -715,7 +715,8 @@ All args: $@""")
     let fuzzyPath = ws / "fuzzy.txt"
     writeFile(fuzzyPath, "\xEF\xBB\xBFkeep_top = 1\r\nmsg = “hello — world”   \r\nkeep_bottom = 2\r\n")
     let reg = newToolRegistry(DefaultBuiltInTools)
-    let ctx = ToolContext(cwd: ws, settings: defaultSettings(), security: newSecurityPolicy(ws, agentDir), abort: newAbortFlag())
+    let ctx = ToolContext(cwd: ws, settings: defaultSettings(),
+      security: newSecurityPolicy(ws, agentDir, smPermissive), abort: newAbortFlag())
     let editRes = reg.invokeTool("edit", %*{
       "path": "fuzzy.txt",
       "edits": [{ "oldText": "msg = \"hello - world\"", "newText": "msg = \"updated cleanly\"" }]

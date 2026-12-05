@@ -55,25 +55,19 @@ class Provider(http.server.BaseHTTPRequestHandler):
             last_user = max((i for i, m in enumerate(messages) if m["role"] == "user"), default=-1)
             results = [m["content"] for m in messages[last_user + 1:] if m["role"] == "tool"]
             prompt = users[-1] if users else ""
-            if prompt == "permission":
+            if prompt in {"permission", "permission-continue", "permission-deny"}:
                 if not results:
+                    path, content = {
+                        "permission": ("../outside-http.txt", "allowed\n"),
+                        "permission-continue": ("../outside-http.txt", "continued\n"),
+                        "permission-deny": ("../denied-http.txt", "denied\n"),
+                    }[prompt]
                     call = {"index": 0, "id": "call_1", "type": "function",
                             "function": {"name": "write",
-                                         "arguments": json.dumps({"path": "../outside-http.txt",
-                                                                  "content": "allowed\n"})}}
+                                         "arguments": json.dumps({"path": path, "content": content})}}
                     self.send_delta({"tool_calls": [call]}, "tool_calls")
                 else:
                     self.send_stream("permission ok")
-                return
-            if prompt == "permission-deny":
-                if not results:
-                    call = {"index": 0, "id": "call_1", "type": "function",
-                            "function": {"name": "write",
-                                         "arguments": json.dumps({"path": "../denied-http.txt",
-                                                                  "content": "denied\n"})}}
-                    self.send_delta({"tool_calls": [call]}, "tool_calls")
-                else:
-                    self.send_stream("permission denied")
                 return
             if prompt == "burst":
                 self.send_response(200)
@@ -191,6 +185,8 @@ def main():
             Server(("127.0.0.1", 0), Provider) as provider:
         threading.Thread(target=provider.serve_forever, daemon=True).start()
         root = Path(tmp)
+        (root / "outside-http.txt").write_text("original\n", encoding="utf-8")
+        (root / "denied-http.txt").write_text("keep\n", encoding="utf-8")
         workspace = root / "workspace"
         workspace.mkdir()
         agent = root / "agent"
@@ -293,19 +289,20 @@ def main():
             replay = read_replay(port, "test-token", session_id, 0)
             assert any(event.get("type") == "agent_end" for event in replay), replay
 
-            # Permission allow: the dialog arrives over SSE and is answered over HTTP.
+            # A session grant is offered over SSE and accepted over HTTP.
             permission_start = len(events)
             status, _ = request(port, "POST", f"/v1/sessions/{session_id}/prompt",
                                 token="test-token", body={"text": "permission"})
             assert status == 202, status
             dialog = wait_for_event(events, "dialog", permission_start)
+            assert dialog["sessionPermissionLabel"] == "Allow editing this file for the session", dialog
             status, pending = request(port, "GET", f"/v1/sessions/{session_id}/dialogs",
                                       token="test-token")
             assert status == 200 and any(d["dialogId"] == dialog["dialogId"]
                                          for d in pending["dialogs"]), pending
             status, _ = request(port, "POST",
                                 f"/v1/sessions/{session_id}/dialogs/{dialog['dialogId']}",
-                                token="test-token", body={"decision": "allow"})
+                                token="test-token", body={"decision": "allow_session"})
             assert status == 202, status
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
@@ -317,7 +314,15 @@ def main():
                                       token="test-token")
             assert pending["dialogs"] == [], pending
 
-            # Permission deny: no file is written.
+            continued_start = len(events)
+            status, _ = request(port, "POST", f"/v1/sessions/{session_id}/prompt",
+                                token="test-token", body={"text": "permission-continue"})
+            assert status == 202, status
+            wait_for_event(events, "agent_end", continued_start)
+            assert all(event.get("type") != "dialog" for event in events[continued_start:])
+            assert (root / "outside-http.txt").read_text() == "continued\n"
+
+            # Permission deny: an existing file keeps its original contents.
             deny_start = len(events)
             status, _ = request(port, "POST", f"/v1/sessions/{session_id}/prompt",
                                 token="test-token", body={"text": "permission-deny"})
@@ -332,7 +337,7 @@ def main():
                 if any(event.get("type") == "agent_end" for event in events[deny_start:]):
                     break
                 time.sleep(0.05)
-            assert not (root / "denied-http.txt").exists()
+            assert (root / "denied-http.txt").read_text() == "keep\n"
 
             status, goal = request(port, "POST", f"/v1/sessions/{session_id}/goal",
                                    token="test-token", body={"goal": "all checks pass"})

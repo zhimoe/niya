@@ -136,9 +136,11 @@ suite "Config, Auth, Models, and Trust Security":
     check resolveProjectTrust(childRepo, agentDir, ptmAsk) == true
     check resolveProjectTrust(childRepo, agentDir, ptmAsk, cliOverride = some(false)) == false
 
-    # SecurityPolicy: blocks outside-workspace writes, sensitive files, and destructive commands
+    # SecurityPolicy: permits new temp files and protects existing files and credentials.
     let policy = newSecurityPolicy(childRepo, agentDir, smBalanced)
     check policy.checkFileMutation(childRepo / "src" / "main.nim", isEdit = false) == ""
+    check policy.checkFileMutation(root / "outside.txt", isEdit = false) == ""
+    writeFile(root / "outside.txt", "another tool's output")
     check policy.checkFileMutation(root / "outside.txt", isEdit = false).len > 0
     check policy.checkFileMutation(childRepo / ".env", isEdit = false).len > 0
     check policy.checkFileMutation(childRepo / ".env.example", isEdit = false) == ""

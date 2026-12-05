@@ -49,17 +49,19 @@ class Provider(http.server.BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = request["messages"]
         users = [m["content"] for m in messages if m["role"] == "user"]
-        results = [m["content"] for m in messages if m["role"] == "tool"]
+        last_user = max((i for i, m in enumerate(messages) if m["role"] == "user"), default=-1)
+        results = [m["content"] for m in messages[last_user + 1:] if m["role"] == "tool"]
         prompt = users[-1] if users else ""
         if prompt == "hello":
             self.send_stream({"content": "acp hello"}, "stop")
             return
-        if prompt == "permission":
+        if prompt in {"permission", "permission-continue"}:
             if not results:
+                content = "allowed\n" if prompt == "permission" else "continued\n"
                 call = {"index": 0, "id": "call_1", "type": "function",
                         "function": {"name": "write",
                                      "arguments": json.dumps({"path": "../outside.txt",
-                                                              "content": "allowed\n"})}}
+                                                              "content": content})}}
                 self.send_stream({"tool_calls": [call]}, "tool_calls")
             else:
                 self.send_stream({"content": "permission ok"}, "stop")
@@ -99,13 +101,15 @@ class Client:
             raise AssertionError(f"Timed out waiting for ACP frame; stderr={stderr!r}")
 
 
-def wait_response(client, request_id, allow_permission=True):
+def wait_response(client, request_id, allow_permission=True, permission_option="allow"):
     notifications = []
     while True:
         frame = client.read_frame()
         if frame.get("method") == "session/request_permission" and allow_permission:
+            assert permission_option in {option["optionId"] for option in frame["params"]["options"]}, frame
+            notifications.append(frame)
             client.send({"jsonrpc": "2.0", "id": frame["id"],
-                         "result": {"outcome": {"outcome": "selected", "optionId": "allow"}}})
+                         "result": {"outcome": {"outcome": "selected", "optionId": permission_option}}})
             continue
         if frame.get("id") == request_id and ("result" in frame or "error" in frame):
             return frame, notifications
@@ -149,6 +153,7 @@ def main():
             Server(("127.0.0.1", 0), Provider) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         root = Path(tmp)
+        (root / "outside.txt").write_text("original\n", encoding="utf-8")
         workspace = root / "workspace"
         workspace.mkdir()
         agent = root / "agent"
@@ -193,9 +198,18 @@ def main():
             client.send({"jsonrpc": "2.0", "id": 4, "method": "session/prompt",
                          "params": {"sessionId": session_id,
                                     "prompt": [{"type": "text", "text": "permission"}]}})
-            response, _ = wait_response(client, 4)
+            response, notifications = wait_response(client, 4, permission_option="allow_session")
             assert response["result"]["stopReason"] == "end_turn", response
+            assert any(frame.get("method") == "session/request_permission" for frame in notifications)
             assert (root / "outside.txt").read_text() == "allowed\n"
+
+            client.send({"jsonrpc": "2.0", "id": 7, "method": "session/prompt",
+                         "params": {"sessionId": session_id,
+                                    "prompt": [{"type": "text", "text": "permission-continue"}]}})
+            response, notifications = wait_response(client, 7)
+            assert response["result"]["stopReason"] == "end_turn", response
+            assert all(frame.get("method") != "session/request_permission" for frame in notifications)
+            assert (root / "outside.txt").read_text() == "continued\n"
 
             client.send({"jsonrpc": "2.0", "id": 5, "method": "session/load",
                          "params": {"sessionId": session_id, "cwd": str(workspace)}})

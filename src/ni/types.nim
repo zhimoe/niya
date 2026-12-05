@@ -144,12 +144,15 @@ type
     paFileEdit = "file_edit"
     paSensitiveFile = "sensitive_file"
     paOutsideWorkspace = "outside_workspace"
+    paEditExistingFile = "edit_existing_file"
+    paCreateOutsideFile = "create_outside_file"
     paShellCommand = "shell_command"
     paMcpTool = "mcp_tool"
 
   PermissionDecision* = enum
     pdAllow
     pdDeny
+    pdAllowSession
 
   PermissionPromptCallback* = proc(action: PermissionAction, target: string, reason: string): PermissionDecision {.closure.}
 

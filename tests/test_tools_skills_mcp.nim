@@ -1,6 +1,6 @@
 # Unit and live subprocess integration tests for built-in tools, Agent Skills, MCP (stdio + HTTP SSE), and clipboard helpers.
 
-import std/[json, options, os, sets, strutils, tables, unittest]
+import std/[json, options, os, osproc, sets, strutils, tables, tempfiles, unittest]
 import ../src/ni/[types, config, trust, tools, skills, mcp, terminal_io, lsp, doctor]
 when defined(macosx) or defined(linux):
   import ../src/ni/sandbox
@@ -56,7 +56,7 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
     defer: removeDir(ws)
 
     let reg = newToolRegistry(DefaultBuiltInTools)
-    let sec = newSecurityPolicy(ws, ws / ".agent", smBalanced)
+    let sec = newSecurityPolicy(ws, ws / ".agent", smPermissive)
     let ctx = ToolContext(cwd: ws, settings: defaultSettings(), security: sec, abort: newAbortFlag())
 
     # Write & Read with offset/limit
@@ -114,6 +114,138 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
     let bTimeout = reg.invokeTool("bash", %*{ "command": "sleep 3", "timeout": 0.2 }, ctx)
     check bTimeout.isError
     check "timed out" in collectText(bTimeout.content).toLowerAscii()
+
+  test "Balanced file tools reuse session permissions and recheck the approved version":
+    let root = createTempDir("ni-balanced-", "")
+    defer: removeDir(root)
+    let ws = root / "workspace"
+    createDir(ws)
+    let reg = newToolRegistry(DefaultBuiltInTools)
+    var decisions: seq[PermissionAction]
+    var answer = pdDeny
+    var changeDuringPrompt = false
+    let policy = newSecurityPolicy(ws, ws / ".agent", smBalanced,
+      proc(action: PermissionAction, target, reason: string): PermissionDecision =
+        decisions.add(action)
+        if changeDuringPrompt:
+          writeFile(target, "changed during confirmation")
+        answer)
+    let ctx = ToolContext(cwd: ws, settings: defaultSettings(), security: policy)
+    proc writeWithTool(path, value: string): ToolOutput =
+      reg.invokeTool("write", %*{"path": path, "content": value}, ctx)
+
+    let temp = root / "diagnostic.txt"
+    check not writeWithTool(temp, "first").isError
+    for line in ["second", "third", "fourth"]:
+      check not writeWithTool(temp, line).isError
+    check decisions.len == 0
+
+    writeFile(temp, "someone else's edit")
+    check writeWithTool(temp, "overwrite").isError
+    check decisions == @[paEditExistingFile]
+    check readFile(temp) == "someone else's edit"
+    answer = pdAllowSession
+    changeDuringPrompt = true
+    check writeWithTool(temp, "stale approval").isError
+    check readFile(temp) == "changed during confirmation"
+    changeDuringPrompt = false
+    check not writeWithTool(temp, "approved edit").isError
+    check not reg.invokeTool("edit", %*{"path": temp, "edits": [
+      {"oldText": "approved edit", "newText": "second edit"}
+    ]}, ctx).isError
+    check decisions.len == 3
+    policy.rules.deny = @["write(**/diagnostic.txt)"]
+    check writeWithTool(temp, "denied by rule").isError
+    check readFile(temp) == "second edit"
+    policy.rules.deny = @[]
+
+    let outputs = root / "other-project" / "exports"
+    # A separate Git boundary inside the system temp directory requires approval.
+    createDir(root / "other-project" / ".git")
+    createDir(outputs)
+    check not writeWithTool(outputs / "a.txt", "first report").isError
+    check decisions[^1] == paCreateOutsideFile
+    check not writeWithTool(outputs / "b.txt", "second report").isError
+    check decisions.len == 4
+    writeFile(outputs / "existing.txt", "user file")
+    answer = pdDeny
+    check writeWithTool(outputs / "existing.txt", "replace").isError
+    check decisions[^1] == paEditExistingFile
+    policy.resetSessionPermissions()
+    check writeWithTool(outputs / "c.txt", "expired approval").isError
+    check decisions[^1] == paCreateOutsideFile
+
+  test "Balanced edits protect staged, unstaged and untracked Git files by path":
+    if findExe("git").len == 0:
+      skip()
+    else:
+      let root = createTempDir("ni-balanced-git-", "")
+      defer: removeDir(root)
+      proc gitFixture(args: varargs[string]) =
+        let (output, code) = execCmdEx(quoteShellCommand(@["git", "-C", root] & @args))
+        checkpoint(output)
+        require code == 0
+      gitFixture("init")
+      for name in ["clean", "staged", "unstaged", "deleted"]:
+        writeFile(root / name, "initial")
+      writeFile(root / ".gitattributes", "windows.txt text eol=crlf\n")
+      writeFile(root / "windows.txt", "initial\r\n")
+      gitFixture("add", ".")
+      gitFixture("-c", "user.name=Ni Test", "-c", "user.email=ni@example.test",
+        "-c", "commit.gpgsign=false", "commit", "-m", "Baseline")
+      writeFile(root / "staged", "staged")
+      gitFixture("add", "staged")
+      writeFile(root / "unstaged", "user edit")
+      writeFile(root / "untracked", "user file")
+      removeFile(root / "deleted")
+
+      var targets: seq[string]
+      let policy = newSecurityPolicy(root, root / ".agent", smBalanced,
+        proc(action: PermissionAction, target, reason: string): PermissionDecision =
+          targets.add(extractFilename(target))
+          pdDeny)
+      let ctx = ToolContext(cwd: root, settings: defaultSettings(), security: policy)
+      let reg = newToolRegistry(DefaultBuiltInTools)
+      for name in ["clean", "new", "clean", "new", "windows.txt"]:
+        check not reg.invokeTool("write", %*{"path": name, "content": name & " by Ni"}, ctx).isError
+      check targets.len == 0
+      for name in ["staged", "unstaged", "untracked", "deleted"]:
+        check reg.invokeTool("write", %*{"path": name, "content": "overwrite"}, ctx).isError
+      check targets == @["staged", "unstaged", "untracked", "deleted"]
+      check not fileExists(root / "deleted")
+      writeFile(root / "clean", "outside edit")
+      check reg.invokeTool("write", %*{"path": "clean", "content": "overwrite"}, ctx).isError
+      check readFile(root / "clean") == "outside edit"
+
+  when defined(macosx) or defined(linux):
+    test "Balanced model Shell writes and cleans its own scratch before requesting broader access":
+      if defined(linux) and findExe("bwrap").len == 0:
+        skip()
+      else:
+        let ws = createTempDir("ni-balanced-shell-", "")
+        defer: removeDir(ws)
+        writeFile(ws / "user.txt", "keep me")
+        var prompts = 0
+        let policy = newSecurityPolicy(ws, ws / ".agent", smBalanced,
+          proc(action: PermissionAction, target, reason: string): PermissionDecision =
+            inc prompts
+            pdDeny)
+        defer: policy.resetSessionPermissions()
+        let ctx = ToolContext(cwd: ws, settings: defaultSettings(), security: policy, abort: newAbortFlag())
+        let reg = newToolRegistry(DefaultBuiltInTools)
+        let scoped = reg.invokeTool("bash", %*{"command":
+          """printf build > "$NI_SCRATCH_DIR/obj" && rm "$NI_SCRATCH_DIR/obj" && printf log > "$TMPDIR/log""""}, ctx)
+        checkpoint(collectText(scoped.content))
+        require not scoped.isError
+        let scratch = policy.scratchDir
+        check readFile(scratch / "log") == "log"
+        check reg.invokeTool("bash", %*{"command": "rm user.txt"}, ctx).isError
+        check prompts == 0
+        check reg.invokeTool("bash", %*{"command": "rm user.txt", "requestWriteAccess": true}, ctx).isError
+        check prompts == 1
+        check readFile(ws / "user.txt") == "keep me"
+        policy.resetSessionPermissions()
+        check not dirExists(scratch)
 
   test "Tool output byte limits preserve UTF-8 characters at both edges":
     check truncateHead("ab中😀", maxBytes = 4).content == "ab"

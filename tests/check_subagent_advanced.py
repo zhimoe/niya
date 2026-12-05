@@ -94,6 +94,10 @@ class Provider(http.server.BaseHTTPRequestHandler):
             assert "write" in tools, tools
             if not results:
                 self.send_stream({"tool_calls": [
+                    call("edit", {"path": "base.txt", "edits": [
+                        {"oldText": "base", "newText": "worktree edit"}]})]}, "tool_calls")
+            elif len(results) == 1:
+                self.send_stream({"tool_calls": [
                     call("write", {"path": "worktree.txt", "content": "worktree wrote\n"})]}, "tool_calls")
             else:
                 self.send_stream({"content": "worktree done"}, "stop")
@@ -134,7 +138,9 @@ class Provider(http.server.BaseHTTPRequestHandler):
                 assert job["status"] == "completed", job
                 assert job["worktree"]["branch"].startswith("ni/"), job
                 assert job["worktree"]["changed"], job
-                assert (Path(job["worktree"]["path"]) / "worktree.txt").exists(), job
+                worktree = Path(job["worktree"]["path"])
+                assert (worktree / "worktree.txt").read_text() == "worktree wrote\n", job
+                assert (worktree / "base.txt").read_text() == "worktree edit\n", job
                 self.send_stream({"content": "worktree verified"}, "stop")
             return
         if prompt == "background-fork":
@@ -227,6 +233,7 @@ def main():
         if git:
             out = run_cli(binary, command, "worktree", workspace, env)
             assert "worktree verified" in out, out
+            assert (workspace / "base.txt").read_text() == "base\n"
 
         rpc_command = command + ["--mode", "rpc"]
         process = subprocess.Popen(rpc_command, cwd=workspace, env=env, stdin=subprocess.PIPE,

@@ -192,7 +192,7 @@ proc promptBlocks(params: JsonNode): tuple[text: string, images: seq[ContentBloc
   if result.text.strip().len == 0 and result.images.len == 0:
     result.error = "prompt contains no text or images"
 
-proc permissionOptions(): JsonNode
+proc permissionOptions(action: PermissionAction): JsonNode
 proc askPermission(state: AcpState, action: PermissionAction, target, reason: string): PermissionDecision
 
 proc buildSession(state: AcpState, cwd: string, existing: SessionManager = nil): RuntimeBundle =
@@ -264,11 +264,12 @@ proc versionResponse(state: AcpState): JsonNode =
       "authMethods": []
     }
 
-proc permissionOptions(): JsonNode =
-  %*[
-    {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
-    {"optionId": "reject", "name": "Reject", "kind": "reject_once"}
-  ]
+proc permissionOptions(action: PermissionAction): JsonNode =
+  result = %*[{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}]
+  let sessionLabel = action.sessionPermissionLabel()
+  if sessionLabel.len > 0:
+    result.add(%*{"optionId": "allow_session", "name": sessionLabel, "kind": "allow_always"})
+  result.add(%*{"optionId": "reject", "name": "Reject", "kind": "reject_once"})
 
 proc askPermission(state: AcpState, action: PermissionAction, target, reason: string): PermissionDecision =
   ## Called synchronously on the prompt thread; waits for a client response.
@@ -281,8 +282,8 @@ proc askPermission(state: AcpState, action: PermissionAction, target, reason: st
     if state.version == 1:
       %*{
         "sessionId": state.session.rt.session.id,
-        "toolCall": {"toolCallId": "ni-tool", "title": title},
-        "options": permissionOptions()
+        "toolCall": {"toolCallId": "ni-tool", "title": title & "\n" & target},
+        "options": permissionOptions(action)
       }
     else:
       %*{
@@ -290,7 +291,7 @@ proc askPermission(state: AcpState, action: PermissionAction, target, reason: st
         "title": title,
         "description": target,
         "subject": {"type": "tool_call", "toolCall": {"toolCallId": "ni-tool"}},
-        "options": permissionOptions()
+        "options": permissionOptions(action)
       }
   if state.version == 2:
     state.sendUpdate(%*{"sessionUpdate": "state_update", "state": "requires_action"})
@@ -311,6 +312,8 @@ proc askPermission(state: AcpState, action: PermissionAction, target, reason: st
         let optionId = outcome{"optionId"}.getStr()
         if optionId in ["allow", "allow_once"]:
           return pdAllow
+        if optionId == "allow_session" and action.sessionPermissionLabel().len > 0:
+          return pdAllowSession
         return pdDeny
       if outcome.kind == JString and outcome.getStr() == "allow":
         return pdAllow

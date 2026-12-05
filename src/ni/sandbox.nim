@@ -1,11 +1,9 @@
 # OS process sandbox profiles and the reserved Codemode interface.
 
-import std/[json, os, strutils, tables]
-when defined(macosx) or defined(linux):
-  import std/tempfiles
+import std/[json, os, strutils, tables, tempfiles]
 import ./[types, trust]
 
-proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode) =
+proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "") =
   if mode == sandboxOff:
     return
   when defined(macosx) or defined(linux):
@@ -21,7 +19,8 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode) =
       let sandboxExe = findExe("bwrap")
       if sandboxExe.len == 0:
         raise newException(IOError, "The Linux sandbox requires bubblewrap (bwrap)")
-    let scratch = expandFilename(createTempDir("ni-sandbox-", ""))
+    let scratch = if scratchDir.len > 0: scratchDir
+      else: expandFilename(createTempDir("ni-sandbox-", ""))
     policy.sandboxTempDir = scratch
     policy.sandboxMode = mode
     let rawHome = getHomeDir().strip(leading = false, chars = {'/', '\\'})
@@ -110,6 +109,21 @@ proc closeSandbox*(policy: SecurityPolicy) =
     try: removeDir(policy.sandboxTempDir)
     except OSError: discard
     policy.sandboxTempDir = ""
+
+proc ensureScratchShell*(policy: SecurityPolicy) =
+  if policy.scratchDir.len == 0:
+    let dir = createTempDir("ni-session-", "")
+    try:
+      when defined(posix):
+        setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec})
+      policy.scratchDir = expandFilename(dir)
+    except CatchableError:
+      removeDir(dir)
+      raise
+  if policy.scratchShell.isNil:
+    let isolated = newSecurityPolicy(policy.cwd, policy.agentDir)
+    isolated.configureSandbox(sandboxReadOnly, policy.scratchDir)
+    policy.scratchShell = isolated.sandboxWrap
 
 type
   CodeModeResult* = object

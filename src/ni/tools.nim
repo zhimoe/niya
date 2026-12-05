@@ -5,7 +5,7 @@ when defined(windows):
   import std/winlean
 else:
   import std/posix
-import ./[types, config, trust, provider, utf8, redaction]
+import ./[types, config, trust, provider, utf8, redaction, taint, sandbox]
 
 const
   DefaultMaxLines* = 2000
@@ -416,6 +416,16 @@ proc execReadTool(args: JsonNode, ctx: ToolContext): ToolOutput =
 
 # 2. `write` tool
 
+proc buildSimpleUnifiedDiff*(displayPath, beforeText, afterText: string, contextLines = 3): string
+
+proc permissionPreview(path, before, after: string): string =
+  const maxPreviewBytes = 3000
+  if before.len + after.len <= maxPreviewBytes and '\0' notin before and '\0' notin after:
+    let diff = buildSimpleUnifiedDiff(path, before, after)
+    if diff.len <= maxPreviewBytes:
+      return diff
+  "Replace " & $before.len & " bytes with " & $after.len & " bytes"
+
 proc execWriteTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   let rawPath = args{"path"}.getStr("").strip()
   if rawPath.len == 0:
@@ -425,9 +435,9 @@ proc execWriteTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   let content = args["content"].getStr()
   let fullPath = resolvePathFrom(rawPath, ctx.cwd)
 
-  let deny = ctx.security.checkFileMutation(fullPath, isEdit = false)
-  if deny.len > 0:
-    return errorOutput(deny)
+  var permit = ctx.security.beginFileMutation(fullPath, isEdit = false)
+  if permit.error.len > 0:
+    return errorOutput(permit.error)
 
   var before: Option[string] = none(string)
   var skipped = ""
@@ -442,11 +452,18 @@ proc execWriteTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   if skipped.len == 0 and content.len > MaxFileSnapshotBytes:
     skipped = "new contents exceed the snapshot size limit"
 
+  let preview = if permit.needsConfirmation() and before.isSome:
+      redactToolText(permissionPreview(rawPath, before.get, content), ctx.settings.safety)
+    else: ""
+  let denial = ctx.security.confirmFileMutation(permit, preview)
+  if denial.len > 0:
+    return errorOutput(denial)
+
   try:
     let dir = parentDir(fullPath)
     if dir.len > 0 and not dirExists(dir):
       createDir(dir)
-    writeFile(fullPath, content)
+    ctx.security.commitFileMutation(permit, content)
     var outp = okTextOutput("Successfully wrote " & $content.len & " bytes to " & rawPath)
     outp.mutations = @[FileMutation(
       path: fullPath,
@@ -483,7 +500,7 @@ proc normalizeEditArgs(args: JsonNode): seq[EditBlock] =
      args["oldText"].kind == JString and args["newText"].kind == JString:
     result.add(EditBlock(oldText: args["oldText"].getStr(), newText: args["newText"].getStr()))
 
-proc buildSimpleUnifiedDiff*(displayPath, beforeText, afterText: string, contextLines = 3): string =
+proc buildSimpleUnifiedDiff*(displayPath, beforeText, afterText: string, contextLines: int): string =
   ## Produce a concise, readable unified diff around changed line ranges.
   let oldLines = beforeText.split('\n')
   let newLines = afterText.split('\n')
@@ -595,9 +612,9 @@ proc execEditTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   if not fileExists(fullPath):
     return errorOutput("Could not edit file (not found): " & rawPath)
 
-  let deny = ctx.security.checkFileMutation(fullPath, isEdit = true)
-  if deny.len > 0:
-    return errorOutput(deny)
+  var permit = ctx.security.beginFileMutation(fullPath, isEdit = true)
+  if permit.error.len > 0:
+    return errorOutput(permit.error)
 
   var rawFile = ""
   try:
@@ -655,8 +672,16 @@ proc execEditTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   let finalText = (if hasBom: "\xEF\xBB\xBF" else: "") &
                   (if usesCrlf: updatedNorm.replace("\n", "\r\n") else: updatedNorm)
 
+  let preview = if permit.needsConfirmation():
+      redactToolText(if diffText.len <= 3000 and '\0' notin diffText: diffText
+        else: "Replace " & $rawFile.len & " bytes with " & $finalText.len & " bytes", ctx.settings.safety)
+    else: ""
+  let denial = ctx.security.confirmFileMutation(permit, preview)
+  if denial.len > 0:
+    return errorOutput(denial)
+
   try:
-    writeFile(fullPath, finalText)
+    ctx.security.commitFileMutation(permit, finalText)
   except CatchableError as e:
     return errorOutput("Failed to write edited file " & rawPath & ": " & e.msg)
 
@@ -720,8 +745,8 @@ proc resolvePowerShellExe*(): tuple[exe: string, baseArgs: seq[string]] =
       return (winPs, baseFlags)
   return ("", @[])
 
-proc buildChildEnv(ctx: ToolContext): StringTableRef =
-  result = ctx.security.processEnvironment()
+proc buildChildEnv(ctx: ToolContext, scratchOnly = false): StringTableRef =
+  result = ctx.security.processEnvironment(scratchOnly)
   result["NI_CWD"] = ctx.cwd
   result["PI_CWD"] = ctx.cwd
   if ctx.modelId.len > 0:
@@ -737,10 +762,6 @@ proc execShellCommon(shellKind: string, exe: string, baseArgs: seq[string], args
     return errorOutput("Missing required parameter: command")
   if exe.len == 0:
     return errorOutput(shellKind & " executable was not found on this system.")
-
-  let deny = ctx.security.checkShellExecution(rawCmd)
-  if deny.len > 0:
-    return errorOutput(deny)
 
   let timeoutSec = if args.hasKey("timeout") and args["timeout"].kind in {JInt, JFloat}:
     args["timeout"].getFloat()
@@ -758,8 +779,31 @@ proc execShellCommon(shellKind: string, exe: string, baseArgs: seq[string], args
     return errorOutput("Working directory does not exist: " & ctx.cwd)
 
   try:
-    let (spawnExe, spawnArgs) = ctx.security.wrapProcess(exe, baseArgs & @[fullCmd], ctx.cwd)
-    let res = runProcessCapture(spawnExe, spawnArgs, ctx.cwd, buildChildEnv(ctx), timeoutSec, ctx.abort,
+    var scratchOnly = false
+    var extraReason = ""
+    if not ctx.security.isNil and ctx.security.mode == smBalanced:
+      if args{"requestWriteAccess"}.getBool(false):
+        if ctx.security.workspaceReadsOnly or ctx.security.sandboxMode == sandboxReadOnly:
+          return errorOutput("A read-only policy prohibits broader Shell writes.")
+        extraReason = if ctx.security.sandboxMode == sandboxWorkspaceWrite:
+            "Allow this command to write in the workspace sandbox"
+          else: "Allow this command to run with the user's filesystem and network access"
+      else:
+        try:
+          ctx.security.ensureScratchShell()
+          scratchOnly = true
+        except CatchableError as e:
+          if ctx.security.sandboxMode != sandboxReadOnly:
+            extraReason = "The scratch-only Shell sandbox is unavailable: " & e.msg &
+              "\nAllow this command with the configured process permissions"
+    let deny = ctx.security.checkShellExecution(rawCmd, extraReason)
+    if deny.len > 0:
+      return errorOutput(deny)
+    let argv = baseArgs & @[fullCmd]
+    let (spawnExe, spawnArgs) =
+      if scratchOnly: ctx.security.scratchShell(exe, argv, ctx.cwd)
+      else: ctx.security.wrapProcess(exe, argv, ctx.cwd)
+    let res = runProcessCapture(spawnExe, spawnArgs, ctx.cwd, buildChildEnv(ctx, scratchOnly), timeoutSec, ctx.abort,
       onOutput = ctx.onOutput)
     if res.aborted:
       return errorOutput("Command aborted by user")
@@ -784,6 +828,8 @@ proc execShellCommon(shellKind: string, exe: string, baseArgs: seq[string], args
                    (if fullPath.len > 0: " Full output saved to " & fullPath else: "") & "]")
     if res.exitCode != 0:
       rendered.add("\n[Command exited with code " & $res.exitCode & "]")
+      if scratchOnly:
+        rendered.add("\n[Balanced Shell: use NI_SCRATCH_DIR for output. Request write access only if the command needs broader access.]")
       return ToolOutput(content: @[textBlock(rendered)], isError: true, fullOutputPath: fullPath)
     return okTextOutput(rendered, fullPath = fullPath)
   except CatchableError as e:
@@ -1319,7 +1365,8 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
     snippet: "Execute shell commands (git, build, test, etc.)",
     guidelines: @[
       "Do not use bash for routine file reading, searching, or listing (cat, sed, head, tail, grep, rg, find, ls); use the dedicated read/grep/find/ls tools instead.",
-      "Commands in bash already run in <cwd>; omit redundant 'cd <cwd> && ' prefixes."
+      "Commands in bash already run in <cwd>; omit redundant 'cd <cwd> && ' prefixes.",
+      "In balanced mode, write build outputs, caches, and logs to `$NI_SCRATCH_DIR`. Use write/edit for project files."
     ],
     exposure: teDirect,
     namespace: "builtin",
@@ -1327,7 +1374,8 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
       "type": "object",
       "properties": {
         "command": { "type": "string", "description": "Shell command line to execute" },
-        "timeout": { "type": "number", "description": "Optional timeout in seconds" }
+        "timeout": { "type": "number", "description": "Optional timeout in seconds" },
+        "requestWriteAccess": { "type": "boolean", "description": "In balanced mode, ask before running this command with broader filesystem or network access" }
       },
       "required": ["command"]
     },
@@ -1339,14 +1387,15 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
       name: "powershell",
       description: "Execute a PowerShell command (`pwsh` or Windows PowerShell) with -NoProfile -NonInteractive.",
       snippet: "Execute PowerShell commands (Windows native automation and cmdlets)",
-      guidelines: @[],
+      guidelines: @["In balanced mode, write build outputs, caches, and logs to `$env:NI_SCRATCH_DIR`. Use write/edit for project files."],
       exposure: teDirect,
       namespace: "builtin",
       parameters: %*{
         "type": "object",
         "properties": {
           "command": { "type": "string", "description": "PowerShell script/command to execute" },
-          "timeout": { "type": "number", "description": "Optional timeout in seconds" }
+          "timeout": { "type": "number", "description": "Optional timeout in seconds" },
+          "requestWriteAccess": { "type": "boolean", "description": "In balanced mode, ask before running this command with broader filesystem or network access" }
         },
         "required": ["command"]
       },

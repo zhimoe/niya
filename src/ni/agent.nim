@@ -641,6 +641,7 @@ proc switchSession*(rt: AgentRuntime, session: SessionManager) =
     if not rt.subagentManager.isNil:
       rt.subagentManager.close()
       rt.subagentManager = nil
+    rt.security.resetSessionPermissions()
     rt.session.close()
     rt.session = session
     rt.goalStore = openGoalStore(session)
@@ -708,6 +709,7 @@ proc close*(rt: AgentRuntime) =
     rt.lspManager.closeAll()
   if not rt.security.isNil:
     rt.security.prompt = nil
+    rt.security.resetSessionPermissions()
   deinitLock(rt.queueLock)
   deinitLock(rt.statusLock)
 

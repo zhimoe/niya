@@ -265,12 +265,20 @@ proc removeDialog(session: HttpSession, id: string, dialog: DialogInfo) =
     session.dialogs.del(id)
   release(session.dialogsLock)
 
+proc sessionPermissionOption(action: string): string =
+  for candidate in [paEditExistingFile, paCreateOutsideFile]:
+    if action == $candidate:
+      return candidate.sessionPermissionLabel()
+
 proc resolveDialog(session: HttpSession, id, decision: string): bool =
   acquire(session.dialogsLock)
   if not session.dialogs.hasKey(id):
     release(session.dialogsLock)
     return false
   let dialog = session.dialogs[id]
+  if decision == "allow_session" and sessionPermissionOption(dialog.action).len == 0:
+    release(session.dialogsLock)
+    raise newException(ValueError, "This dialog does not offer session approval")
   dialog.decision = decision
   dialog.resolved.store(true, moRelease)
   session.dialogs.del(id)
@@ -282,7 +290,8 @@ proc listDialogs(session: HttpSession): JsonNode =
   acquire(session.dialogsLock)
   for id, dialog in session.dialogs:
     result.add(%*{"dialogId": id, "kind": dialog.kind, "action": dialog.action,
-      "target": dialog.target, "reason": dialog.reason})
+      "target": dialog.target, "reason": dialog.reason,
+      "sessionPermissionLabel": sessionPermissionOption(dialog.action)})
   release(session.dialogsLock)
 
 proc httpPermission(session: HttpSession, action: PermissionAction,
@@ -297,7 +306,8 @@ proc httpPermission(session: HttpSession, action: PermissionAction,
       "kind": "permission",
       "action": $action,
       "target": target,
-      "reason": reason
+      "reason": reason,
+      "sessionPermissionLabel": action.sessionPermissionLabel()
     }))
     let deadline = epochTime() + 60
     while epochTime() < deadline:
@@ -305,7 +315,10 @@ proc httpPermission(session: HttpSession, action: PermissionAction,
         acquire(session.dialogsLock)
         let decision = dialog.decision
         release(session.dialogsLock)
-        return (if decision == "allow": pdAllow else: pdDeny)
+        return (case decision
+          of "allow": pdAllow
+          of "allow_session": pdAllowSession
+          else: pdDeny)
       if session.closed.load(moAcquire) or session.closing.load(moAcquire):
         return pdDeny
       if session.abort.aborted:
@@ -960,10 +973,14 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
         var decision = body{"decision"}.getStr("").toLowerAscii()
         if decision.len == 0:
           decision = body{"optionId"}.getStr("").toLowerAscii()
-        if decision notin ["allow", "deny"]:
-          await respondError(req, Http400, "decision must be allow or deny")
+        if decision notin ["allow", "allow_session", "deny"]:
+          await respondError(req, Http400, "decision must be allow, allow_session, or deny")
           return
-        if resolveDialog(session, parts[5], decision):
+        let resolved = try: resolveDialog(session, parts[5], decision)
+          except ValueError as e:
+            await respondError(req, Http400, e.msg)
+            return
+        if resolved:
           await respondJson(req, Http202, %*{"resolved": true})
         else:
           await respondError(req, Http404, "Unknown dialog")

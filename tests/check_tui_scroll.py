@@ -162,6 +162,7 @@ with tempfile.TemporaryDirectory(prefix="ni-scroll-") as tmp, \
 
     workspace = root / "workspace"
     workspace.mkdir()
+    (workspace / "second.txt").write_text("second file\n")
     git = shutil.which("git")
     if git:
         def git_run(*args):
@@ -362,7 +363,6 @@ with tempfile.TemporaryDirectory(prefix="ni-scroll-") as tmp, \
         assert len(model_requests) == 1
 
         (workspace / "first.txt").write_text("first file\n")
-        (workspace / "second.txt").write_text("second file\n")
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 80, 0, 0))
         read_repaints(master, marker=b"\x1b[2J")
         os.write(master, b"\x1b[F")
@@ -382,6 +382,9 @@ with tempfile.TemporaryDirectory(prefix="ni-scroll-") as tmp, \
         assert set(re.findall(rb"\x1b\[(\d+);1H", update)) == {str(thought_row).encode()}, update
         assert b"\x1b[2J" not in update
         finish_thought.set()
+        if not git:
+            read_repaints(master, marker=b"Allow once")
+            os.write(master, b"1")
         completed = read_repaints(master, marker=b"Activity complete")
         apply_repaints(activity_screen, completed)
         collapsed = b"\n".join(activity_screen.values())

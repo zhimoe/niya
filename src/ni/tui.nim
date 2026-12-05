@@ -1347,22 +1347,31 @@ proc interactiveProjectTrustPrompt*(projectPath: string): Option[tuple[trusted: 
 proc interactiveSecurityPrompt*(action: PermissionAction, target: string, reason: string): PermissionDecision =
   if not isInteractiveTerminal():
     return pdDeny
-  let shortTarget = if target.len > 100: target[0 ..< utf8BoundaryBefore(target, 97)] & "..." else: target
+  let safeTarget = fitScreenRow(stripAnsi(target).replace("\n", "\\n").replace("\r", "\\r"), high(int))
+  var reasonLines: seq[string] = @[]
+  for line in reason.splitLines():
+    reasonLines.add(fitScreenRow(stripAnsi(line), high(int)))
+  var options = @[QuestionOption(label: "Allow once", description: "Permit this operation")]
+  let sessionLabel = action.sessionPermissionLabel()
+  if sessionLabel.len > 0:
+    options.add(QuestionOption(label: sessionLabel,
+      description: "Expires when the session changes or closes"))
+  options.add(QuestionOption(label: "Deny", description: "Block this operation and inform the agent"))
   let ans = promptQuestionWidget(AskQuestionItem(
     id: "sec_prompt",
     header: "Security Guard",
-    question: reason & "\n  Target: " & shortTarget,
-    options: @[
-      QuestionOption(label: "Allow once", description: "Permit this operation"),
-      QuestionOption(label: "Deny", description: "Block this operation and inform the agent")
-    ],
+    question: reasonLines.join("\n") & "\n  Target: " & safeTarget,
+    options: options,
     multiSelect: false,
     allowOther: false
   ))
-  if not ans.cancelled and ans.selected.len > 0 and ans.selected[0] == "Allow once":
-    pdAllow
-  else:
-    pdDeny
+  if ans.cancelled or ans.selected.len == 0:
+    return pdDeny
+  if ans.selected[0] == "Allow once":
+    return pdAllow
+  if sessionLabel.len > 0 and ans.selected[0] == sessionLabel:
+    return pdAllowSession
+  pdDeny
 
 # Print (-p) and JSONL (--mode json) non-interactive runners
 

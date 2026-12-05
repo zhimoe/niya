@@ -174,6 +174,7 @@ proc runSubagentWorker*(): int =
   defer:
     if not rt.subagentManager.isNil:
       rt.subagentManager.close()
+    rt.close()
 
   var firstRun = true
   var schema = request.outputSchema
