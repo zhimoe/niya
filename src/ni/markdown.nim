@@ -16,6 +16,13 @@ type
     committedBlockWidth: int
     ephemeralLineCount: int    # Erasable tail lines currently on screen
     maxWidth*: int
+    fenceCacheStart: int
+    fenceCacheWidth: int
+    fenceCacheLang: string
+    fenceCacheCh: char
+    fenceCacheCnt: int
+    fenceCacheScanned: int
+    fenceCacheLines: seq[string]
 
 const CommonCodeKeywords = toHashSet([
   # Nim
@@ -133,6 +140,8 @@ proc highlightCodeLine*(line: string, lang: string): string =
   let slashComments = normLang in ["ts", "tsx", "js", "jsx", "typescript", "javascript", "go", "golang", "rs", "rust", "c", "cpp", "cc", "h", "hpp", "java", "kt", "swift", "zig", "csharp", "cs", "dart", "scala", "proto", "css", "scss"]
   let dashComments = normLang in ["sql", "lua", "haskell", "hs"]
   let isShell = normLang in ["sh", "bash", "zsh", "shell"]
+  let allowBacktickStrings = normLang in ["ts", "tsx", "js", "jsx", "typescript", "javascript", "go", "golang"]
+  let isRust = normLang in ["rs", "rust"]
 
   result = newStringOfCap(line.len + 48)
   var i = 0
@@ -151,9 +160,9 @@ proc highlightCodeLine*(line: string, lang: string): string =
       break
 
     # String literals
-    if ch in {'"', '\''} or (ch == '`' and normLang in ["ts", "tsx", "js", "jsx", "typescript", "javascript", "go", "golang"]):
+    if ch in {'"', '\''} or (ch == '`' and allowBacktickStrings):
       # Avoid treating Rust lifetime `'a` as an unclosed string literal
-      if ch == '\'' and normLang in ["rs", "rust"] and i + 1 < line.len and line[i + 1] in {'a'..'z', 'A'..'Z', '_'} and
+      if ch == '\'' and isRust and i + 1 < line.len and line[i + 1] in {'a'..'z', 'A'..'Z', '_'} and
          (i + 2 >= line.len or line[i + 2] != '\''):
         let start = i
         i += 2
@@ -209,9 +218,7 @@ proc highlightCodeLine*(line: string, lang: string): string =
           result.add(styleKeyword(ident))
         else:
           result.add(ident)
-      elif ident in CommonCodeKeywords or (normLang in ["nim", "py", "python"] and ident == "if"):
-        result.add(styleKeyword(ident))
-      elif ident == "if":
+      elif ident in CommonCodeKeywords or ident == "if":
         result.add(styleKeyword(ident))
       elif ident in CommonTypeAndLiterals or (ident[0] in {'A'..'Z'} and ident.len >= 2):
         result.add(styleTypeLit(ident))
@@ -930,10 +937,22 @@ proc renderMarkdownText*(markdown: string, maxWidth = 88): string =
 
 # Scrollback-Safe Live Streaming Markdown Renderer
 
+proc resetFenceCache(smr: StreamMarkdownRenderer) =
+  smr.fenceCacheStart = -1
+  smr.fenceCacheWidth = 0
+  smr.fenceCacheLang = ""
+  smr.fenceCacheCh = '\0'
+  smr.fenceCacheCnt = 0
+  smr.fenceCacheScanned = 0
+  smr.fenceCacheLines.setLen(0)
+
 proc newStreamMarkdownRenderer*(maxWidth = 0): StreamMarkdownRenderer =
   ## Create a streaming Markdown renderer that commits finished blocks and redraws the active tail.
   let (cols, _) = terminalSize()
-  StreamMarkdownRenderer(maxWidth: (if maxWidth > 0: maxWidth else: max(32, cols - 2)))
+  StreamMarkdownRenderer(
+    maxWidth: (if maxWidth > 0: maxWidth else: max(32, cols - 2)),
+    fenceCacheStart: -1
+  )
 
 proc findLastCommittedBoundary(buf: string, fromIdx: int): int =
   ## Find the last safe block boundary after the committed prefix.
@@ -969,6 +988,55 @@ proc findLastCommittedBoundary(buf: string, fromIdx: int): int =
 
   lastSafe
 
+proc emitCachedCodeFence(
+  smr: StreamMarkdownRenderer,
+  width, maxErasableLines: int,
+  committedLines, activeTailLines: var seq[string]
+) =
+  ## Incrementally highlight newly completed code-fence lines and split into committed + active tail.
+  let clampedWidth = clamp(width, 24, 300)
+  var scanPos = smr.fenceCacheScanned
+  while scanPos < smr.rawBuffer.len:
+    let nl = smr.rawBuffer.find('\n', scanPos)
+    if nl < 0:
+      break
+    var lineEnd = nl
+    if lineEnd > scanPos and smr.rawBuffer[lineEnd - 1] == '\r':
+      dec lineEnd
+    let codeLine = smr.rawBuffer[scanPos ..< lineEnd]
+    smr.fenceCacheLines.add("  " & highlightCodeLine(codeLine, smr.fenceCacheLang))
+    scanPos = nl + 1
+  smr.fenceCacheScanned = scanPos
+
+  var partialLine = ""
+  var hasPartial = false
+  if scanPos < smr.rawBuffer.len:
+    var pEnd = smr.rawBuffer.len
+    if pEnd > scanPos and smr.rawBuffer[pEnd - 1] == '\r':
+      dec pEnd
+    let rawPartial = smr.rawBuffer[scanPos ..< pEnd]
+    if not isPartialStreamFenceTail(rawPartial, smr.fenceCacheCh, smr.fenceCacheCnt):
+      partialLine = "  " & highlightCodeLine(rawPartial, smr.fenceCacheLang)
+      hasPartial = true
+
+  let bottomRule = "  " & styleBorder("─".repeat(min(clampedWidth - 4, 51)))
+  let totalCount = smr.fenceCacheLines.len + (if hasPartial: 1 else: 0) + 1
+  var firstTailLine = smr.committedExtraLines
+  let cap = if maxErasableLines > 0: max(4, maxErasableLines) else: 48
+  if totalCount - smr.committedExtraLines > cap:
+    let commitEnd = min(totalCount - cap, smr.fenceCacheLines.len)
+    if commitEnd > smr.committedExtraLines:
+      for idx in smr.committedExtraLines ..< commitEnd:
+        committedLines.add(smr.fenceCacheLines[idx])
+      smr.committedExtraLines = commitEnd
+      smr.committedBlockWidth = width
+      firstTailLine = commitEnd
+  for idx in firstTailLine ..< smr.fenceCacheLines.len:
+    activeTailLines.add(smr.fenceCacheLines[idx])
+  if hasPartial:
+    activeTailLines.add(partialLine)
+  activeTailLines.add(bottomRule)
+
 proc stepStreamMarkdown*(
   smr: StreamMarkdownRenderer,
   delta: string,
@@ -978,7 +1046,25 @@ proc stepStreamMarkdown*(
   if delta.len > 0:
     smr.rawBuffer.add(delta)
 
-  let nextBoundary = findLastCommittedBoundary(smr.rawBuffer, smr.committedSourceLen)
+  var fenceStillOpen = false
+  if smr.fenceCacheStart == smr.committedSourceLen and smr.fenceCacheStart >= 0:
+    # Fast path: check only newly arrived complete lines for the closing fence.
+    fenceStillOpen = true
+    var p = smr.fenceCacheScanned
+    while p < smr.rawBuffer.len:
+      let nl = smr.rawBuffer.find('\n', p)
+      if nl < 0:
+        break
+      var le = nl
+      if le > p and smr.rawBuffer[le - 1] == '\r':
+        dec le
+      if isFenceClose(smr.rawBuffer[p ..< le], smr.fenceCacheCh, smr.fenceCacheCnt):
+        fenceStillOpen = false
+        break
+      p = nl + 1
+
+  let nextBoundary = if fenceStillOpen: smr.committedSourceLen
+                     else: findLastCommittedBoundary(smr.rawBuffer, smr.committedSourceLen)
   if nextBoundary > smr.committedSourceLen:
     let newlyCompleted = smr.rawBuffer[smr.committedSourceLen ..< nextBoundary]
     let width = if smr.committedBlockWidth > 0: smr.committedBlockWidth else: smr.maxWidth
@@ -991,6 +1077,13 @@ proc stepStreamMarkdown*(
     smr.committedSourceLen = nextBoundary
     smr.committedExtraLines = 0
     smr.committedBlockWidth = 0
+    smr.resetFenceCache()
+
+  if fenceStillOpen:
+    let width = if smr.committedBlockWidth > 0: smr.committedBlockWidth else: smr.maxWidth
+    if smr.fenceCacheWidth == clamp(width, 24, 300):
+      smr.emitCachedCodeFence(width, maxErasableLines, result.committedLines, result.activeTailLines)
+      return
 
   let tailSource = if smr.committedSourceLen < smr.rawBuffer.len:
     smr.rawBuffer[smr.committedSourceLen .. ^1]
@@ -999,30 +1092,30 @@ proc stepStreamMarkdown*(
 
   if tailSource.strip().len > 0:
     let width = if smr.committedBlockWidth > 0: smr.committedBlockWidth else: smr.maxWidth
-    let tailLines = renderMarkdown(tailSource, width)
     let firstLineEnd = tailSource.find('\n')
-    let isCodeFence = firstLineEnd >= 0 and parseFenceOpen(tailSource[0 ..< firstLineEnd]).isFence
-    var firstTailLine = smr.committedExtraLines
-    if maxErasableLines > 0:
-      let cap = max(4, maxErasableLines)
-      firstTailLine = max(smr.committedExtraLines, tailLines.len - cap)
-      # Later table rows and inline closers can change already-rendered lines. Only code fence lines are stable here.
-      if firstTailLine > smr.committedExtraLines and isCodeFence:
-        for idx in smr.committedExtraLines ..< firstTailLine:
-          result.committedLines.add(tailLines[idx])
-        smr.committedExtraLines = firstTailLine
-        smr.committedBlockWidth = width
+    let fenceOpen = if firstLineEnd >= 0: parseFenceOpen(tailSource[0 ..< firstLineEnd])
+                    else: (false, '\0', 0, "")
+    if fenceOpen.isFence:
+      let clampedWidth = clamp(width, 24, 300)
+      if smr.fenceCacheStart != smr.committedSourceLen or smr.fenceCacheWidth != clampedWidth:
+        smr.fenceCacheStart = smr.committedSourceLen
+        smr.fenceCacheWidth = clampedWidth
+        smr.fenceCacheLang = fenceOpen.lang
+        smr.fenceCacheCh = fenceOpen.ch
+        smr.fenceCacheCnt = fenceOpen.count
+        smr.fenceCacheScanned = smr.committedSourceLen + firstLineEnd + 1
+        let badge = if fenceOpen.lang.len > 0: " " & fenceOpen.lang & " " else: ""
+        let topRuleLen = max(4, min(clampedWidth - 4, 48) - visibleWidth(badge))
+        smr.fenceCacheLines = @["  " & styleBorder("───" & badge & "─".repeat(topRuleLen))]
+      smr.emitCachedCodeFence(width, maxErasableLines, result.committedLines, result.activeTailLines)
     else:
-      # Fullscreen compositor mode: keep all uncommitted lines of non-code blocks visible so middle lines never vanish,
-      # while still incrementally committing huge code fences so streaming stays fast.
-      if isCodeFence and tailLines.len - smr.committedExtraLines > 48:
-        firstTailLine = tailLines.len - 48
-        for idx in smr.committedExtraLines ..< firstTailLine:
-          result.committedLines.add(tailLines[idx])
-        smr.committedExtraLines = firstTailLine
-        smr.committedBlockWidth = width
-    for idx in firstTailLine ..< tailLines.len:
-      result.activeTailLines.add(tailLines[idx])
+      let tailLines = renderMarkdown(tailSource, width)
+      var firstTailLine = smr.committedExtraLines
+      if maxErasableLines > 0:
+        let cap = max(4, maxErasableLines)
+        firstTailLine = max(smr.committedExtraLines, tailLines.len - cap)
+      for idx in firstTailLine ..< tailLines.len:
+        result.activeTailLines.add(tailLines[idx])
 
 proc flushStreamMarkdown*(smr: StreamMarkdownRenderer): seq[string] =
   ## Flush any remaining un-committed Markdown lines at the end of an assistant stream and reset smr.
@@ -1040,6 +1133,7 @@ proc flushStreamMarkdown*(smr: StreamMarkdownRenderer): seq[string] =
   smr.committedExtraLines = 0
   smr.committedBlockWidth = 0
   smr.ephemeralLineCount = 0
+  smr.resetFenceCache()
 
 proc feedDelta*(smr: StreamMarkdownRenderer, delta: string) =
   ## Append streamed text delta and update terminal display without corrupting scrollback.

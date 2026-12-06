@@ -99,45 +99,81 @@ proc resetSessionPermissions*(policy: SecurityPolicy) =
     policy.scratchDir = ""
     policy.scratchShell = nil
 
-proc canonicalKey*(p: string): string =
-  ## Normalize a directory or file path for trust comparisons (case-insensitive on Windows).
-  var norm = normalizedPath(expandFilename(p))
-  if norm.len == 0:
-    norm = normalizedPath(absolutePath(p))
-  when defined(windows):
-    norm = norm.replace('/', '\\').toLowerAscii()
-  norm
-
 proc safeCanonicalPath*(p: string, linkDepth = 0): string =
-  let absP = if p.isAbsolute: normalizedPath(p) else: normalizedPath(getCurrentDir() / p)
-  var cur = absP
-  var tailParts: seq[string] = @[]
-  while cur.len > 0 and not dirExists(cur) and not fileExists(cur):
-    if symlinkExists(cur):
+  ## Canonicalize p by resolving symlinks component-by-component BEFORE collapsing `..`,
+  ## matching OS kernel path resolution so `link/../secret` cannot bypass containment.
+  if p.len == 0:
+    return ""
+  let rawAbs = if p.isAbsolute: p else: getCurrentDir() / p
+  let unified = rawAbs.replace('\\', '/')
+  var root = ""
+  var restStart = 0
+  when defined(windows):
+    if unified.len >= 2 and unified[1] == ':':
+      root = unified[0 .. 1] & "/"
+      restStart = if unified.len >= 3 and unified[2] == '/': 3 else: 2
+    elif unified.startsWith("//"):
+      # UNC prefix //server/share
+      let s1 = unified.find('/', 2)
+      let s2 = if s1 >= 0: unified.find('/', s1 + 1) else: -1
+      if s2 >= 0:
+        root = unified[0 .. s2]
+        restStart = s2 + 1
+      else:
+        root = unified
+        restStart = unified.len
+    elif unified.startsWith("/"):
+      root = "/"
+      restStart = 1
+  else:
+    if unified.startsWith("/"):
+      root = "/"
+      restStart = 1
+
+  var segments: seq[string] = @[]
+  for part in unified[restStart .. ^1].split('/'):
+    if part.len > 0 and part != ".":
+      segments.add(part)
+
+  var cur = root
+  if cur.len > 0 and dirExists(cur):
+    try:
+      cur = normalizedPath(expandFilename(cur))
+    except CatchableError:
+      discard
+
+  for idx, seg in segments:
+    if seg == "..":
+      if symlinkExists(cur):
+        if linkDepth >= 40:
+          raise newException(IOError, "Too many symlinks while resolving " & p)
+        var target = resolvePathFrom(expandSymlink(cur), parentDir(cur))
+        for remIdx in idx ..< segments.len:
+          target.add("/" & segments[remIdx])
+        return safeCanonicalPath(target, linkDepth + 1)
+      let parent = parentDir(cur)
+      if parent.len > 0:
+        cur = parent
+      continue
+
+    let next = if cur.len == 0 or cur.endsWith("/") or cur.endsWith("\\"): cur & seg
+               else: cur / seg
+    if symlinkExists(next):
       if linkDepth >= 40:
         raise newException(IOError, "Too many symlinks while resolving " & p)
-      var target = resolvePathFrom(expandSymlink(cur), parentDir(cur))
-      for i in countdown(tailParts.high, 0):
-        target = target / tailParts[i]
+      var target = resolvePathFrom(expandSymlink(next), cur)
+      for remIdx in (idx + 1) ..< segments.len:
+        target.add("/" & segments[remIdx])
       return safeCanonicalPath(target, linkDepth + 1)
-    let name = extractFilename(cur)
-    let parent = parentDir(cur)
-    if parent == cur or name.len == 0:
-      break
-    tailParts.add(name)
-    cur = parent
+    if dirExists(next) or fileExists(next):
+      try:
+        cur = normalizedPath(expandFilename(next))
+      except CatchableError:
+        cur = next
+    else:
+      cur = next
 
-  var resolvedBase = cur
-  if cur.len > 0 and (dirExists(cur) or fileExists(cur)):
-    try:
-      resolvedBase = normalizedPath(expandFilename(cur))
-    except CatchableError:
-      resolvedBase = cur
-
-  result = resolvedBase
-  for i in countdown(tailParts.high, 0):
-    result = result / tailParts[i]
-  result = normalizedPath(result)
+  result = normalizedPath(cur)
   when defined(windows):
     result = result.replace('/', '\\').toLowerAscii()
 
@@ -157,41 +193,48 @@ proc isPathWithinDir*(baseDir, candidatePath: string): bool =
 proc isSensitivePath*(policy: SecurityPolicy, targetPath: string): tuple[sensitive: bool, reason: string]
 proc askOrDeny(policy: SecurityPolicy, action: PermissionAction, target, reason: string): string
 
-proc globMatchImpl(pattern, text: string, pi, ti: int, isPath: bool): bool =
-  var p = pi
-  var t = ti
+proc globMatchImpl*(pattern, text: string, isPath: bool): bool =
+  ## Polynomial O(P * S) glob matcher supporting `*`, `**`, and `?` without backtracking ReDoS.
+  let tLen = text.len
+  var prev = newSeq[bool](tLen + 1)
+  var cur = newSeq[bool](tLen + 1)
+  prev[0] = true
+
+  var p = 0
   while p < pattern.len:
+    for j in 0 .. tLen:
+      cur[j] = false
     if pattern[p] == '*':
       if p + 1 < pattern.len and pattern[p + 1] == '*':
         while p < pattern.len and pattern[p] == '*':
           inc p
-        if p == pattern.len:
-          return true
-        for k in t .. text.len:
-          if globMatchImpl(pattern, text, p, k, isPath):
-            return true
-        return false
+        cur[0] = prev[0]
+        for j in 1 .. tLen:
+          cur[j] = prev[j] or cur[j - 1]
       else:
         inc p
-        if p == pattern.len:
-          return not isPath or ('/' notin text[t .. ^1])
-        for k in t .. text.len:
-          if isPath and k > t and text[k - 1] == '/':
-            break
-          if globMatchImpl(pattern, text, p, k, isPath):
-            return true
-        return false
+        cur[0] = prev[0]
+        if isPath:
+          for j in 1 .. tLen:
+            cur[j] = prev[j] or (text[j - 1] != '/' and cur[j - 1])
+        else:
+          for j in 1 .. tLen:
+            cur[j] = prev[j] or cur[j - 1]
     elif pattern[p] == '?':
-      if t >= text.len or (isPath and text[t] == '/'):
-        return false
       inc p
-      inc t
+      if isPath:
+        for j in 1 .. tLen:
+          cur[j] = prev[j - 1] and text[j - 1] != '/'
+      else:
+        for j in 1 .. tLen:
+          cur[j] = prev[j - 1]
     else:
-      if t >= text.len or pattern[p] != text[t]:
-        return false
+      let ch = pattern[p]
       inc p
-      inc t
-  t == text.len
+      for j in 1 .. tLen:
+        cur[j] = prev[j - 1] and text[j - 1] == ch
+    swap(prev, cur)
+  prev[tLen]
 
 proc matchPermissionRule*(rule, toolKind, target: string, cwd = ""): bool =
   ## Match rules like `bash(git status*)`, `shell(nimble test*)`, `read(src/**)`, `write(*.md)`, or bare `bash`.
@@ -225,24 +268,25 @@ proc matchPermissionRule*(rule, toolKind, target: string, cwd = ""): bool =
     let normCmd = collapseWs(target)
     let normPat = collapseWs(pattern)
     when defined(windows):
-      return globMatchImpl(normPat.toLowerAscii(), normCmd.toLowerAscii(), 0, 0, isPath = false)
+      return globMatchImpl(normPat.toLowerAscii(), normCmd.toLowerAscii(), isPath = false)
     else:
-      return globMatchImpl(normPat, normCmd, 0, 0, isPath = false)
+      return globMatchImpl(normPat, normCmd, isPath = false)
   else:
     let normPat = pattern.replace('\\', '/')
-    let normAbs = safeCanonicalPath(target).replace('\\', '/')
-    var candidates = @[normAbs, target.replace('\\', '/')]
-    if cwd.len > 0:
-      let rel = try: relativePath(safeCanonicalPath(target), safeCanonicalPath(cwd)).replace('\\', '/')
-        except CatchableError: ""
-      if rel.len > 0 and not rel.startsWith(".."):
-        candidates.add(rel)
+    let canonTarget = safeCanonicalPath(target)
+    let normAbs = canonTarget.replace('\\', '/')
+    var candidates = @[normAbs]
+    let baseDir = if cwd.len > 0: safeCanonicalPath(cwd) else: safeCanonicalPath(getCurrentDir())
+    let rel = try: relativePath(canonTarget, baseDir).replace('\\', '/')
+      except CatchableError: ""
+    if rel.len > 0 and not rel.startsWith("..") and rel != ".":
+      candidates.add(rel)
     for cand in candidates:
       when defined(windows):
-        if globMatchImpl(normPat.toLowerAscii(), cand.toLowerAscii(), 0, 0, isPath = true):
+        if globMatchImpl(normPat.toLowerAscii(), cand.toLowerAscii(), isPath = true):
           return true
       else:
-        if globMatchImpl(normPat, cand, 0, 0, isPath = true):
+        if globMatchImpl(normPat, cand, isPath = true):
           return true
     false
 
@@ -470,6 +514,9 @@ proc isSensitivePath*(policy: SecurityPolicy, targetPath: string): tuple[sensiti
     return (true, "Modifies protected agent credential/config store (" & base & ")")
   if "/.ssh/" in posixCanon or base in ["id_rsa", "id_ed25519", "authorized_keys"]:
     return (true, "Touches SSH key or configuration (" & base & ")")
+  if "/.aws/credentials" in posixCanon or "/.kube/config" in posixCanon or
+      "/.gnupg/" in posixCanon or base == ".netrc":
+    return (true, "Touches cloud/credential configuration (" & base & ")")
   if base == ".env" or base.startsWith(".env."):
     if not base.endsWith(".example") and not base.endsWith(".sample") and not base.endsWith(".template"):
       return (true, "Touches environment secret file (" & base & ")")
@@ -825,15 +872,45 @@ proc normalizeCommandForCheck(cmd: string): string =
       prevSpace = false
   buf.strip()
 
+proc isDangerousRmTarget(raw: string): bool =
+  var t = raw
+  while "//" in t:
+    t = t.replace("//", "/")
+  while t.len > 1 and t.endsWith("/."):
+    t = t[0 ..< t.len - 2]
+    if t.len == 0: t = "/"
+  t in ["/", "/*", "~", "~/", "~/*", "$home", "$home/", "$home/*", "${home}", "${home}/", "${home}/*"]
+
+proc skipCommandWrappers(toks: seq[string]): int =
+  var i = 0
+  while i < toks.len:
+    let t = toks[i]
+    if t in ["sudo", "env", "command", "nohup", "exec"]:
+      inc i
+      # Skip wrapper flags (e.g., `sudo -u root`, `env -i`) and KEY=VAL assignments.
+      while i < toks.len:
+        if toks[i].startsWith("-"):
+          let flag = toks[i]
+          inc i
+          if flag in ["-u", "-g", "-C", "-h", "-p", "-U"] and i < toks.len:
+            inc i
+        elif '=' in toks[i] and not toks[i].startsWith("="):
+          inc i
+        else:
+          break
+    elif '=' in t and not t.startsWith("="):
+      inc i
+    else:
+      break
+  i
+
 proc hasDestructiveRm(norm: string): bool =
   ## Detect `rm` with recursive + force flags targeting `/`, `/*`, `~`, or `$home`
-  ## regardless of flag ordering or splitting (e.g. `rm -r -f /`, `rm --force -R ~`).
-  for seg in norm.split({';', '&', '|'}):
+  ## regardless of flag ordering, wrappers, subshells, or path obfuscation.
+  for seg in norm.split({';', '&', '|', '(', ')'}):
     let toks = seg.strip().splitWhitespace()
     if toks.len < 3: continue
-    var i = 0
-    while i < toks.len and toks[i] in ["sudo", "env", "command", "nohup"]:
-      inc i
+    let i = skipCommandWrappers(toks)
     if i >= toks.len or (toks[i] != "rm" and not toks[i].endsWith("/rm")):
       continue
     var hasRec = false
@@ -846,17 +923,48 @@ proc hasDestructiveRm(norm: string): bool =
       elif t.startsWith("-") and not t.startsWith("--"):
         if 'r' in t: hasRec = true
         if 'f' in t: hasForce = true
-      elif t in ["/", "/*", "~", "~/", "~/*", "$home", "$home/", "$home/*", "${home}", "${home}/", "${home}/*"]:
+      elif isDangerousRmTarget(t):
         hasDangerousTarget = true
     if hasRec and hasForce and hasDangerousTarget:
       return true
   false
+
+proc hasDestructiveGit(norm: string): tuple[dangerous: bool, reason: string] =
+  ## Detect destructive git subcommands even with global flags like `git -C repo reset --hard`.
+  for seg in norm.split({';', '&', '|', '(', ')'}):
+    let toks = seg.strip().splitWhitespace()
+    let i = skipCommandWrappers(toks)
+    if i >= toks.len or (toks[i] != "git" and not toks[i].endsWith("/git")):
+      continue
+    var j = i + 1
+    while j < toks.len and toks[j].startsWith("-"):
+      let flag = toks[j]
+      inc j
+      if flag in ["-c", "-C", "--git-dir", "--work-tree"] and j < toks.len:
+        inc j
+    if j >= toks.len: continue
+    let sub = toks[j]
+    let rest = toks[j + 1 .. ^1]
+    if sub == "reset" and "--hard" in rest:
+      return (true, "Destructive `git reset --hard` discards uncommitted changes")
+    if sub == "clean":
+      for r in rest:
+        if r.startsWith("-") and not r.startsWith("--") and 'f' in r and 'd' in r:
+          return (true, "Destructive `git clean -fd` deletes untracked files")
+    if sub == "push" and ("--force" in rest or "-f" in rest):
+      return (true, "Force-push rewrites remote repository history")
+    if sub == "checkout" and "--" in rest and "." in rest:
+      return (true, "Destructive `git checkout` discards working tree edits")
+  (false, "")
 
 proc classifyDangerousCommand*(cmd: string): tuple[dangerous: bool, reason: string] =
   ## Identify destructive filesystem/git commands or credential-store exfiltration.
   let norm = normalizeCommandForCheck(cmd)
   if hasDestructiveRm(norm):
     return (true, "Recursive root or home directory deletion (`rm`)")
+  let gitRes = hasDestructiveGit(norm)
+  if gitRes.dangerous:
+    return gitRes
   let patterns = [
     ("rm -rf /", "Recursive root/system deletion (`rm -rf /`)"),
     ("rm -fr /", "Recursive root/system deletion (`rm -fr /`)"),
@@ -871,7 +979,8 @@ proc classifyDangerousCommand*(cmd: string): tuple[dangerous: bool, reason: stri
     ("mkfs.", "Filesystem formatting command (`mkfs`)"),
     ("dd if=", "Raw block device write (`dd`)"),
     ("format c:", "Disk formatting command"),
-    ("remove-item -recurse -force c:\\", "Recursive root deletion in PowerShell"),
+    ("remove-item -recurse -force c:", "Recursive root deletion in PowerShell"),
+    ("remove-item -force -recurse c:", "Recursive root deletion in PowerShell"),
     ("auth.json", "Command accesses stored API credentials (`auth.json`)"),
     ("mcp-auth.json", "Command accesses stored MCP OAuth tokens (`mcp-auth.json`)"),
     ("mcp-credentials", "Command accesses stored MCP OAuth credentials (`mcp-credentials`)"),

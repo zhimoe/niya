@@ -141,18 +141,45 @@ type
     sawSseData: bool
 
 proc isCompleteJsonPayload(payload: string): bool =
-  let trimmed = payload.strip()
-  if trimmed.len == 0:
+  ## Zero-allocation structural check for a complete JSON object/array or `[DONE]` sentinel.
+  var i = 0
+  while i < payload.len and payload[i] in {' ', '\t', '\r', '\n'}:
+    inc i
+  var stop = payload.len
+  while stop > i and payload[stop - 1] in {' ', '\t', '\r', '\n'}:
+    dec stop
+  if i >= stop:
     return false
-  if trimmed == "[DONE]":
+  if stop - i == 6 and payload[i ..< stop] == "[DONE]":
     return true
-  if trimmed[0] notin {'{', '['}:
+  let first = payload[i]
+  if first != '{' and first != '[':
     return false
-  try:
-    discard parseJson(trimmed)
-    true
-  except CatchableError:
-    false
+  var depth = 0
+  var inStr = false
+  var escaped = false
+  while i < stop:
+    let ch = payload[i]
+    if inStr:
+      if escaped:
+        escaped = false
+      elif ch == '\\':
+        escaped = true
+      elif ch == '"':
+        inStr = false
+    else:
+      case ch
+      of '"': inStr = true
+      of '{', '[': inc depth
+      of '}', ']':
+        dec depth
+        if depth == 0:
+          return i + 1 == stop
+        if depth < 0:
+          return false
+      else: discard
+    inc i
+  false
 
 proc flushSseData(acc: var SseEventAccumulator, onPayload: proc(payload: string)) =
   if acc.dataLines.len == 0:
@@ -650,7 +677,7 @@ proc buildCompletionsRequestBody*(req: ProviderRequest): JsonNode =
     result["stream_options"] = %*{ "include_usage": true }
 
   if req.model.maxTokens > 0:
-    let inputEstimate = ($result["messages"]).len div 4 + req.tools.len * 200
+    let inputEstimate = jsonEstimatedBytes(result["messages"]) div 4 + req.tools.len * 200
     result[resolveMaxTokensField(req.model)] = %clampMaxTokens(req.model, inputEstimate)
 
   applyReasoningParams(result, req.model, req.thinkingLevel)
@@ -998,7 +1025,7 @@ proc openAIResponsesAdapter*(
   if req.systemPrompt.strip().len > 0:
     bodyJson["instructions"] = %req.systemPrompt
   if req.model.maxTokens > 0:
-    let inputEstimate = ($bodyJson["input"]).len div 4 + req.systemPrompt.len div 4 + req.tools.len * 200
+    let inputEstimate = jsonEstimatedBytes(bodyJson["input"]) div 4 + req.systemPrompt.len div 4 + req.tools.len * 200
     bodyJson["max_output_tokens"] = %clampMaxTokens(req.model, inputEstimate)
   if req.model.reasoning:
     let lv = clampThinkingLevel(req.model, req.thinkingLevel)
@@ -1404,7 +1431,7 @@ proc anthropicMessagesAdapter*(
   let enableCache = "anthropic.com" in req.model.baseUrl.toLowerAscii() or "openrouter.ai" in req.model.baseUrl.toLowerAscii() or req.model.provider == "anthropic"
 
   let msgsJson = buildAnthropicMessages(req, enableCache)
-  let inputEstimate = ($msgsJson).len div 4 + req.systemPrompt.len div 4 + req.tools.len * 200
+  let inputEstimate = jsonEstimatedBytes(msgsJson) div 4 + req.systemPrompt.len div 4 + req.tools.len * 200
   var maxOut = clampMaxTokens(req.model, inputEstimate)
 
   let lv = clampThinkingLevel(req.model, req.thinkingLevel)

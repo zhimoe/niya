@@ -1,6 +1,6 @@
 # Goal state persisted beside the Pi JSONL session, plus a small JSON codec.
 
-import std/[json, os, strutils, tempfiles]
+import std/[json, os, strutils]
 import ./[types, session, utf8, config]
 
 const
@@ -134,20 +134,7 @@ proc saveGoalStore*(store: GoalStore) =
   if store.isNil or not store.writable or store.path.len == 0 or store.state.goal.len == 0:
     return
   store.state.updatedAt = nowUnixMs()
-  let dir = parentDir(store.path)
-  if dir.len > 0:
-    createDir(dir)
-  let (file, temporary) = createTempFile(".ni-goal-", "", (if dir.len > 0: dir else: getCurrentDir()))
-  try:
-    try:
-      file.write(encodeJsonUtf8(goalToJson(store.state)))
-      file.flushFile()
-    finally:
-      file.close()
-    moveFile(temporary, store.path)
-  finally:
-    if fileExists(temporary):
-      removeFile(temporary)
+  writeFileAtomic(store.path, encodeJsonUtf8(goalToJson(store.state)))
 
 proc hasGoal*(store: GoalStore): bool =
   not store.isNil and store.state.goal.len > 0

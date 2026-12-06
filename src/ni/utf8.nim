@@ -6,13 +6,13 @@ const ContinuationBytes = {'\x80'..'\xBF'}
 
 proc utf8BoundaryBefore*(text: string, offset: int): int =
   ## Move a byte limit back to the start of a character it would split.
-  result = offset
+  result = clamp(offset, 0, text.len)
   while result > 0 and result < text.len and text[result] in ContinuationBytes:
     dec result
 
 proc utf8BoundaryAfter*(text: string, offset: int): int =
   ## Advance a suffix start past any partial character.
-  result = offset
+  result = clamp(offset, 0, text.len)
   while result < text.len and text[result] in ContinuationBytes:
     inc result
 
@@ -65,4 +65,6 @@ proc replaceInvalidUtf8*(text: string): string =
 
 proc encodeJsonUtf8*(node: JsonNode): string =
   ## Nim escapes JSON syntax but otherwise emits string bytes verbatim.
+  if node.isNil:
+    return "null"
   replaceInvalidUtf8($node)

@@ -118,7 +118,7 @@ proc addLines*(t: Transcript, newLines: openArray[string]) =
 
 proc addCollapsibleBlock*(t: Transcript, id: string, collapsedLines, expandedLines: seq[string]) =
   ## Append a collapsible block (starting collapsed) into the current segment.
-  if collapsedLines.len == 0:
+  if collapsedLines.len == 0 or expandedLines.len == 0:
     return
   let start = t.prunedLines + t.lines.len
   t.addLines(collapsedLines)
@@ -204,13 +204,69 @@ proc toggleCollapsibleBlock*(t: Transcript, idx = -1, setExpanded = none(bool)):
     t.scrollUp = clamp(t.scrollUp + delta, 0, t.maxScrollUp())
   else:
     t.scrollUp = clamp(t.scrollUp, 0, t.maxScrollUp())
+  t.pruneOldLines()
   true
 
 proc toggleAllCollapsibleBlocks*(t: Transcript, expandAll: bool): int =
-  ## Expand or collapse all stored collapsible blocks; returns count changed.
-  for i in countdown(t.collapsibleBlocks.high, 0):
-    if t.toggleCollapsibleBlock(i, some(expandAll)):
-      inc result
+  ## Expand or collapse all stored collapsible blocks in a single O(N) pass; returns count changed.
+  if t.collapsibleBlocks.len == 0:
+    return 0
+  var totalDelta = 0
+  var changedIdx: seq[int] = @[]
+  for i, blk in t.collapsibleBlocks:
+    if blk.expanded != expandAll and blk.startLine >= 0 and blk.startLine + blk.currentLen <= t.lines.len:
+      changedIdx.add(i)
+      let replLen = if expandAll: blk.expandedLines.len else: blk.collapsedLines.len
+      totalDelta += replLen - blk.currentLen
+  if changedIdx.len == 0:
+    return 0
+
+  var newLines = newSeqOfCap[string](max(0, t.lines.len + totalDelta))
+  var newLineSeg = newSeqOfCap[int](max(0, t.lineSeg.len + totalDelta))
+  var pos = 0
+  var cumDelta = 0
+  var cPtr = 0
+  var segPtr = 0
+
+  for bIdx in 0 ..< t.collapsibleBlocks.len:
+    let origStart = t.collapsibleBlocks[bIdx].startLine
+    let origLen = t.collapsibleBlocks[bIdx].currentLen
+    if cPtr < changedIdx.len and changedIdx[cPtr] == bIdx:
+      inc cPtr
+      while segPtr < t.segStart.len and t.segStart[segPtr] < origStart + origLen:
+        t.segStart[segPtr] = max(0, t.segStart[segPtr] + cumDelta)
+        inc segPtr
+      for i in pos ..< origStart:
+        newLines.add(t.lines[i])
+        newLineSeg.add(t.lineSeg[i])
+      let blk = t.collapsibleBlocks[bIdx]
+      let replacement = if expandAll: blk.expandedLines else: blk.collapsedLines
+      for line in replacement:
+        newLines.add(line)
+        newLineSeg.add(blk.segIdx)
+      t.collapsibleBlocks[bIdx].startLine = origStart + cumDelta
+      t.collapsibleBlocks[bIdx].expanded = expandAll
+      t.collapsibleBlocks[bIdx].currentLen = replacement.len
+      cumDelta += replacement.len - origLen
+      pos = origStart + origLen
+    else:
+      t.collapsibleBlocks[bIdx].startLine = origStart + cumDelta
+
+  while segPtr < t.segStart.len:
+    t.segStart[segPtr] = max(0, t.segStart[segPtr] + cumDelta)
+    inc segPtr
+  for i in pos ..< t.lines.len:
+    newLines.add(t.lines[i])
+    newLineSeg.add(t.lineSeg[i])
+
+  t.lines = newLines
+  t.lineSeg = newLineSeg
+  if t.scrollUp > 0:
+    t.scrollUp = clamp(t.scrollUp + cumDelta, 0, t.maxScrollUp())
+  else:
+    t.scrollUp = clamp(t.scrollUp, 0, t.maxScrollUp())
+  t.pruneOldLines()
+  changedIdx.len
 
 proc setTail*(t: Transcript, tailLines: openArray[string]) =
   ## Replace the live tail rows of the current segment without moving a scrolled-up view.
@@ -218,9 +274,6 @@ proc setTail*(t: Transcript, tailLines: openArray[string]) =
     t.scrollUp = max(0, t.scrollUp + tailLines.len - t.tail.len)
   t.tail = @tailLines
   t.tailSeg = t.segments.high
-
-proc clearTail*(t: Transcript) =
-  t.setTail([])
 
 proc totalLines*(t: Transcript): int =
   t.lines.len + t.tail.len
@@ -239,6 +292,8 @@ proc lineAt*(t: Transcript, idx: int): string =
     ""
 
 proc segmentAt*(t: Transcript, idx: int): int =
+  if idx < 0:
+    return 0
   if idx < t.lineSeg.len:
     t.lineSeg[idx]
   elif idx >= t.lines.len:
@@ -297,7 +352,7 @@ proc renderStickyHeader*(t: Transcript, segIdx, above, width: int): string =
   let userIdx = t.pinnedUserSegment(segIdx)
   if userIdx >= 0:
     let prompt = (if t.segments[userIdx].prompt.len > 0: t.segments[userIdx].prompt
-                  else: t.segments[userIdx].title).strip()
+                  else: t.segments[userIdx].title).replace("\r", " ").replace("\n", " ").strip()
     if prompt.len > 0:
       return t.renderPinnedEcho(prompt, above, width)
   let seg = t.segments[clamp(segIdx, 0, t.segments.high)]
@@ -360,7 +415,7 @@ proc composeScreen*(t: Transcript, ed: InputEditor, status: EditorStatusInfo, co
     dockLines.setLen(max(1, rows - 2))
   let historyRows = max(0, rows - dockLines.len)
   if not caret.isNil:
-    caret[].row += historyRows
+    caret[].row = clamp(caret[].row + historyRows, 0, max(0, rows - 1))
   result = t.renderHistory(width, historyRows)
   for line in dockLines:
     result.add(fitScreenRow(line, width))

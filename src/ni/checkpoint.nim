@@ -1,6 +1,6 @@
 # Portable session + file-snapshot checkpoints (directory bundles).
 
-import std/[json, options, os, sets, strutils, tempfiles, times]
+import std/[json, options, os, sets, strutils, times]
 import ./[types, config, trust, session, file_snapshots, sha256, release_info, utf8, redaction, storage_paths]
 
 const
@@ -34,18 +34,7 @@ proc writeJsonAtomic(path: string, node: JsonNode) =
   let dir = parentDir(path)
   if dir.len > 0:
     createStorageDir(dir)
-  let (f, temporary) = createTempFile(".ni-checkpoint-", "",
-    storagePath(if dir.len > 0: dir else: getCurrentDir()))
-  try:
-    try:
-      f.write(encodeJsonUtf8(node))
-      f.flushFile()
-    finally:
-      f.close()
-    moveFile(temporary, storagePath(path))
-  finally:
-    if fileExists(temporary):
-      removeFile(temporary)
+  writeFileAtomic(storagePath(path), encodeJsonUtf8(node))
 
 proc readSessionHeader(path: string): JsonNode =
   let raw = stripUtf8Bom(readFile(storagePath(path)))

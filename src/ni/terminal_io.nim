@@ -294,23 +294,10 @@ proc styleBold*(s: string): string = ansiWrap("1", s)
 proc styleItalic*(s: string): string = ansiWrap("3", s)
 proc styleUnderline*(s: string): string = ansiWrap("4", s)
 proc styleStrike*(s: string): string = ansiWrap("9", s)
-proc styleRed*(s: string): string = ansiWrap("31", s)
 proc styleGreen*(s: string): string = ansiWrap("32", s)
 proc styleYellow*(s: string): string = ansiWrap("33", s)
-proc styleBlue*(s: string): string = ansiWrap("34", s)
 proc styleMagenta*(s: string): string = ansiWrap("35", s)
 proc styleCyan*(s: string): string = ansiWrap("36", s)
-proc styleGray*(s: string): string = ansiWrap("90", s)
-proc styleRgb*(s: string, r, g, b: int): string =
-  ## Wrap text in a 24-bit foreground color when ANSI styling is active.
-  if not colorsEnabled or s.len == 0:
-    return s
-  "\x1b[38;2;" & $r & ";" & $g & ";" & $b & "m" & s & "\x1b[0m"
-proc styleAnsi256*(s: string, index: int): string =
-  ## Wrap text in an xterm-256 foreground color when ANSI styling is active.
-  if not colorsEnabled or s.len == 0:
-    return s
-  "\x1b[38;5;" & $max(0, min(255, index)) & "m" & s & "\x1b[0m"
 proc styleBrand*(s: string): string = ansiWrap(fg(AmberToken.accent), s)
 proc styleSuccess*(s: string): string = ansiWrap(fg(AmberToken.success), s)
 proc styleTool*(s: string): string = ansiWrap(fg(AmberToken.info), s)
@@ -438,16 +425,49 @@ proc stripAnsi*(s: string): string =
       result.add(s[i])
       inc i
 
-proc nextDisplayCluster(s: string, i: var int): tuple[slice: string, width: int, firstRune: Rune, isWide: bool] =
-  ## Read one Unicode display cluster (base rune + VS16/keycap/skin-tone/ZWJ/combining marks or flag pair).
+proc nextDisplayClusterSpan(s: string, i: var int): tuple[start, stop, width: int, firstRune: Rune, isWide: bool] {.inline.} =
+  ## Zero-allocation Unicode display cluster reader with printable-ASCII fast path.
   let start = i
+  let b0 = ord(s[i])
+  if b0 < 0x80:
+    inc i
+    if b0 >= 0x20 and b0 < 0x7F and (i >= s.len or ord(s[i]) < 0x80):
+      return (start, i, 1, Rune(b0), false)
+    var w = if b0 < 0x20 or b0 == 0x7F: 0 else: 1
+    var baseCp = int32(b0)
+    while i < s.len and ord(s[i]) >= 0x80:
+      var nextI = i
+      var nr: Rune
+      fastRuneAt(s, nextI, nr, doInc = true)
+      let ncp = int32(nr)
+      if ncp == 0xFE0F:
+        i = nextI
+      elif ncp == 0x20E3:
+        i = nextI
+        w = max(w, 2)
+      elif ncp == 0x200D:
+        i = nextI
+        if i < s.len and s[i] != '\x1b':
+          var joinI = i
+          var jr: Rune
+          fastRuneAt(s, joinI, jr, doInc = true)
+          i = joinI
+          let jw = runeDisplayWidth(jr)
+          if jw > w: w = jw
+          baseCp = int32(jr)
+      elif runeDisplayWidth(nr) == 0:
+        i = nextI
+      else:
+        break
+    return (start, i, w, Rune(b0), w >= 2)
+
   var r: Rune
   fastRuneAt(s, i, r, doInc = true)
   var baseCp = int32(r)
   var w = runeDisplayWidth(r)
 
   # Regional indicator flag pairs (e.g. 🇺🇸) occupy 2 cells as a single cluster.
-  if baseCp >= 0x1F1E6 and baseCp <= 0x1F1FF and i < s.len and s[i] != '\x1b':
+  if baseCp >= 0x1F1E6 and baseCp <= 0x1F1FF and i < s.len and ord(s[i]) >= 0x80:
     var nextI = i
     var nr: Rune
     fastRuneAt(s, nextI, nr, doInc = true)
@@ -456,7 +476,7 @@ proc nextDisplayCluster(s: string, i: var int): tuple[slice: string, width: int,
       i = nextI
       w = 2
 
-  while i < s.len and s[i] != '\x1b':
+  while i < s.len and ord(s[i]) >= 0x80:
     var nextI = i
     var nr: Rune
     fastRuneAt(s, nextI, nr, doInc = true)
@@ -492,7 +512,7 @@ proc nextDisplayCluster(s: string, i: var int): tuple[slice: string, width: int,
     else:
       break
 
-  (s[start ..< i], w, r, isCjkOrWideRune(r) or w >= 2)
+  (start, i, w, r, isCjkOrWideRune(r) or w >= 2)
 
 proc selectScreenCells*(line: string, first, past: int, paint = false, cursorMarker = -1): string =
   ## Copy selected cells as plain text, or paint the selection while keeping the row's existing styles.
@@ -513,14 +533,15 @@ proc selectScreenCells*(line: string, first, past: int, paint = false, cursorMar
           if selected: result.add(selectionStyle)
       continue
 
-    let cluster = nextDisplayCluster(line, i)
+    let cluster = nextDisplayClusterSpan(line, i)
     if cluster.width > 0:
       let inside = col < past and col + cluster.width > first
       if paint and selected != inside:
         result.add(if inside: selectionStyle else: "\x1b[0m" & styles)
       selected = inside
     if paint or (selected and not (col == cursorMarker and cluster.firstRune == Rune(0x258F))):
-      result.add(cluster.slice)
+      for k in cluster.start ..< cluster.stop:
+        result.add(line[k])
     col += cluster.width
   if paint and selected:
     result.add("\x1b[0m")
@@ -529,10 +550,15 @@ proc visibleWidth*(s: string): int =
   ## Compute terminal column width of s ignoring ANSI escape codes and accounting for CJK/Emoji, ZWJ, skin tones, and FE0F.
   var i = 0
   while i < s.len:
-    if s[i] == '\x1b':
+    let ch = s[i]
+    if ch == '\x1b':
       i = skipAnsiSeq(s, i)
       continue
-    let cluster = nextDisplayCluster(s, i)
+    if ord(ch) >= 0x20 and ord(ch) < 0x7F and (i + 1 >= s.len or ord(s[i + 1]) < 0x80):
+      inc result
+      inc i
+      continue
+    let cluster = nextDisplayClusterSpan(s, i)
     result += cluster.width
 
 proc padRightVisible*(s: string, targetWidth: int): string =
@@ -557,16 +583,18 @@ proc truncateVisible*(s: string, maxWidth: int, ellipsis = "…"): string =
   while i < s.len:
     if s[i] == '\x1b':
       let nextI = skipAnsiSeq(s, i)
-      let escape = s[i ..< nextI]
-      outBuf.add(escape)
+      for k in i ..< nextI:
+        outBuf.add(s[k])
       sawAnsi = true
-      sawHyperlink = sawHyperlink or escape.startsWith("\x1b]8;")
+      if nextI - i >= 4 and s[i + 1] == ']' and s[i + 2] == '8' and s[i + 3] == ';':
+        sawHyperlink = true
       i = nextI
       continue
-    let cluster = nextDisplayCluster(s, i)
-    if used + cluster.width > limit:
+    let cluster = nextDisplayClusterSpan(s, i)
+    if (cluster.width == 0 and used == 0 and limit == 0) or (used + cluster.width > limit):
       break
-    outBuf.add(cluster.slice)
+    for k in cluster.start ..< cluster.stop:
+      outBuf.add(s[k])
     used += cluster.width
   if sawAnsi:
     outBuf.add("\x1b[0m")
@@ -627,9 +655,33 @@ proc fitScreenRow*(line: string, width: int): string =
     row.add("\x1b]8;;\x07")
   truncateVisible(row, width, ellipsis = "")
 
+proc sgrResetsBackground(params: string): bool =
+  if params.len == 0:
+    return true
+  for part in params.split(';'):
+    if part.len == 0 or part == "0" or part == "00" or part == "49":
+      return true
+  false
+
 proc withRowColors(row: string, background: AmberToken): string =
   let base = "\x1b[" & fg(AmberToken.text) & ";" & bg(background) & "m"
-  base & row.replace("\x1b[0m", "\x1b[0m" & base).replace("\x1b[m", "\x1b[m" & base) & "\x1b[0m"
+  result = newStringOfCap(row.len + base.len * 4)
+  result.add(base)
+  var i = 0
+  while i < row.len:
+    if row[i] == '\x1b' and i + 1 < row.len and row[i + 1] == '[':
+      let nextI = skipAnsiSeq(row, i)
+      for k in i ..< nextI:
+        result.add(row[k])
+      if nextI > i + 2 and row[nextI - 1] == 'm':
+        let params = row[i + 2 ..< nextI - 1]
+        if sgrResetsBackground(params):
+          result.add(base)
+      i = nextI
+    else:
+      result.add(row[i])
+      inc i
+  result.add("\x1b[0m")
 
 proc panelRow(line: string, width: int, background: AmberToken): string =
   let row = fitScreenRow(line, width)
@@ -645,11 +697,11 @@ proc paintCanvasRow*(row: string): string =
   if colorsEnabled: withRowColors(content, AmberToken.background) else: content
 
 proc wrapAnsiText*(s: string, maxWidth: int, firstIndent = "", contIndent = ""): seq[string] =
-  ## Word-wrap a single paragraph (preserving active ANSI SGR styles across wrapped lines and breaking cleanly on CJK).
+  ## Word-wrap a single paragraph (preserving active ANSI SGR styles and OSC 8 links across wrapped lines and breaking cleanly on CJK).
   let firstW = visibleWidth(firstIndent)
   let contW = visibleWidth(contIndent)
-  let availFirst = max(4, maxWidth - firstW)
-  let availCont = max(4, maxWidth - contW)
+  let availFirst = max(1, maxWidth - firstW)
+  let availCont = max(1, maxWidth - contW)
 
   if s.len == 0:
     return @[firstIndent]
@@ -659,6 +711,7 @@ proc wrapAnsiText*(s: string, maxWidth: int, firstIndent = "", contIndent = ""):
     visWidth: int
     isSpace: bool
     activeSgr: string
+    activeLink: string
 
   var tokens: seq[Token] = @[]
   var curRaw = ""
@@ -666,13 +719,31 @@ proc wrapAnsiText*(s: string, maxWidth: int, firstIndent = "", contIndent = ""):
   var curIsSpace = false
   var haveToken = false
   var activeSgr = ""
+  var activeLink = ""
 
   proc flushToken() =
     if haveToken or curRaw.len > 0:
-      tokens.add(Token(raw: curRaw, visWidth: curW, isSpace: curIsSpace, activeSgr: activeSgr))
+      tokens.add(Token(raw: curRaw, visWidth: curW, isSpace: curIsSpace,
+                       activeSgr: activeSgr, activeLink: activeLink))
       curRaw = ""
       curW = 0
       haveToken = false
+
+  proc trackEscState(esc: string, sgrState, linkState: var string) =
+    if esc.startsWith("\x1b[") and esc.endsWith("m"):
+      if esc == "\x1b[0m" or esc == "\x1b[m":
+        sgrState = ""
+      else:
+        sgrState.add(esc)
+    elif esc.startsWith("\x1b]8;"):
+      let ending = if esc.endsWith("\x07"): 1 elif esc.endsWith("\x1b\\"): 2 else: 0
+      if ending > 0:
+        let payload = esc[4 ..< esc.len - ending]
+        let sep = payload.find(';')
+        if sep >= 0 and sep + 1 < payload.len:
+          linkState = esc
+        else:
+          linkState = ""
 
   var i = 0
   while i < s.len:
@@ -680,23 +751,20 @@ proc wrapAnsiText*(s: string, maxWidth: int, firstIndent = "", contIndent = ""):
       let nextI = skipAnsiSeq(s, i)
       let seqStr = s[i ..< nextI]
       curRaw.add(seqStr)
-      if seqStr.startsWith("\x1b[") and seqStr.endsWith("m"):
-        if seqStr == "\x1b[0m" or seqStr == "\x1b[m":
-          activeSgr = ""
-        else:
-          activeSgr.add(seqStr)
+      trackEscState(seqStr, activeSgr, activeLink)
       i = nextI
       continue
 
-    let cluster = nextDisplayCluster(s, i)
-    let slice = cluster.slice
+    let cluster = nextDisplayClusterSpan(s, i)
+    let slice = s[cluster.start ..< cluster.stop]
     let rw = cluster.width
     let isSp = (cluster.firstRune == Rune(ord(' ')) or cluster.firstRune == Rune(ord('\t'))) and slice.len == 1
     let isCjk = cluster.isWide
 
     if isCjk:
       flushToken()
-      tokens.add(Token(raw: slice, visWidth: rw, isSpace: false, activeSgr: activeSgr))
+      tokens.add(Token(raw: slice, visWidth: rw, isSpace: false,
+                       activeSgr: activeSgr, activeLink: activeLink))
     elif not haveToken:
       curRaw.add(slice)
       curW = rw
@@ -721,22 +789,40 @@ proc wrapAnsiText*(s: string, maxWidth: int, firstIndent = "", contIndent = ""):
   var lineW = 0
   var lineLimit = availFirst
   var lineHasSgr = false
+  var lineHasLink = false
   var reopenSgr = ""
+  var reopenLink = ""
 
-  template pushLine(nextSgr: string) =
+  template pushLine(nextSgr, nextLink: string) =
+    if lineHasLink:
+      lineBuf.add("\x1b]8;;\x07")
     if lineHasSgr:
       lineBuf.add("\x1b[0m")
     outLines.add(lineBuf)
-    lineBuf = contIndent & nextSgr
+    lineBuf = contIndent & nextSgr & nextLink
     lineW = 0
     lineLimit = availCont
     lineHasSgr = nextSgr.len > 0
+    lineHasLink = nextLink.len > 0
 
   for tok in tokens:
     if tok.isSpace and lineW == 0 and outLines.len > 0:
-      if "\x1b[" in tok.raw:
-        lineBuf.add(stripAnsi(tok.raw).replace(" ", "")) # drop leading space only
-        reopenSgr = tok.activeSgr
+      if "\x1b[" in tok.raw or "\x1b]8;" in tok.raw:
+        # Preserve style/link state transitions carried inside a dropped leading space token.
+        var ti = 0
+        while ti < tok.raw.len:
+          if tok.raw[ti] == '\x1b':
+            let nxt = skipAnsiSeq(tok.raw, ti)
+            let esc = tok.raw[ti ..< nxt]
+            lineBuf.add(esc)
+            trackEscState(esc, reopenSgr, reopenLink)
+            if esc.startsWith("\x1b["): lineHasSgr = true
+            elif esc.startsWith("\x1b]8;"): lineHasLink = reopenLink.len > 0
+            ti = nxt
+          else:
+            inc ti
+      reopenSgr = tok.activeSgr
+      reopenLink = tok.activeLink
       continue
 
     if lineW + tok.visWidth <= lineLimit:
@@ -744,15 +830,29 @@ proc wrapAnsiText*(s: string, maxWidth: int, firstIndent = "", contIndent = ""):
       lineW += tok.visWidth
       if "\x1b[" in tok.raw or reopenSgr.len > 0:
         lineHasSgr = true
+      if tok.activeLink.len > 0:
+        lineHasLink = true
+      elif "\x1b]8;" in tok.raw:
+        lineHasLink = false
       reopenSgr = tok.activeSgr
+      reopenLink = tok.activeLink
     elif tok.visWidth <= availCont and lineW > 0:
-      pushLine(reopenSgr)
-      if not tok.isSpace:
+      if tok.isSpace:
+        pushLine(tok.activeSgr, tok.activeLink)
+        reopenSgr = tok.activeSgr
+        reopenLink = tok.activeLink
+      else:
+        pushLine(reopenSgr, reopenLink)
         lineBuf.add(tok.raw)
         lineW += tok.visWidth
         if "\x1b[" in tok.raw:
           lineHasSgr = true
-      reopenSgr = tok.activeSgr
+        if tok.activeLink.len > 0:
+          lineHasLink = true
+        elif "\x1b]8;" in tok.raw:
+          lineHasLink = false
+        reopenSgr = tok.activeSgr
+        reopenLink = tok.activeLink
     else:
       # Hard-wrap an oversized single token (e.g. a long URL or file path) rune by rune
       var ti = 0
@@ -761,20 +861,21 @@ proc wrapAnsiText*(s: string, maxWidth: int, firstIndent = "", contIndent = ""):
           let nxt = skipAnsiSeq(tok.raw, ti)
           let esc = tok.raw[ti ..< nxt]
           lineBuf.add(esc)
-          lineHasSgr = true
-          if esc == "\x1b[0m" or esc == "\x1b[m":
-            reopenSgr = ""
-          elif esc.startsWith("\x1b[") and esc.endsWith("m"):
-            reopenSgr.add(esc)
+          trackEscState(esc, reopenSgr, reopenLink)
+          if esc.startsWith("\x1b["): lineHasSgr = true
+          elif esc.startsWith("\x1b]8;"): lineHasLink = reopenLink.len > 0
           ti = nxt
           continue
-        let cluster = nextDisplayCluster(tok.raw, ti)
+        let cluster = nextDisplayClusterSpan(tok.raw, ti)
         if lineW + cluster.width > lineLimit and lineW > 0:
-          pushLine(reopenSgr)
-        lineBuf.add(cluster.slice)
+          pushLine(reopenSgr, reopenLink)
+        for k in cluster.start ..< cluster.stop:
+          lineBuf.add(tok.raw[k])
         lineW += cluster.width
 
   if lineW > 0 or outLines.len == 0:
+    if lineHasLink:
+      lineBuf.add("\x1b]8;;\x07")
     if lineHasSgr and not lineBuf.endsWith("\x1b[0m"):
       lineBuf.add("\x1b[0m")
     outLines.add(lineBuf)
@@ -840,8 +941,15 @@ proc decodeCsiSequence(paramsStr: string, finalCh: char): KeyEvent =
   of 'u':
     # Kitty keyboard protocol CSI-u (e.g. `13;2u` = Shift+Enter, `13;3u` = Alt+Enter, `9;2u` = Shift+Tab)
     let parts = paramsStr.split(';')
-    let keyCode = if parts.len > 0: (try: parseInt(parts[0]) except ValueError: 0) else: 0
-    let mods = if parts.len > 1: (try: parseInt(parts[1]) except ValueError: 1) else: 1
+    let keyPart = if parts.len > 0: parts[0].split(':')[0] else: ""
+    let keyCode = if keyPart.len > 0: (try: parseInt(keyPart) except ValueError: 0) else: 0
+    var mods = 1
+    if parts.len > 1:
+      let modParts = parts[1].split(':')
+      if modParts.len > 1 and modParts[1] == "3":
+        # Ignore Kitty key-release events (`13;1:3u`).
+        return KeyEvent(kind: kkMouseOther)
+      mods = try: parseInt(modParts[0]) except ValueError: 1
     if keyCode == 13:
       if mods == 3:
         return KeyEvent(kind: kkAltEnter)
@@ -852,13 +960,21 @@ proc decodeCsiSequence(paramsStr: string, finalCh: char): KeyEvent =
       return KeyEvent(kind: kkShiftTab)
     if keyCode == 27:
       return KeyEvent(kind: kkEscape)
-    if keyCode in [ord('r'), ord('R')] and mods == 5:
-      return KeyEvent(kind: kkCtrlR)
+    if mods == 5:
+      case keyCode
+      of ord('c'), ord('C'): return KeyEvent(kind: kkCtrlC)
+      of ord('d'), ord('D'): return KeyEvent(kind: kkCtrlD)
+      of ord('r'), ord('R'): return KeyEvent(kind: kkCtrlR)
+      of ord('w'), ord('W'): return KeyEvent(kind: kkCtrlW)
+      of ord('l'), ord('L'): return KeyEvent(kind: kkCtrlL)
+      of ord('o'), ord('O'): return KeyEvent(kind: kkCtrlO)
+      of ord('v'), ord('V'): return KeyEvent(kind: kkCtrlV)
+      else: return KeyEvent(kind: kkMouseOther)
     if keyCode == 127:
       if mods in [3, 5]:
         return KeyEvent(kind: kkCtrlW)
       return KeyEvent(kind: kkBackspace)
-    if keyCode >= 32 and keyCode <= 0x10FFFF:
+    if keyCode >= 32 and keyCode <= 0x10FFFF and not (keyCode in 0xD800 .. 0xDFFF):
       let s = $Rune(keyCode)
       let c = if s.len == 1: s[0] else: '\0'
       return KeyEvent(kind: kkChar, ch: c, text: s)

@@ -35,9 +35,6 @@ proc taintUntrusted*(source, text: string): string =
     return UntrustedOpen & escapeAttribute(source) & "\">\n" & UntrustedClose
   UntrustedOpen & escapeAttribute(source) & "\">\n" & escapeContent(text) & "\n" & UntrustedClose
 
-proc taintEnabled*(safety: SafetySettings): bool =
-  safety.taintData
-
 proc sourceForTool*(toolName: string): string =
   ## Harness control results are trusted JSON; everything else (including subagent outputs) is external data.
   case toolName

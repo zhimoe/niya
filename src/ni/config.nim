@@ -416,22 +416,43 @@ proc parseHookSpecs(node: JsonNode): seq[HookSpec] =
     result.add(HookSpec(matcher: item{"matcher"}.getStr("*"), command: command,
       timeoutMs: timeout))
 
+proc assignStr(node: JsonNode, key: string, dst: var string) {.inline.} =
+  if node.hasKey(key) and node[key].kind == JString:
+    dst = node[key].getStr()
+
+proc assignBool(node: JsonNode, key: string, dst: var bool) {.inline.} =
+  if node.hasKey(key) and node[key].kind == JBool:
+    dst = node[key].getBool()
+
+proc assignInt(node: JsonNode, key: string, dst: var int, minVal = low(int), maxVal = high(int)) {.inline.} =
+  if node.hasKey(key) and node[key].kind == JInt:
+    dst = clamp(node[key].getInt(), minVal, maxVal)
+
+proc mergeResolvedPathList(node: JsonNode, key, baseDir: string, dst: var seq[string]) =
+  if not (node.hasKey(key) and node[key].kind == JArray):
+    return
+  for item in node[key].items:
+    if item.kind == JString:
+      let raw = item.getStr().strip()
+      if raw.len > 0 and not raw.startsWith("-") and not raw.startsWith("!"):
+        let clean = if raw.startsWith("+"): raw[1 .. ^1] else: raw
+        let resolved = resolvePathFrom(clean, baseDir)
+        if resolved notin dst:
+          dst.add(resolved)
+
 proc mergeSettingsNode*(s: var NiSettings, node: JsonNode, baseDir: string, isUserScope: bool) =
   ## Merge one settings.json object into s; security-sensitive global settings apply only in user scope.
   if node.isNil or node.kind != JObject:
     return
-  if node.hasKey("defaultProvider") and node["defaultProvider"].kind == JString:
-    s.defaultProvider = node["defaultProvider"].getStr()
-  if node.hasKey("defaultModel") and node["defaultModel"].kind == JString:
-    s.defaultModel = node["defaultModel"].getStr()
+  assignStr(node, "defaultProvider", s.defaultProvider)
+  assignStr(node, "defaultModel", s.defaultModel)
   if node.hasKey("defaultThinkingLevel") and node["defaultThinkingLevel"].kind == JString:
     s.defaultThinkingLevel = parseThinkingLevel(node["defaultThinkingLevel"].getStr(), s.defaultThinkingLevel)
   if node.hasKey("modelThinkingLevels") and node["modelThinkingLevels"].kind == JObject:
     for k, v in node["modelThinkingLevels"].pairs:
       if v.kind == JString:
         s.modelThinkingLevels[k] = parseThinkingLevel(v.getStr(), s.defaultThinkingLevel)
-  if node.hasKey("hideThinkingBlock") and node["hideThinkingBlock"].kind == JBool:
-    s.hideThinkingBlock = node["hideThinkingBlock"].getBool()
+  assignBool(node, "hideThinkingBlock", s.hideThinkingBlock)
 
   # Per Pi security spec: defaultProjectTrust and httpProxy can ONLY be set in agent-directory settings.
   if isUserScope:
@@ -440,8 +461,7 @@ proc mergeSettingsNode*(s: var NiSettings, node: JsonNode, baseDir: string, isUs
       of "always": s.defaultProjectTrust = ptmAlways
       of "never": s.defaultProjectTrust = ptmNever
       else: s.defaultProjectTrust = ptmAsk
-    if node.hasKey("httpProxy") and node["httpProxy"].kind == JString:
-      s.httpProxy = node["httpProxy"].getStr()
+    assignStr(node, "httpProxy", s.httpProxy)
 
   if node.hasKey("defaultTools") and node["defaultTools"].kind == JArray:
     var specs: seq[string] = @[]
@@ -452,27 +472,21 @@ proc mergeSettingsNode*(s: var NiSettings, node: JsonNode, baseDir: string, isUs
 
   if node.hasKey("codemode") and node["codemode"].kind == JObject:
     let cm = node["codemode"]
-    if cm.hasKey("mode") and cm["mode"].kind == JString:
-      s.codemode.mode = cm["mode"].getStr()
+    assignStr(cm, "mode", s.codemode.mode)
     if cm.hasKey("inlineBudget") and cm["inlineBudget"].kind in {JInt, JFloat}:
       s.codemode.inlineBudget = cm["inlineBudget"].getInt(3000)
 
   if isUserScope and node.hasKey("safety") and node["safety"].kind == JObject:
     let safety = node["safety"]
-    if safety.hasKey("taintData") and safety["taintData"].kind == JBool:
-      s.safety.taintData = safety["taintData"].getBool()
-    if safety.hasKey("redactSecrets") and safety["redactSecrets"].kind == JBool:
-      s.safety.redactSecrets = safety["redactSecrets"].getBool()
+    assignBool(safety, "taintData", s.safety.taintData)
+    assignBool(safety, "redactSecrets", s.safety.redactSecrets)
 
   if node.hasKey("hooks") and node["hooks"].kind == JObject:
     let hooks = node["hooks"]
-    let loadHooks = isUserScope or (s.hooks.enabled and s.hooks.allowProject)
-    if loadHooks:
+    if isUserScope or (s.hooks.enabled and s.hooks.allowProject):
       if isUserScope:
-        if hooks.hasKey("enabled") and hooks["enabled"].kind == JBool:
-          s.hooks.enabled = hooks["enabled"].getBool()
-        if hooks.hasKey("allowProject") and hooks["allowProject"].kind == JBool:
-          s.hooks.allowProject = hooks["allowProject"].getBool()
+        assignBool(hooks, "enabled", s.hooks.enabled)
+        assignBool(hooks, "allowProject", s.hooks.allowProject)
       if s.hooks.enabled:
         s.hooks.userPrompt.add(parseHookSpecs(hooks{"user_prompt"}))
         s.hooks.beforeTool.add(parseHookSpecs(hooks{"before_tool"}))
@@ -481,16 +495,11 @@ proc mergeSettingsNode*(s: var NiSettings, node: JsonNode, baseDir: string, isUs
 
   if isUserScope and node.hasKey("goal") and node["goal"].kind == JObject:
     let goal = node["goal"]
-    if goal.hasKey("enabled") and goal["enabled"].kind == JBool:
-      s.goal.enabled = goal["enabled"].getBool()
-    if goal.hasKey("maxChecksPerRun") and goal["maxChecksPerRun"].kind == JInt:
-      s.goal.maxChecksPerRun = clamp(goal["maxChecksPerRun"].getInt(), 1, 12)
-    if goal.hasKey("verifierModel") and goal["verifierModel"].kind == JString:
-      s.goal.verifierModel = goal["verifierModel"].getStr()
-    if goal.hasKey("evidenceBytes") and goal["evidenceBytes"].kind == JInt:
-      s.goal.evidenceBytes = clamp(goal["evidenceBytes"].getInt(), 4096, 256 * 1024)
-    if goal.hasKey("diffBytes") and goal["diffBytes"].kind == JInt:
-      s.goal.diffBytes = clamp(goal["diffBytes"].getInt(), 0, 128 * 1024)
+    assignBool(goal, "enabled", s.goal.enabled)
+    assignInt(goal, "maxChecksPerRun", s.goal.maxChecksPerRun, 1, 12)
+    assignStr(goal, "verifierModel", s.goal.verifierModel)
+    assignInt(goal, "evidenceBytes", s.goal.evidenceBytes, 4096, 256 * 1024)
+    assignInt(goal, "diffBytes", s.goal.diffBytes, 0, 128 * 1024)
 
   if isUserScope and node.hasKey("permissions") and node["permissions"].kind == JObject:
     let perms = node["permissions"]
@@ -506,10 +515,8 @@ proc mergeSettingsNode*(s: var NiSettings, node: JsonNode, baseDir: string, isUs
 
   if isUserScope and node.hasKey("lsp") and node["lsp"].kind == JObject:
     let lspNode = node["lsp"]
-    if lspNode.hasKey("enabled") and lspNode["enabled"].kind == JBool:
-      s.lsp.enabled = lspNode["enabled"].getBool()
-    if lspNode.hasKey("timeoutMs") and lspNode["timeoutMs"].kind == JInt:
-      s.lsp.timeoutMs = clamp(lspNode["timeoutMs"].getInt(), 200, 30_000)
+    assignBool(lspNode, "enabled", s.lsp.enabled)
+    assignInt(lspNode, "timeoutMs", s.lsp.timeoutMs, 200, 30_000)
     if lspNode.hasKey("servers") and lspNode["servers"].kind == JObject:
       for name, srv in lspNode["servers"].pairs:
         if srv.kind != JObject: continue
@@ -546,12 +553,9 @@ proc mergeSettingsNode*(s: var NiSettings, node: JsonNode, baseDir: string, isUs
 
   if node.hasKey("compaction") and node["compaction"].kind == JObject:
     let comp = node["compaction"]
-    if comp.hasKey("enabled") and comp["enabled"].kind == JBool:
-      s.compaction.enabled = comp["enabled"].getBool()
-    if comp.hasKey("reserveTokens") and comp["reserveTokens"].kind == JInt:
-      s.compaction.reserveTokens = max(0, comp["reserveTokens"].getInt())
-    if comp.hasKey("keepRecentTokens") and comp["keepRecentTokens"].kind == JInt:
-      s.compaction.keepRecentTokens = max(0, comp["keepRecentTokens"].getInt())
+    assignBool(comp, "enabled", s.compaction.enabled)
+    assignInt(comp, "reserveTokens", s.compaction.reserveTokens, 0)
+    assignInt(comp, "keepRecentTokens", s.compaction.keepRecentTokens, 0)
 
   if node.hasKey("httpIdleTimeoutMs"):
     let t = node["httpIdleTimeoutMs"]
@@ -562,67 +566,35 @@ proc mergeSettingsNode*(s: var NiSettings, node: JsonNode, baseDir: string, isUs
 
   if node.hasKey("retry") and node["retry"].kind == JObject:
     let r = node["retry"]
-    if r.hasKey("enabled") and r["enabled"].kind == JBool:
-      s.retry.enabled = r["enabled"].getBool()
-    if r.hasKey("maxRetries") and r["maxRetries"].kind == JInt:
-      s.retry.maxRetries = max(0, r["maxRetries"].getInt())
-    if r.hasKey("baseDelayMs") and r["baseDelayMs"].kind == JInt:
-      s.retry.baseDelayMs = max(100, r["baseDelayMs"].getInt())
-    if r.hasKey("maxAgentDelayMs") and r["maxAgentDelayMs"].kind == JInt:
-      s.retry.maxDelayMs = max(100, r["maxAgentDelayMs"].getInt())
-    if r.hasKey("patient") and r["patient"].kind == JBool:
-      s.retry.patient = r["patient"].getBool()
-    if r.hasKey("patientMaxRetries") and r["patientMaxRetries"].kind == JInt:
-      s.retry.patientMaxRetries = max(1, r["patientMaxRetries"].getInt())
-    if r.hasKey("patientMaxDelayMs") and r["patientMaxDelayMs"].kind == JInt:
-      s.retry.patientMaxDelayMs = max(100, r["patientMaxDelayMs"].getInt())
+    assignBool(r, "enabled", s.retry.enabled)
+    assignInt(r, "maxRetries", s.retry.maxRetries, 0)
+    assignInt(r, "baseDelayMs", s.retry.baseDelayMs, 100)
+    assignInt(r, "maxAgentDelayMs", s.retry.maxDelayMs, 100)
+    assignBool(r, "patient", s.retry.patient)
+    assignInt(r, "patientMaxRetries", s.retry.patientMaxRetries, 1)
+    assignInt(r, "patientMaxDelayMs", s.retry.patientMaxDelayMs, 100)
 
   if node.hasKey("loopDetection") and node["loopDetection"].kind == JObject:
     let l = node["loopDetection"]
-    if l.hasKey("enabled") and l["enabled"].kind == JBool:
-      s.loopDetection.enabled = l["enabled"].getBool()
-    if l.hasKey("warnAfter") and l["warnAfter"].kind == JInt:
-      s.loopDetection.warnAfter = max(2, l["warnAfter"].getInt())
-    if l.hasKey("abortAfter") and l["abortAfter"].kind == JInt:
-      s.loopDetection.abortAfter = max(1, l["abortAfter"].getInt())
+    assignBool(l, "enabled", s.loopDetection.enabled)
+    assignInt(l, "warnAfter", s.loopDetection.warnAfter, 2)
+    assignInt(l, "abortAfter", s.loopDetection.abortAfter, 1)
     if s.loopDetection.abortAfter < s.loopDetection.warnAfter:
       s.loopDetection.abortAfter = s.loopDetection.warnAfter
 
   if node.hasKey("emptyReply") and node["emptyReply"].kind == JObject:
     let e = node["emptyReply"]
-    if e.hasKey("enabled") and e["enabled"].kind == JBool:
-      s.emptyReply.enabled = e["enabled"].getBool()
-    if e.hasKey("maxRetries") and e["maxRetries"].kind == JInt:
-      s.emptyReply.maxRetries = max(0, e["maxRetries"].getInt())
+    assignBool(e, "enabled", s.emptyReply.enabled)
+    assignInt(e, "maxRetries", s.emptyReply.maxRetries, 0)
 
   if isUserScope:
     if node.hasKey("shellPath") and node["shellPath"].kind == JString:
       s.shellPath = expandTilde(node["shellPath"].getStr())
-    if node.hasKey("shellCommandPrefix") and node["shellCommandPrefix"].kind == JString:
-      s.shellCommandPrefix = node["shellCommandPrefix"].getStr()
+    assignStr(node, "shellCommandPrefix", s.shellCommandPrefix)
 
-  if node.hasKey("skills") and node["skills"].kind == JArray:
-    for item in node["skills"].items:
-      if item.kind == JString:
-        let rawSkill = item.getStr().strip()
-        if rawSkill.len > 0 and not rawSkill.startsWith("-") and not rawSkill.startsWith("!"):
-          let clean = if rawSkill.startsWith("+"): rawSkill[1 .. ^1] else: rawSkill
-          let resolved = resolvePathFrom(clean, baseDir)
-          if resolved notin s.skills:
-            s.skills.add(resolved)
-
-  if node.hasKey("prompts") and node["prompts"].kind == JArray:
-    for item in node["prompts"].items:
-      if item.kind == JString:
-        let rawPromptPath = item.getStr().strip()
-        if rawPromptPath.len > 0 and not rawPromptPath.startsWith("-") and not rawPromptPath.startsWith("!"):
-          let clean = if rawPromptPath.startsWith("+"): rawPromptPath[1 .. ^1] else: rawPromptPath
-          let resolved = resolvePathFrom(clean, baseDir)
-          if resolved notin s.prompts:
-            s.prompts.add(resolved)
-
-  if node.hasKey("enableSkillCommands") and node["enableSkillCommands"].kind == JBool:
-    s.enableSkillCommands = node["enableSkillCommands"].getBool()
+  mergeResolvedPathList(node, "skills", baseDir, s.skills)
+  mergeResolvedPathList(node, "prompts", baseDir, s.prompts)
+  assignBool(node, "enableSkillCommands", s.enableSkillCommands)
 
   if isUserScope and node.hasKey("securityMode") and node["securityMode"].kind == JString:
     case node["securityMode"].getStr().toLowerAscii()
@@ -696,17 +668,23 @@ proc writeFileAtomic*(path, content: string, mode0600 = false) =
     if not moved and fileExists(tmpPath):
       try: removeFile(tmpPath) except CatchableError: discard
 
+proc loadJsonObjectStrict(path: string, allowInvalidFallback = false): Option[JsonNode] =
+  if not fileExists(path):
+    return some(newJObject())
+  try:
+    let existing = parseJson(stripUtf8Bom(readFile(path)))
+    if existing.kind == JObject:
+      return some(existing)
+    return if allowInvalidFallback: some(newJObject()) else: none(JsonNode)
+  except CatchableError:
+    return if allowInvalidFallback: some(newJObject()) else: none(JsonNode)
+
 proc saveOAuthCredential*(agentDir, providerId, access, refresh: string, expiresMs: int64) =
   ## Update a provider's oauth entry in auth.json in place (other fields are kept) with owner-only permissions.
   let authPath = agentDir / "auth.json"
-  var root = newJObject()
-  if fileExists(authPath):
-    try:
-      let existing = parseJson(stripUtf8Bom(readFile(authPath)))
-      if existing.kind == JObject:
-        root = existing
-    except CatchableError:
-      return # never overwrite an unreadable credential file
+  let parsed = loadJsonObjectStrict(authPath)
+  if parsed.isNone: return # never overwrite an unreadable credential file
+  let root = parsed.get
   var entry = if root.hasKey(providerId) and root[providerId].kind == JObject: root[providerId] else: newJObject()
   entry["type"] = %"oauth"
   entry["access"] = %access
@@ -717,56 +695,37 @@ proc saveOAuthCredential*(agentDir, providerId, access, refresh: string, expires
 
 proc saveApiKeyCredential*(agentDir, providerId, apiKey: string) =
   ## Save or update a provider's api_key entry in auth.json with owner-only permissions (0600 on POSIX).
-  createDir(agentDir)
   let authPath = agentDir / "auth.json"
-  var root = newJObject()
-  if fileExists(authPath):
-    try:
-      let existing = parseJson(stripUtf8Bom(readFile(authPath)))
-      if existing.kind == JObject:
-        root = existing
-    except CatchableError:
-      root = newJObject()
-  root[providerId] = %*{
-    "type": "api_key",
-    "key": apiKey
-  }
+  let root = loadJsonObjectStrict(authPath, allowInvalidFallback = true).get
+  root[providerId] = %*{"type": "api_key", "key": apiKey}
   writeFileAtomic(authPath, root.pretty() & "\n", mode0600 = true)
 
 proc removeStoredCredential*(agentDir, providerId: string): bool =
   ## Delete a provider's credential from auth.json if present.
   let authPath = agentDir / "auth.json"
-  if not fileExists(authPath):
-    return false
+  if not fileExists(authPath): return false
+  let parsed = loadJsonObjectStrict(authPath)
+  if parsed.isNone or not parsed.get.hasKey(providerId): return false
+  parsed.get.delete(providerId)
   try:
-    let existing = parseJson(stripUtf8Bom(readFile(authPath)))
-    if existing.kind != JObject or not existing.hasKey(providerId):
-      return false
-    existing.delete(providerId)
-    writeFileAtomic(authPath, existing.pretty() & "\n", mode0600 = true)
-    return true
+    writeFileAtomic(authPath, parsed.get.pretty() & "\n", mode0600 = true)
+    true
   except CatchableError:
-    return false
+    false
 
 proc saveDefaultModelInSettings*(agentDir, providerId, modelId: string): bool =
   ## Persist `defaultProvider` and `defaultModel` into ~/.pi/agent/settings.json while preserving existing keys.
-  createDir(agentDir)
   let settingsPath = agentDir / "settings.json"
-  var root = newJObject()
-  if fileExists(settingsPath):
-    try:
-      let parsed = parseJson(stripUtf8Bom(readFile(settingsPath)))
-      if parsed.kind == JObject:
-        root = parsed
-    except CatchableError:
-      return false
+  let parsed = loadJsonObjectStrict(settingsPath)
+  if parsed.isNone: return false
+  let root = parsed.get
   root["defaultProvider"] = %providerId
   root["defaultModel"] = %modelId
   try:
     writeFileAtomic(settingsPath, root.pretty() & "\n")
-    return true
+    true
   except CatchableError:
-    return false
+    false
 
 # models.json parsing
 

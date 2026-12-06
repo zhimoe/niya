@@ -1,15 +1,17 @@
-# OS process sandbox profiles and the reserved Codemode interface.
+# OS process sandbox profiles.
 
-import std/[json, os, strutils, tables, tempfiles]
-import ./[types, trust]
+import std/[json, os, strutils, tempfiles]
+import ./trust
 
 proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "") =
   if mode == sandboxOff:
     return
   when defined(macosx) or defined(linux):
     let workspace = expandFilename(policy.cwd)
-    let agentDir = if dirExists(policy.agentDir): expandFilename(policy.agentDir) else: absolutePath(policy.agentDir)
-    if isPathWithinDir(agentDir, workspace):
+    let agentDir = if policy.agentDir.len == 0: ""
+      elif dirExists(policy.agentDir): expandFilename(policy.agentDir)
+      else: absolutePath(policy.agentDir)
+    if agentDir.len > 0 and isPathWithinDir(agentDir, workspace):
       raise newException(IOError, "The sandbox workspace cannot be inside the agent configuration directory")
     when defined(macosx):
       let sandboxExe = "/usr/bin/sandbox-exec"
@@ -35,7 +37,7 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
         let p = homeDir / rel
         if dirExists(p):
           let canon = try: expandFilename(p) except OSError: p
-          if not isPathWithinDir(agentDir, canon):
+          if agentDir.len == 0 or not isPathWithinDir(agentDir, canon):
             allowedHomeToolDirs.add(canon)
       for rel in [".ssh", ".aws", ".kube", ".gnupg"]:
         let p = homeDir / rel
@@ -81,7 +83,8 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
         profile.add("(allow file-write* (subpath " & escapeJson(workspace) & ")) ")
         profile.add("(deny file-write* (subpath " & escapeJson(gitHooksDir) & ")) ")
         profile.add("(deny file-write* (literal " & escapeJson(gitConfigFile) & ")) ")
-      profile.add("(deny file-read* file-write* (subpath " & escapeJson(agentDir) & ")) ")
+      if agentDir.len > 0:
+        profile.add("(deny file-read* file-write* (subpath " & escapeJson(agentDir) & ")) ")
       for sdir in sensitiveReadDirs:
         if not isPathWithinDir(sdir, workspace):
           profile.add("(deny file-read* file-write* (subpath " & escapeJson(sdir) & ")) ")
@@ -111,7 +114,7 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
           if fileExists(gitConfigFile):
             wrap.add(["--ro-bind", gitConfigFile, gitConfigFile])
         wrap.add(["--bind", scratch, scratch])
-        if dirExists(agentDir) and (not maskHome or not isPathWithinDir(homeDir, agentDir) or isPathWithinDir(workspace, agentDir)):
+        if agentDir.len > 0 and dirExists(agentDir) and (not maskHome or not isPathWithinDir(homeDir, agentDir) or isPathWithinDir(workspace, agentDir)):
           wrap.add(["--tmpfs", agentDir, "--remount-ro", agentDir])
         for sdir in sensitiveReadDirs:
           if dirExists(sdir) and not isPathWithinDir(sdir, workspace) and
@@ -144,45 +147,3 @@ proc ensureScratchShell*(policy: SecurityPolicy) =
     let isolated = newSecurityPolicy(policy.cwd, policy.agentDir)
     isolated.configureSandbox(sandboxReadOnly, policy.scratchDir)
     policy.scratchShell = isolated.sandboxWrap
-
-type
-  CodeModeResult* = object
-    completed*: bool
-    output*: seq[ContentBlock]
-    consoleOutput*: seq[string]
-    errorMessage*: string
-    wallTimeSeconds*: float
-
-  CodeModeToolCaller* = proc(toolName: string, args: JsonNode): ToolOutput {.closure.}
-
-  CodeModeEngine* = ref object of RootObj
-    name*: string
-    inlineBudget*: int
-    store*: Table[string, JsonNode]
-
-method isAvailable*(engine: CodeModeEngine): bool {.base.} =
-  ## Return true when a concrete JS/script VM backend is linked.
-  false
-
-method runScript*(
-  engine: CodeModeEngine,
-  scriptSource: string,
-  callTool: CodeModeToolCaller,
-  abort: AbortFlag
-): CodeModeResult {.base.} =
-  ## Execute a sandboxed orchestration script against registered tools.
-  CodeModeResult(
-    completed: false,
-    output: @[],
-    consoleOutput: @[],
-    errorMessage: "Codemode VM is not enabled in this build of ni (QuickJS/WASM omitted for single-binary portability; deferred MCP tools are reachable via `tool_search`).",
-    wallTimeSeconds: 0.0
-  )
-
-proc newReservedCodeModeEngine*(inlineBudget = 3000): CodeModeEngine =
-  ## Instantiate the default placeholder Codemode engine with persistent KV store slot.
-  CodeModeEngine(
-    name: "reserved-noop",
-    inlineBudget: inlineBudget,
-    store: initTable[string, JsonNode]()
-  )

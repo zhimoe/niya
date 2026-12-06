@@ -1,7 +1,7 @@
 # Content-addressed before/after snapshots stored beside a Pi JSONL session.
 # The JSONL stays Pi-compatible; snapshots live under <session>.jsonl.files/.
 
-import std/[json, options, os, sets, strutils, tempfiles]
+import std/[json, options, os, strutils, tempfiles]
 import ./[types, session, trust, sha256, utf8, storage_paths]
 
 const
@@ -174,7 +174,9 @@ proc prepare*(store: FileSnapshotStore, toolCallId, tool, cwd: string,
     if abs.len == 0:
       result.skipped.add(mutation.displayPath & ": invalid path")
       continue
-    if abs == store.root or abs.startsWith(store.root & $DirSep):
+    let rootCanon = safeCanonicalPath(store.root)
+    if abs == store.root or abs.startsWith(store.root & $DirSep) or
+        (rootCanon.len > 0 and (abs == rootCanon or abs.startsWith(rootCanon & $DirSep))):
       result.skipped.add(mutation.displayPath & ": snapshot metadata")
       continue
     if isGitInternalPath(abs):
@@ -290,17 +292,6 @@ proc loadIndex*(store: FileSnapshotStore): seq[FileChangeRecord] =
         result.add(parsed.get)
   except CatchableError as e:
     store.diagnostics.add("Cannot read snapshot index: " & e.msg)
-
-proc recordsForEntries*(store: FileSnapshotStore, entryIds: HashSet[string]): seq[FileChangeRecord] =
-  for record in store.loadIndex():
-    if record.entryId in entryIds:
-      result.add(record)
-
-proc resolveRecordPath*(record: FileChangeRecord, cwd: string): string =
-  ## Prefer the relative path so checkpoints remain valid in another workspace.
-  if record.rel.len > 0:
-    return safeCanonicalPath(cwd / record.rel)
-  safeCanonicalPath(record.path)
 
 proc restoreFile*(path, contents: string, mode: int): bool =
   ## Atomically replace a file, preserving the recorded mode when possible.

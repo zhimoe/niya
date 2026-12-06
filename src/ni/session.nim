@@ -497,6 +497,8 @@ proc newSessionManager*(cwd, sessionsRoot: string, persist = true, customSession
     return createSessionManager(cwd, sessionsRoot, persist, id, sessionName, parentSessionPath)
   createSessionManager(cwd, sessionsRoot, persist, id, sessionName, parentSessionPath)
 
+const IncompleteToolResultText* = "[recovered] Tool call was interrupted before a result was recorded."
+
 proc repairIncompleteToolTransactions*(messages: seq[AgentMessage]): tuple[
   messages: seq[AgentMessage], repaired: int] {.gcsafe.}
 
@@ -583,7 +585,6 @@ proc loadSessionFile*(path: string, persist = true): SessionManager =
     except CatchableError:
       discard
 
-  var rawActive: seq[AgentMessage] = @[]
   var cur = result.leafId
   var seen = initHashSet[string]()
   var revBranch: seq[SessionEntry] = @[]
@@ -591,9 +592,30 @@ proc loadSessionFile*(path: string, persist = true): SessionManager =
     let e = result.entries[result.indexById[cur]]
     revBranch.add(e)
     cur = e.parentId
+  var branch = newSeqOfCap[SessionEntry](revBranch.len)
   for idx in countdown(revBranch.high, 0):
-    if revBranch[idx].kind == sekMessage and revBranch[idx].message.role != mrSystem:
-      rawActive.add(revBranch[idx].message)
+    branch.add(revBranch[idx])
+  var latestCompactionIdx = -1
+  for i, e in branch.pairs:
+    if e.kind == sekCompaction:
+      latestCompactionIdx = i
+  var rawActive: seq[AgentMessage] = @[]
+  if latestCompactionIdx >= 0:
+    let comp = branch[latestCompactionIdx]
+    var keepFrom = latestCompactionIdx + 1
+    if comp.firstKeptEntryId != comp.id:
+      for j in 0 ..< latestCompactionIdx:
+        if branch[j].id == comp.firstKeptEntryId:
+          keepFrom = j
+          break
+    for j in keepFrom ..< branch.len:
+      if j == latestCompactionIdx: continue
+      if branch[j].kind == sekMessage and branch[j].message.role != mrSystem:
+        rawActive.add(branch[j].message)
+  else:
+    for e in branch:
+      if e.kind == sekMessage and e.message.role != mrSystem:
+        rawActive.add(e.message)
   let (_, repairedCalls) = repairIncompleteToolTransactions(rawActive)
   if repairedCalls > 0:
     result.diagnostics.add("Recovered " & $repairedCalls &
@@ -661,7 +683,9 @@ proc openNamedSession*(cwd, sessionsRoot, id: string, name = ""): SessionManager
 proc appendCompaction*(sm: SessionManager, summary, firstKeptEntryId: string, tokensBefore: int,
                        usage = Usage()): string =
   ## Append a context compaction summary entry on the active branch.
-  let id = genShortId()
+  var id = genShortId()
+  while id in sm.indexById:
+    id = genShortId()
   let kept = if firstKeptEntryId.len > 0: firstKeptEntryId else: id
   sm.appendRawEntry(SessionEntry(
     id: id,
@@ -715,25 +739,18 @@ proc activeBranchEntries*(sm: SessionManager): seq[SessionEntry] =
   ## Walk parent links from the active leaf and return entries in chronological order.
   sm.pathTo(sm.leafId)
 
-proc commonAncestor*(sm: SessionManager, a, b: string): string =
-  ## Deepest entry id shared by the root paths of `a` and `b`.
-  let pathA = sm.pathTo(a)
-  let pathB = sm.pathTo(b)
-  var i = 0
-  while i < pathA.len and i < pathB.len and pathA[i].id == pathB[i].id:
-    result = pathA[i].id
-    inc i
-
-const IncompleteToolResultText* = "[recovered] Tool call was interrupted before a result was recorded."
-
 proc repairIncompleteToolTransactions*(messages: seq[AgentMessage]): tuple[
     messages: seq[AgentMessage], repaired: int] {.gcsafe.} =
-  ## Ensure every assistant toolCall block is followed by a matching toolResult message.
-  ## Preserves existing order and appends synthetic error results for interrupted calls.
+  ## Ensure every assistant toolCall block is followed by a matching toolResult message
+  ## and drop orphaned toolResult messages (e.g. from compaction boundaries or duplicate recovery).
   result.messages = newSeqOfCap[AgentMessage](messages.len)
   var i = 0
   while i < messages.len:
     let msg = messages[i]
+    if msg.role == mrToolResult:
+      # Orphaned toolResult with no immediately preceding matching assistant toolCall.
+      inc i
+      continue
     result.messages.add(msg)
     inc i
     if msg.role != mrAssistant:
@@ -778,20 +795,11 @@ proc trailingIncompleteToolCalls*(sm: SessionManager): seq[ContentBlock] =
     of mrAssistant:
       for tc in collectToolCalls(e.message.assistantBlocks):
         if tc.id.len > 0 and tc.id notin seenResults:
+          seenResults.incl(tc.id)
           result.add(tc)
       return
     of mrUser, mrSystem:
       return
-
-proc repairTrailingToolTransactions*(sm: SessionManager): seq[string] =
-  ## Persist recovered error tool results for any interrupted trailing tool calls.
-  let missing = sm.trailingIncompleteToolCalls()
-  for tc in missing:
-    let toolMsg = newToolResultMessage(tc.id, tc.name, ToolOutput(
-      content: @[textBlock(IncompleteToolResultText)],
-      isError: true
-    ))
-    result.add(sm.appendMessage(toolMsg))
 
 proc buildActiveContext*(sm: SessionManager): ActiveContextSnapshot =
   ## Reconstruct LLM-ready message history from the active branch, honoring the latest CompactionEntry.
@@ -1287,7 +1295,9 @@ proc forkSessionAtEntry*(sm: SessionManager, targetEntryId: string, sessionsRoot
                          before = false): SessionManager =
   ## Fork an open SessionManager from targetEntryId (or current leaf when empty) into a new session file.
   let savedLeaf = sm.leafId
-  if targetEntryId.len > 0 and sm.indexById.hasKey(targetEntryId):
+  if targetEntryId.len > 0:
+    if not sm.indexById.hasKey(targetEntryId):
+      raise newException(ValueError, "Unknown session entry: " & targetEntryId)
     sm.leafId = if before: sm.entries[sm.indexById[targetEntryId]].parentId else: targetEntryId
   let branch = sm.activeBranchEntries()
   sm.leafId = savedLeaf

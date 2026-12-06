@@ -549,3 +549,21 @@ proc parseAgentMessage*(node: JsonNode): Option[AgentMessage] =
     ))
   else:
     none(AgentMessage)
+
+proc jsonEstimatedBytes*(node: JsonNode): int {.gcsafe.} =
+  ## Estimate serialized JSON byte length without allocating a string copy.
+  if node.isNil:
+    return 4
+  case node.kind
+  of JNull: result = 4
+  of JBool: result = 5
+  of JInt, JFloat: result = 12
+  of JString: result = node.getStr().len + 2
+  of JArray:
+    result = 2
+    for item in node.elems:
+      result += jsonEstimatedBytes(item) + 1
+  of JObject:
+    result = 2
+    for k, v in node.pairs:
+      result += k.len + 4 + jsonEstimatedBytes(v)

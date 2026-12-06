@@ -25,11 +25,21 @@ const SecretPatterns = [
   SecretPattern(prefix: "AIza", minSuffix: 30, kind: "google-api-key")
 ]
 
-proc startsWithAt(text, prefix: string, index: int): bool =
+proc startsWithAt(text, prefix: string, index: int): bool {.inline.} =
   if index < 0 or index + prefix.len > text.len:
     return false
   for i in 0 ..< prefix.len:
     if text[index + i] != prefix[i]:
+      return false
+  true
+
+proc startsWithIgnoreAsciiCaseAt(text, lowerPrefix: string, index: int): bool {.inline.} =
+  if index < 0 or index + lowerPrefix.len > text.len:
+    return false
+  for i in 0 ..< lowerPrefix.len:
+    let c = text[index + i]
+    let lc = if c in {'A'..'Z'}: chr(ord(c) + 32) else: c
+    if lc != lowerPrefix[i]:
       return false
   true
 
@@ -53,13 +63,24 @@ proc matchJwtAt(text: string, start: int): int =
   if not isBoundaryBefore(text, start) or not startsWithAt(text, "eyJ", start):
     return -1
   var stop = start
-  while stop < text.len and (isBase64UrlChar(text[stop]) or text[stop] == '.'):
-    inc stop
-  let candidate = text[start ..< stop]
-  let parts = candidate.split('.')
-  if parts.len != 3:
+  var dot1 = -1
+  var dot2 = -1
+  var dots = 0
+  while stop < text.len:
+    let ch = text[stop]
+    if ch == '.':
+      inc dots
+      if dots == 1: dot1 = stop
+      elif dots == 2: dot2 = stop
+      else: return -1
+      inc stop
+    elif isBase64UrlChar(ch):
+      inc stop
+    else:
+      break
+  if dots != 2:
     return -1
-  if parts[0].len < 10 or parts[1].len < 10 or parts[2].len < 10:
+  if dot1 - start < 10 or (dot2 - dot1 - 1) < 10 or (stop - dot2 - 1) < 10:
     return -1
   stop
 
@@ -94,7 +115,7 @@ proc matchAwsSecretAssignment(text: string, start: int): tuple[valStart, valEnd:
   ]
   var keyEnd = -1
   for k in keys:
-    if start + k.len <= text.len and text[start ..< start + k.len].toLowerAscii() == k:
+    if startsWithIgnoreAsciiCaseAt(text, k, start):
       keyEnd = start + k.len
       break
   if keyEnd < 0:
@@ -115,21 +136,28 @@ proc matchAwsSecretAssignment(text: string, start: int): tuple[valStart, valEnd:
   (0, 0, false)
 
 proc redactPrivateKeyBlock(text: string, start: int): tuple[stop: int, found: bool] =
-  ## Return the first byte after a PEM private-key block, or the end of text.
-  ## Works on both multiline PEM and single-line JSON-escaped PEM strings.
-  let headerMarker = "PRIVATE KEY-----"
+  ## Return the first byte after a PEM or PGP private-key block, or the end of text.
+  ## Works on both multiline PEM/PGP and single-line JSON-escaped PEM strings.
+  const markers = ["PRIVATE KEY-----", "PRIVATE KEY BLOCK-----"]
   let limit = min(text.len, start + 96)
-  let headerPos = text[start ..< limit].find(headerMarker)
+  var matchedMarker = ""
+  var headerPos = -1
+  for m in markers:
+    let pos = text.find(m, start, limit - 1)
+    if pos >= 0:
+      headerPos = pos
+      matchedMarker = m
+      break
   if headerPos < 0:
     return (start, false)
   let endMarker = "-----END "
-  var search = start + headerPos + headerMarker.len
+  var search = headerPos + matchedMarker.len
   while search < text.len:
     let endAt = text.find(endMarker, search)
     if endAt < 0:
       return (text.len, true)
     let after = text.find("-----", endAt + endMarker.len)
-    if after >= 0 and text[endAt ..< after + 5].find(headerMarker) >= 0:
+    if after >= 0 and text.find(matchedMarker, endAt, after + 4) >= 0:
       var stop = after + 5
       if stop < text.len and text[stop] == '\r': inc stop
       if stop < text.len and text[stop] == '\n': inc stop
@@ -141,65 +169,88 @@ proc redactSecrets*(text: string): tuple[text: string, changed: bool] =
   ## Replace complete known secret tokens. The surrounding text is preserved.
   if text.len == 0:
     return ("", false)
-  var output = newStringOfCap(text.len)
+  var output = ""
+  var copyFrom = 0
   var i = 0
   var changed = false
+
+  template emitReplacement(startIdx: int, replacement: string, nextIdx: int) =
+    if not changed:
+      output = newStringOfCap(text.len)
+      changed = true
+    if startIdx > copyFrom:
+      output.add(text[copyFrom ..< startIdx])
+    output.add(replacement)
+    copyFrom = nextIdx
+    i = nextIdx
+
   while i < text.len:
-    if startsWithAt(text, "-----BEGIN ", i):
-      let keyBlock = redactPrivateKeyBlock(text, i)
-      if keyBlock.found:
-        output.add("[REDACTED:private-key]")
-        i = keyBlock.stop
-        changed = true
+    case text[i]
+    of '-':
+      if startsWithAt(text, "-----BEGIN ", i):
+        let keyBlock = redactPrivateKeyBlock(text, i)
+        if keyBlock.found:
+          emitReplacement(i, "[REDACTED:private-key]", keyBlock.stop)
+          continue
+    of 's', 'g', 'x', 'A':
+      if isBoundaryBefore(text, i):
+        var matched = false
+        for pattern in SecretPatterns:
+          if pattern.prefix[0] != text[i] or not startsWithAt(text, pattern.prefix, i):
+            continue
+          var stop = i + pattern.prefix.len
+          while stop < text.len and isTokenChar(text[stop]):
+            inc stop
+          if stop - i >= pattern.prefix.len + pattern.minSuffix:
+            emitReplacement(i, "[REDACTED:" & pattern.kind & "]", stop)
+            matched = true
+            break
+        if matched:
+          continue
+      if text[i] == 'A':
+        let awsMatch = matchAwsSecretAssignment(text, i)
+        if awsMatch.found:
+          emitReplacement(awsMatch.valStart, "[REDACTED:aws-secret-key]", awsMatch.valEnd)
+          continue
+    of 'a':
+      let awsMatch = matchAwsSecretAssignment(text, i)
+      if awsMatch.found:
+        emitReplacement(awsMatch.valStart, "[REDACTED:aws-secret-key]", awsMatch.valEnd)
         continue
-    var matched = false
-    for pattern in SecretPatterns:
-      if not startsWithAt(text, pattern.prefix, i):
+    of 'b', 'B':
+      if isBoundaryBefore(text, i):
+        if startsWithIgnoreAsciiCaseAt(text, "bearer", i) and
+            i + 6 < text.len and text[i + 6] in {' ', '\t'}:
+          var tokStart = i + 6
+          while tokStart < text.len and text[tokStart] in {' ', '\t'}:
+            inc tokStart
+          var stop = tokStart
+          while stop < text.len and isTokenChar(text[stop]):
+            inc stop
+          if stop - tokStart >= 8:
+            emitReplacement(tokStart, "[REDACTED:bearer-token]", stop)
+            continue
+        if startsWithIgnoreAsciiCaseAt(text, "basic ", i):
+          var stop = i + 6
+          while stop < text.len and isBase64Char(text[stop]):
+            inc stop
+          if stop - (i + 6) >= 8 and looksLikeBasicCredential(text, i, text[i + 6 ..< stop]):
+            emitReplacement(i + 6, "[REDACTED:basic-auth]", stop)
+            continue
+    of 'e':
+      let jwtEnd = matchJwtAt(text, i)
+      if jwtEnd > i:
+        emitReplacement(i, "[REDACTED:jwt]", jwtEnd)
         continue
-      var stop = i + pattern.prefix.len
-      while stop < text.len and isTokenChar(text[stop]):
-        inc stop
-      if stop - i >= pattern.prefix.len + pattern.minSuffix:
-        output.add("[REDACTED:" & pattern.kind & "]")
-        i = stop
-        changed = true
-        matched = true
-        break
-    if matched:
-      continue
-    if i + 7 <= text.len and text[i ..< i + 7].toLowerAscii() == "bearer ":
-      var stop = i + 7
-      while stop < text.len and isTokenChar(text[stop]):
-        inc stop
-      if stop - (i + 7) >= 8:
-        output.add(text[i ..< i + 7] & "[REDACTED:bearer-token]")
-        i = stop
-        changed = true
-        continue
-    if i + 6 <= text.len and isBoundaryBefore(text, i) and text[i ..< i + 6].toLowerAscii() == "basic ":
-      var stop = i + 6
-      while stop < text.len and isBase64Char(text[stop]):
-        inc stop
-      if looksLikeBasicCredential(text, i, text[i + 6 ..< stop]):
-        output.add(text[i ..< i + 6] & "[REDACTED:basic-auth]")
-        i = stop
-        changed = true
-        continue
-    let jwtEnd = matchJwtAt(text, i)
-    if jwtEnd > i:
-      output.add("[REDACTED:jwt]")
-      i = jwtEnd
-      changed = true
-      continue
-    let awsMatch = matchAwsSecretAssignment(text, i)
-    if awsMatch.found:
-      output.add(text[i ..< awsMatch.valStart] & "[REDACTED:aws-secret-key]")
-      i = awsMatch.valEnd
-      changed = true
-      continue
-    output.add(text[i])
+    else:
+      discard
     inc i
-  (output, changed)
+
+  if not changed:
+    return (text, false)
+  if copyFrom < text.len:
+    output.add(text[copyFrom ..< text.len])
+  (output, true)
 
 proc containsKnownSecret*(text: string): bool =
   redactSecrets(text).changed

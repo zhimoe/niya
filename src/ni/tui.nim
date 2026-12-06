@@ -18,7 +18,6 @@ type
     workingStarted: MonoTime
     thoughtStarted: MonoTime
     drawnWorkingTick: int64
-    contextRevision: tuple[session: SessionManager, leafId: string, config: ConfigBundle, window: int]
     contextPct: int
     activeTailLines*: seq[string]
     queuedShellCommands: seq[string]
@@ -2534,7 +2533,6 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           let parts = arg.split({',', ' '})
           rt.toolOverrides.add(parts)
           rt.toolRegistry.applyToolOverrides(parts)
-          vp.contextRevision.session = nil
         var lines: seq[string] = @[]
         for tname, t in rt.toolRegistry.tools.pairs:
           let mark = if tname in rt.toolRegistry.activeNames: styleSuccess("●") else: styleMuted("○")

@@ -1,10 +1,10 @@
 # OAuth authorization code flow for Streamable HTTP MCP servers.
 
 import std/[asyncdispatch, asynchttpserver, asyncstreams, base64, browsers, httpclient, json,
-  monotimes, net, os, strutils, sysrand, tempfiles, times, uri]
+  monotimes, net, os, strutils, sysrand, times, uri]
 import std/openssl
 when defined(posix): import std/posix
-import ./[types, provider, utf8, release_info]
+import ./[types, config, provider, utf8, release_info]
 
 type
   McpOAuthError* = object of IOError
@@ -77,19 +77,12 @@ proc saveOAuthToken(path: string, token: McpOAuthToken) =
   createDir(dir)
   when defined(posix):
     setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec})
-  let (f, temporary) = createTempFile(".oauth-", "", dir)
-  try:
-    try:
-      when defined(posix):
-        setFilePermissions(temporary, {fpUserRead, fpUserWrite})
-      f.writeLine(encodeJsonUtf8(%*{"clientId": token.clientId, "clientSecret": token.clientSecret,
-        "accessToken": token.accessToken, "refreshToken": token.refreshToken,
-        "tokenEndpoint": token.tokenEndpoint, "expiresMs": token.expiresMs}))
-    finally:
-      f.close()
-    moveFile(temporary, path)
-  finally:
-    if fileExists(temporary): removeFile(temporary)
+  let payload = encodeJsonUtf8(%*{
+    "clientId": token.clientId, "clientSecret": token.clientSecret,
+    "accessToken": token.accessToken, "refreshToken": token.refreshToken,
+    "tokenEndpoint": token.tokenEndpoint, "expiresMs": token.expiresMs
+  }) & "\n"
+  writeFileAtomic(path, payload, mode0600 = true)
 
 proc isLoopbackHost(host: string): bool =
   let h = host.toLowerAscii().strip(chars = {'[', ']'})

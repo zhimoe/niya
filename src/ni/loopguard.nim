@@ -58,7 +58,7 @@ proc resultSignature(output: ToolOutput): Hash =
     of ckText: h = h !& hash(item.text)
     of ckThinking: h = h !& hash(item.thinking)
     of ckToolCall: h = h !& hash(item.name) !& hash(canonicalJson(item.arguments))
-    of ckImage: h = h !& hash(item.mimeType)
+    of ckImage: h = h !& hash(item.mimeType) !& hash(item.data)
   h = h !& hash(output.diff)
   h
 
@@ -88,7 +88,7 @@ proc observe*(guard: LoopGuard, toolName: string, args: JsonNode,
   state.resultSig = sig
   guard.calls[key] = state
 
-  if state.repeats >= max(1, guard.config.abortAfter):
+  if guard.config.abortAfter > 0 and state.repeats >= max(2, guard.config.abortAfter):
     return LoopObservation(verdict: lvAbort, repeats: state.repeats)
   if state.repeats >= max(2, guard.config.warnAfter) and not state.warned:
     state.warned = true

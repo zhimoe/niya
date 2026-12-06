@@ -2,7 +2,7 @@
 # Supports the common subset used by agent profiles: type, properties,
 # required, items, enum, anyOf/allOf, and additionalProperties.
 
-import std/[json, options, strutils]
+import std/[json, options, strutils, unicode]
 
 const MaxSchemaDepth = 32
 
@@ -15,7 +15,28 @@ proc typeMatches(schemaType: string, value: JsonNode): bool =
   of "number": value.kind == JInt or value.kind == JFloat
   of "boolean": value.kind == JBool
   of "null": value.kind == JNull
-  else: true
+  else: false
+
+proc jsonSchemaEqual(a, b: JsonNode): bool =
+  if a.isNil or b.isNil:
+    return a.isNil and b.isNil
+  if a.kind == b.kind:
+    case a.kind
+    of JArray:
+      if a.len != b.len: return false
+      for i in 0 ..< a.len:
+        if not jsonSchemaEqual(a[i], b[i]): return false
+      return true
+    of JObject:
+      if a.len != b.len: return false
+      for k, v in a.pairs:
+        if not b.hasKey(k) or not jsonSchemaEqual(v, b[k]): return false
+      return true
+    else:
+      return a == b
+  if (a.kind == JInt and b.kind == JFloat) or (a.kind == JFloat and b.kind == JInt):
+    return a.getFloat() == b.getFloat()
+  false
 
 proc errorAt(path: string, message: string): string =
   if path.len == 0: message else: path & ": " & message
@@ -24,7 +45,16 @@ proc validateNode(schema, value: JsonNode, path: string, depth: int, errors: var
   if depth > MaxSchemaDepth:
     errors.add(errorAt(path, "schema nesting exceeds the limit"))
     return
-  if schema.isNil or schema.kind != JObject:
+  if schema.isNil:
+    return
+  if schema.kind == JBool:
+    if not schema.getBool():
+      errors.add(errorAt(path, "value rejected by false schema"))
+    return
+  if schema.kind != JObject:
+    return
+  if value.isNil:
+    errors.add(errorAt(path, "value is null"))
     return
 
   if schema.hasKey("anyOf") and schema["anyOf"].kind == JArray:
@@ -62,7 +92,7 @@ proc validateNode(schema, value: JsonNode, path: string, depth: int, errors: var
   if schema.hasKey("enum") and schema["enum"].kind == JArray:
     var matched = false
     for item in schema["enum"].items:
-      if item == value:
+      if jsonSchemaEqual(item, value):
         matched = true
         break
     if not matched:
@@ -110,20 +140,32 @@ proc validateNode(schema, value: JsonNode, path: string, depth: int, errors: var
             validateNode(items[index], child, path & "[" & $index & "]", depth + 1, errors)
   of JString:
     let text = value.getStr()
+    let charLen = runeLen(text)
     if schema.hasKey("minLength") and schema["minLength"].kind == JInt and
-        text.len < schema["minLength"].getInt():
+        charLen < schema["minLength"].getInt():
       errors.add(errorAt(path, "is shorter than allowed"))
     if schema.hasKey("maxLength") and schema["maxLength"].kind == JInt and
-        text.len > schema["maxLength"].getInt():
+        charLen > schema["maxLength"].getInt():
       errors.add(errorAt(path, "is longer than allowed"))
   of JInt, JFloat:
-    let number = value.getFloat()
-    if schema.hasKey("minimum") and schema["minimum"].kind in {JInt, JFloat} and
-        number < schema["minimum"].getFloat():
-      errors.add(errorAt(path, "is below the minimum"))
-    if schema.hasKey("maximum") and schema["maximum"].kind in {JInt, JFloat} and
-        number > schema["maximum"].getFloat():
-      errors.add(errorAt(path, "is above the maximum"))
+    if schema.hasKey("minimum") and schema["minimum"].kind in {JInt, JFloat}:
+      let minNode = schema["minimum"]
+      let below =
+        if value.kind == JInt and minNode.kind == JInt:
+          value.getBiggestInt() < minNode.getBiggestInt()
+        else:
+          value.getFloat() < minNode.getFloat()
+      if below:
+        errors.add(errorAt(path, "is below the minimum"))
+    if schema.hasKey("maximum") and schema["maximum"].kind in {JInt, JFloat}:
+      let maxNode = schema["maximum"]
+      let above =
+        if value.kind == JInt and maxNode.kind == JInt:
+          value.getBiggestInt() > maxNode.getBiggestInt()
+        else:
+          value.getFloat() > maxNode.getFloat()
+      if above:
+        errors.add(errorAt(path, "is above the maximum"))
   else:
     discard
 
@@ -141,6 +183,10 @@ proc extractJson*(text: string): tuple[value: Option[JsonNode], error: string] =
     let firstNewline = body.find('\n')
     if firstNewline >= 0:
       body = body[firstNewline + 1 .. ^1]
+    else:
+      body = body[3 .. ^1].strip()
+      if body.startsWith("json") and body.len > 4 and body[4] in {' ', '\t', '{', '['}:
+        body = body[4 .. ^1].strip()
     if body.strip().endsWith("```"):
       body = body.strip()
       body = body[0 ..< body.len - 3].strip()

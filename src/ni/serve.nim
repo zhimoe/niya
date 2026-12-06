@@ -1,6 +1,6 @@
 # Local HTTP API + SSE. One worker thread per session; the async loop only routes.
 
-import std/[asynchttpserver, asyncdispatch, asyncnet, atomics, httpcore, json, locks,
+import std/[asynchttpserver, asyncdispatch, asyncnet, atomics, deques, httpcore, json, locks,
             net, options, os, strutils, sysrand, tables, times]
 import ./[types, config, trust, provider, session, agent, runtime_factory, event_json,
           state_json, release_info, rewind, utf8, cli_options, session_ops]
@@ -78,7 +78,7 @@ type
     subscribers: seq[ptr SseSubscriber]
     subscribersLock: Lock
     eventSeq: int
-    eventHistory: seq[tuple[id: int, payload: string]]
+    eventHistory: Deque[tuple[id: int, payload: string]]
     dialogs: Table[string, DialogInfo]
     dialogsLock: Lock
     nextDialogId: int
@@ -196,9 +196,9 @@ proc publish(session: HttpSession, payload: string) =
   inc session.eventSeq
   let eventId = session.eventSeq
   let framed = $eventId & "\t" & payload
-  session.eventHistory.add((eventId, payload))
+  session.eventHistory.addLast((eventId, payload))
   if session.eventHistory.len > SseHistoryLimit:
-    session.eventHistory.delete(0)
+    discard session.eventHistory.popFirst()
   for sub in session.subscribers:
     if not sub.channel.trySend(framed):
       sub.overflowed.store(true, moRelease)
@@ -412,16 +412,11 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
 
       of "set_model":
         {.cast(gcsafe).}:
-          let providerId = payload{"provider"}.getStr("")
-          let modelId = payload{"modelId"}.getStr(payload{"model"}.getStr(""))
-          let res = opSetModel(session.bundle.rt, providerId, modelId,
-            allowPatternFallback = true)
+          let res = opSetModel(session.bundle.rt, payload{"provider"}.getStr(""),
+            payload{"modelId"}.getStr(payload{"model"}.getStr("")), allowPatternFallback = true)
           if res.ok:
             refreshSessionMeta(session)
-            sendWorkerReply(req, replyOk(%*{
-              "model": modelToRpcJson(res.value),
-              "thinkingLevel": $session.bundle.rt.thinkingLevel
-            }))
+            sendWorkerReply(req, replyOk(%*{"model": modelToRpcJson(res.value), "thinkingLevel": $session.bundle.rt.thinkingLevel}))
           else:
             sendWorkerReply(req, replyErr(statusForOpError(res.errorKind), res.error))
 
@@ -438,59 +433,38 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
         {.cast(gcsafe).}:
           sendWorkerReply(req, replyOk(%*{"goal": opGetGoal(session.bundle.rt)}))
 
-      of "goal_set":
+      of "goal_set", "goal_action":
         {.cast(gcsafe).}:
-          let text = payload{"goal"}.getStr(payload{"text"}.getStr(""))
-          let verifier = payload{"verifierModel"}.getStr("")
-          let res = opSetGoal(session.bundle.rt, text, verifier)
-          refreshSessionMeta(session)
-          if res.ok:
-            sendWorkerReply(req, replyOk(%*{"goal": res.value}))
+          let res = if req.op == "goal_set":
+            opSetGoal(session.bundle.rt, payload{"goal"}.getStr(payload{"text"}.getStr("")), payload{"verifierModel"}.getStr(""))
           else:
-            sendWorkerReply(req, replyErr(statusForOpError(res.errorKind), res.error))
-
-      of "goal_action":
-        {.cast(gcsafe).}:
-          let action = payload{"action"}.getStr("")
-          let res = opUpdateGoal(session.bundle.rt, action)
+            opUpdateGoal(session.bundle.rt, payload{"action"}.getStr(""))
           refreshSessionMeta(session)
-          if res.ok:
-            sendWorkerReply(req, replyOk(%*{"goal": res.value}))
-          else:
-            sendWorkerReply(req, replyErr(statusForOpError(res.errorKind), res.error))
+          sendWorkerReply(req, if res.ok: replyOk(%*{"goal": res.value})
+                               else: replyErr(statusForOpError(res.errorKind), res.error))
 
       of "rewind":
         {.cast(gcsafe).}:
-          let entryId = payload{"entryId"}.getStr("")
-          let moveFiles = payload{"files"}.getBool(true)
-          let force = payload{"force"}.getBool(false)
-          let dryRun = payload{"dryRun"}.getBool(false)
-          let res = opRewindSession(session.bundle.rt, entryId,
-            moveFiles = moveFiles, force = force, dryRun = dryRun)
+          let res = opRewindSession(session.bundle.rt, payload{"entryId"}.getStr(""),
+            moveFiles = payload{"files"}.getBool(true), force = payload{"force"}.getBool(false),
+            dryRun = payload{"dryRun"}.getBool(false))
           refreshSessionMeta(session)
-          if res.ok:
-            sendWorkerReply(req, replyOk(resultToJson(res.value)))
-          else:
-            sendWorkerReply(req, replyErr(statusForOpError(res.errorKind), res.error))
+          sendWorkerReply(req, if res.ok: replyOk(resultToJson(res.value))
+                               else: replyErr(statusForOpError(res.errorKind), res.error))
 
       of "rewind_plan":
         {.cast(gcsafe).}:
-          let entryId = payload{"entryId"}.getStr("")
-          let res = opGetRewindPlan(session.bundle.rt, entryId)
-          if res.ok:
-            sendWorkerReply(req, replyOk(planToJson(res.value)))
-          else:
-            sendWorkerReply(req, replyErr(statusForOpError(res.errorKind), res.error))
+          let res = opGetRewindPlan(session.bundle.rt, payload{"entryId"}.getStr(""))
+          sendWorkerReply(req, if res.ok: replyOk(planToJson(res.value))
+                               else: replyErr(statusForOpError(res.errorKind), res.error))
 
       of "rewind_journal_get":
         {.cast(gcsafe).}:
-          let info = opGetRewindJournal(session.bundle.rt)
-          sendWorkerReply(req, replyOk(journalInfoToJson(info)))
+          sendWorkerReply(req, replyOk(journalInfoToJson(opGetRewindJournal(session.bundle.rt))))
 
       of "rewind_journal_clear":
         {.cast(gcsafe).}:
-          let cleared = opClearRewindJournal(session.bundle.rt)
-          sendWorkerReply(req, replyOk(%*{"cleared": cleared}))
+          sendWorkerReply(req, replyOk(%*{"cleared": opClearRewindJournal(session.bundle.rt)}))
 
       of "rewind_journal_recover":
         {.cast(gcsafe).}:
@@ -499,13 +473,10 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
             sendWorkerReply(req, replyErr(400, "mode must be resume or rollback"))
           else:
             let mode = if rawMode in ["resume", "retry"]: rrmResume else: rrmRollback
-            let force = payload{"force"}.getBool(false)
-            let res = opRecoverRewindJournal(session.bundle.rt, mode, force = force)
+            let res = opRecoverRewindJournal(session.bundle.rt, mode, force = payload{"force"}.getBool(false))
             refreshSessionMeta(session)
-            if res.ok:
-              sendWorkerReply(req, replyOk(resultToJson(res.value)))
-            else:
-              sendWorkerReply(req, replyErr(statusForOpError(res.errorKind), res.error))
+            sendWorkerReply(req, if res.ok: replyOk(resultToJson(res.value))
+                                 else: replyErr(statusForOpError(res.errorKind), res.error))
 
       of "fork_file":
         {.cast(gcsafe).}:

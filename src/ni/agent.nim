@@ -270,7 +270,7 @@ proc estimateMessageTokens*(msg: AgentMessage): int =
       case b.kind
       of ckText: chars += b.text.len
       of ckThinking: chars += b.thinking.len
-      of ckToolCall: chars += b.name.len + (if b.arguments.isNil: 2 else: ($b.arguments).len)
+      of ckToolCall: chars += b.name.len + (if b.arguments.isNil: 2 else: jsonEstimatedBytes(b.arguments))
       of ckImage: chars += 1200
   of mrToolResult:
     for b in msg.resultBlocks:

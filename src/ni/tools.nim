@@ -281,48 +281,17 @@ proc okTextOutput(msg: string, diff = "", fullPath = ""): ToolOutput =
 
 # Glob matcher (pure Nim, zero external PCRE/minimatch dependencies)
 
-proc globMatchHere(pat, str: string, pi, si: int, caseInsensitive: bool): bool =
-  var p = pi
-  var s = si
-  while p < pat.len:
-    if pat[p] == '*':
-      if p + 1 < pat.len and pat[p + 1] == '*':
-        var nextP = p + 2
-        if nextP < pat.len and pat[nextP] == '/':
-          inc nextP
-        if nextP >= pat.len:
-          return true
-        var k = s
-        while k <= str.len:
-          if globMatchHere(pat, str, nextP, k, caseInsensitive):
-            return true
-          inc k
-        return false
-      else:
-        inc p
-        var k = s
-        while k <= str.len:
-          if globMatchHere(pat, str, p, k, caseInsensitive):
-            return true
-          if k < str.len and str[k] == '/':
-            break
-          inc k
-        return false
-    elif pat[p] == '?':
-      if s >= str.len or str[s] == '/':
-        return false
-      inc p
-      inc s
-    else:
-      if s >= str.len:
-        return false
-      let pc = if caseInsensitive: pat[p].toLowerAscii() else: pat[p]
-      let sc = if caseInsensitive: str[s].toLowerAscii() else: str[s]
-      if pc != sc:
-        return false
-      inc p
-      inc s
-  s == str.len
+proc globMatchHere(pat, str: string, caseInsensitive: bool): bool =
+  let pStr = if caseInsensitive: pat.toLowerAscii() else: pat
+  let sStr = if caseInsensitive: str.toLowerAscii() else: str
+  # Preserve `**/` matching zero or more directories by delegating to O(P*S) globMatchImpl.
+  if "**/" in pStr:
+    let parts = pStr.split("**/")
+    # Convert `a/**/b` into matching either `a/b` or `a/**b` via DP over globMatchImpl.
+    let collapsed = parts.join("")
+    if globMatchImpl(collapsed, sStr, isPath = true):
+      return true
+  globMatchImpl(pStr, sStr, isPath = true)
 
 proc matchGlob*(pattern, relPosixPath: string): bool =
   ## Match a relative POSIX path against a glob pattern (`*`, `?`, `**`, leading `!` negation).
@@ -334,8 +303,8 @@ proc matchGlob*(pattern, relPosixPath: string): bool =
   let cleanPath = relPosixPath.replace('\\', '/')
   if '/' notin pat:
     let base = extractFilename(cleanPath)
-    return globMatchHere(pat, base, 0, 0, defined(windows))
-  globMatchHere(pat, cleanPath, 0, 0, defined(windows))
+    return globMatchHere(pat, base, defined(windows))
+  globMatchHere(pat, cleanPath, defined(windows))
 
 # 1. `read` tool
 
@@ -1035,6 +1004,7 @@ proc execGrepPureNim(
   var matches = 0
   var hitLimit = false
 
+  let searchIsDir = dirExists(searchPath)
   for fp in files:
     if ctx.abort.pollAbort():
       return errorOutput("Operation aborted")
@@ -1045,8 +1015,10 @@ proc execGrepPureNim(
       continue
     if looksBinary(raw):
       continue
+    if ignoreCase == 0 and needle notin raw:
+      continue
     let lines = raw.replace("\r\n", "\n").split('\n')
-    let disp = if dirExists(searchPath): relativePath(fp, searchPath).replace('\\', '/') else: extractFilename(fp)
+    let disp = if searchIsDir: relativePath(fp, searchPath).replace('\\', '/') else: extractFilename(fp)
     for idx, line in lines.pairs:
       let hay = if ignoreCase != 0: line.toLowerAscii() else: line
       if needle in hay:

@@ -1,7 +1,7 @@
 # File-level rewind: move a session's branch and put tracked files back.
 
-import std/[json, options, os, sets, strutils, tables, tempfiles]
-import ./[types, session, file_snapshots, trust, sha256, utf8, storage_paths]
+import std/[json, options, os, sets, strutils, tables]
+import ./[types, config, session, file_snapshots, trust, sha256, utf8, storage_paths]
 
 type
   RewindActionKind* = enum
@@ -219,19 +219,8 @@ proc writeJournal(store: FileSnapshotStore, plan: RewindPlan,
       "actions": actions,
       "results": completed
     }
-    let path = storagePath(store.journalPath)
-    let (f, temporary) = createTempFile(".ni-journal-", "", storagePath(store.root))
-    try:
-      try:
-        f.write(encodeJsonUtf8(node))
-        f.flushFile()
-      finally:
-        f.close()
-      moveFile(temporary, path)
-      return true
-    finally:
-      if fileExists(temporary):
-        removeFile(temporary)
+    writeFileAtomic(storagePath(store.journalPath), encodeJsonUtf8(node))
+    return true
   except CatchableError:
     false
 
@@ -265,8 +254,9 @@ proc applyRewind*(sm: SessionManager, store: FileSnapshotStore, plan: RewindPlan
         continue
 
       let nativePath = storagePath(action.path)
+      let currentIsDir = dirExists(nativePath)
       let currentExists = fileExists(nativePath)
-      var conflict = currentExists != action.expectExists
+      var conflict = currentIsDir or (currentExists != action.expectExists)
       if not conflict and currentExists:
         try:
           conflict = sha256Hex(readFile(nativePath)) != action.expectHash
@@ -274,7 +264,10 @@ proc applyRewind*(sm: SessionManager, store: FileSnapshotStore, plan: RewindPlan
           conflict = true
       if conflict and not force:
         fileResult.status = rfsSkipped
-        fileResult.reason = "file changed since Ni last wrote it (use --force to overwrite)"
+        fileResult.reason = if currentIsDir:
+            "target path is a directory (use --force to inspect)"
+          else:
+            "file changed since Ni last wrote it (use --force to overwrite)"
         result.files.add(fileResult)
         continue
 
@@ -319,9 +312,15 @@ proc applyRewind*(sm: SessionManager, store: FileSnapshotStore, plan: RewindPlan
       store.journalPath
     return
 
+  var movedAny = false
+  for file in result.files:
+    if file.status in {rfsRestored, rfsDeleted}:
+      movedAny = true
+      break
+
   if sm.branchTo(plan.targetEntryId):
     result.branchMoved = true
-    result.filesMoved = moveFiles and plan.actions.len > 0
+    result.filesMoved = moveFiles and movedAny
   else:
     if moveFiles and plan.actions.len > 0:
       result.journalPath = store.journalPath
@@ -551,7 +550,10 @@ proc recoverRewindJournal*(sm: SessionManager, mode: RewindRecoveryMode,
 
     if sm.leafId == plan.targetEntryId or sm.branchTo(plan.targetEntryId):
       result.branchMoved = true
-      result.filesMoved = plan.actions.len > 0
+      for file in result.files:
+        if file.status in {rfsRestored, rfsDeleted}:
+          result.filesMoved = true
+          break
       store.clearRewindJournal()
     else:
       result.journalPath = store.journalPath
@@ -619,14 +621,13 @@ proc recoverRewindJournal*(sm: SessionManager, mode: RewindRecoveryMode,
         failedPaths.join(", ") & "); journal retained."
       return
 
-    if sourceLeafId.len > 0 and sm.leafId != sourceLeafId and sm.indexById.hasKey(sourceLeafId):
-      if sm.branchTo(sourceLeafId):
-        result.branchMoved = true
-      else:
+    if sourceLeafId.len > 0 and sm.leafId != sourceLeafId:
+      if not sm.indexById.hasKey(sourceLeafId) or not sm.branchTo(sourceLeafId):
         result.journalPath = store.journalPath
         discard writeJournal(store, plan, result.files, status = "rollback_branch_failed", sourceLeafId = sourceLeafId)
         result.errorMessage = "Files were rolled back, but the session branch could not return to " & sourceLeafId
         return
+      result.branchMoved = true
 
     store.clearRewindJournal()
 

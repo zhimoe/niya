@@ -627,13 +627,25 @@ proc requestMcpHttp(sess: McpServerSession, payload: JsonNode, expectResponse: b
   let isSse = "text/event-stream" in resp.headers.getOrDefault("Content-Type").toLowerAscii()
   let expectedId = payload{"id"}.getInt(-1)
   var rawBody = ""
+  var sseScanPos = 0
   while true:
     let (more, chunk) = waitForMcpHttp(resp.bodyStream.read(), deadline, abort)
     if not more: break
     rawBody.add(chunk)
-    if isSse and ("\n\n" in rawBody or "\r\n\r\n" in rawBody):
-      let matched = parseSseJsonRpcResponse(rawBody, expectedId)
-      if matched.isSome: return matched
+    if isSse:
+      while true:
+        let sepLf = rawBody.find("\n\n", sseScanPos)
+        let sepCrlf = rawBody.find("\r\n\r\n", sseScanPos)
+        let sepPos =
+          if sepLf >= 0 and (sepCrlf < 0 or sepLf < sepCrlf): sepLf
+          else: sepCrlf
+        if sepPos < 0:
+          break
+        let sepLen = if sepPos == sepLf: 2 else: 4
+        let blockStr = rawBody[sseScanPos ..< sepPos + sepLen]
+        sseScanPos = sepPos + sepLen
+        let matched = parseSseJsonRpcResponse(blockStr, expectedId)
+        if matched.isSome: return matched
   if isSse or rawBody.strip().startsWith("event:") or rawBody.strip().startsWith("data:"):
     let matched = parseSseJsonRpcResponse(rawBody, expectedId)
     if matched.isSome: return matched
