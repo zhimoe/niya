@@ -247,6 +247,73 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
         policy.resetSessionPermissions()
         check not dirExists(scratch)
 
+    test "Balanced Shell runs git log/status without prompts and supports session shell approval":
+      if (defined(linux) and findExe("bwrap").len == 0) or findExe("git").len == 0:
+        skip()
+      else:
+        let ws = createTempDir("ni-balanced-git-shell-", "")
+        defer: removeDir(ws)
+        proc gitFixture(args: varargs[string]) =
+          let (output, code) = execCmdEx(quoteShellCommand(@["git", "-C", ws] & @args))
+          checkpoint(output)
+          require code == 0
+        gitFixture("init")
+        writeFile(ws / "hello.txt", "initial\n")
+        gitFixture("add", ".")
+        gitFixture("-c", "user.name=Ni Test", "-c", "user.email=ni@example.test",
+          "-c", "commit.gpgsign=false", "commit", "-m", "Baseline commit")
+
+        var actions: seq[PermissionAction]
+        var nextDecision = pdDeny
+        let policy = newSecurityPolicy(ws, ws / ".agent", smBalanced,
+          proc(action: PermissionAction, target, reason: string): PermissionDecision =
+            actions.add(action)
+            nextDecision)
+        defer: policy.resetSessionPermissions()
+        let ctx = ToolContext(cwd: ws, settings: defaultSettings(), security: policy, abort: newAbortFlag())
+        let reg = newToolRegistry(DefaultBuiltInTools)
+
+        # Read-only git commands succeed in scratch shell with zero prompts and no gitconfig warnings.
+        let logRes = reg.invokeTool("bash", %*{"command": "git log -n 1 --oneline"}, ctx)
+        checkpoint(collectText(logRes.content))
+        require not logRes.isError
+        check "Baseline commit" in collectText(logRes.content)
+        check "Operation not permitted" notin collectText(logRes.content)
+        let statusRes = reg.invokeTool("bash", %*{"command": "git status --short"}, ctx)
+        checkpoint(collectText(statusRes.content))
+        require not statusRes.isError
+        check "Operation not permitted" notin collectText(statusRes.content)
+        check actions.len == 0
+
+        # Explicit allow rule permits requestWriteAccess without prompting.
+        policy.rules.allow = @["bash(printf allowed*)"]
+        let ruled = reg.invokeTool("bash", %*{"command": "printf allowed > ruled.txt", "requestWriteAccess": true}, ctx)
+        checkpoint(collectText(ruled.content))
+        require not ruled.isError
+        check actions.len == 0
+        policy.rules.allow = @[]
+
+        # Approving paShellAccess for the session avoids repeated prompts for non-destructive commands.
+        nextDecision = pdAllowSession
+        let firstWrite = reg.invokeTool("bash", %*{"command": "printf one > one.txt", "requestWriteAccess": true}, ctx)
+        require not firstWrite.isError
+        check actions == @[paShellAccess]
+        nextDecision = pdDeny
+        let secondWrite = reg.invokeTool("bash", %*{"command": "printf two > two.txt", "requestWriteAccess": true}, ctx)
+        require not secondWrite.isError
+        check actions == @[paShellAccess]
+
+        # Dangerous commands still require one-time approval even after session shell access is granted.
+        let dangerous = reg.invokeTool("bash", %*{"command": "git reset --hard", "requestWriteAccess": true}, ctx)
+        check dangerous.isError
+        check actions == @[paShellAccess, paShellCommand]
+
+        # Resetting session permissions revokes session shell access.
+        policy.resetSessionPermissions()
+        let afterReset = reg.invokeTool("bash", %*{"command": "printf three > three.txt", "requestWriteAccess": true}, ctx)
+        check afterReset.isError
+        check actions == @[paShellAccess, paShellCommand, paShellAccess]
+
   test "Tool output byte limits preserve UTF-8 characters at both edges":
     check truncateHead("ab中😀", maxBytes = 4).content == "ab"
     check truncateHead("ab中😀", maxBytes = 5).content == "ab中"

@@ -266,7 +266,7 @@ proc removeDialog(session: HttpSession, id: string, dialog: DialogInfo) =
   release(session.dialogsLock)
 
 proc sessionPermissionOption(action: string): string =
-  for candidate in [paEditExistingFile, paCreateOutsideFile]:
+  for candidate in PermissionAction:
     if action == $candidate:
       return candidate.sessionPermissionLabel()
 

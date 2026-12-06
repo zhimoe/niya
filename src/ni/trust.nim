@@ -76,6 +76,7 @@ type
     rules*: PermissionRules
     sessionFiles: Table[string, SessionFile]
     sessionOutputDirs: Table[string, tuple[device: DeviceId, file: FileId]]
+    sessionShellAccess: bool
     scratchDir*: string
     scratchShell*: CommandSandboxProc
 
@@ -83,6 +84,7 @@ proc sessionPermissionLabel*(action: PermissionAction): string =
   case action
   of paEditExistingFile: "Allow editing this file for the session"
   of paCreateOutsideFile: "Allow new files in this directory for the session"
+  of paShellAccess: "Allow non-destructive shell commands for the session"
   else: ""
 
 proc resetSessionPermissions*(policy: SecurityPolicy) =
@@ -90,6 +92,7 @@ proc resetSessionPermissions*(policy: SecurityPolicy) =
     return
   policy.sessionFiles.clear()
   policy.sessionOutputDirs.clear()
+  policy.sessionShellAccess = false
   if policy.scratchDir.len > 0:
     try: removeDir(policy.scratchDir)
     except OSError: discard
@@ -286,8 +289,9 @@ proc checkFileRead*(policy: SecurityPolicy, path: string): string =
 
 proc processEnvironment*(policy: SecurityPolicy, scratchOnly = false): StringTableRef =
   result = newStringTable(modeCaseSensitive)
+  let sandboxed = scratchOnly or (not policy.isNil and policy.sandboxMode != sandboxOff)
   for key, value in envPairs():
-    if (not scratchOnly and (policy.isNil or policy.sandboxMode == sandboxOff)) or
+    if not sandboxed or
         key in ["PATH", "HOME", "USER", "SHELL", "TERM", "LANG", "TZ"] or key.startsWith("LC_"):
       result[key] = value
   if not policy.isNil:
@@ -297,6 +301,14 @@ proc processEnvironment*(policy: SecurityPolicy, scratchOnly = false): StringTab
         result[key] = temp
     if policy.scratchDir.len > 0:
       result["NI_SCRATCH_DIR"] = policy.scratchDir
+    if sandboxed:
+      if scratchOnly or policy.sandboxMode == sandboxReadOnly:
+        result["GIT_OPTIONAL_LOCKS"] = "0"
+      when defined(posix):
+        result["GIT_CONFIG_GLOBAL"] = "/dev/null"
+      if temp.len > 0:
+        result["XDG_CONFIG_HOME"] = temp / ".config"
+        result["XDG_CACHE_HOME"] = temp / ".cache"
 
 proc wrapProcess*(policy: SecurityPolicy, exe: string, args: seq[string], cwd: string):
     tuple[exe: string, args: seq[string]] =
@@ -542,7 +554,7 @@ proc gitRoot(path: string): string =
       break
     dir = parent
 
-proc gitFileState(root, path: string, version: FileVersion): GitFileState =
+proc gitFileState(root, path: string, version: FileVersion, checkClean = true): GitFileState =
   let git = findExe("git")
   if git.len == 0:
     return
@@ -578,6 +590,8 @@ proc gitFileState(root, path: string, version: FileVersion): GitFileState =
     result.known = true
     result.head = head.output
     result.index = index.output
+    if not checkClean:
+      return
     if not version.exists:
       result.clean = head.output.len == 0 and index.output.len == 0
       return
@@ -673,6 +687,9 @@ proc beginFileMutation*(policy: SecurityPolicy, targetPath: string, isEdit: bool
       return
 
     result.version = fileVersion(path)
+    if rule == prdAllow:
+      result.track = true
+      return
     let inside = isPathWithinDir(policy.cwd, path)
     let scratch = policy.scratchDir.len > 0 and isPathWithinDir(policy.scratchDir, path)
     let root = gitRoot(parentDir(path))
@@ -764,7 +781,7 @@ proc commitFileMutation*(policy: SecurityPolicy, permit: FileWritePermit, conten
   if permit.version.exists:
     setFilePermissions(temp, permit.version.permissions)
   if permit.git.known:
-    let now = gitFileState(gitRoot(parent), path, permit.version)
+    let now = gitFileState(gitRoot(parent), path, permit.version, checkClean = false)
     if not now.known or now.head != permit.git.head or now.index != permit.git.index:
       raise newException(IOError, "Git state changed before write. Review its current version: " & path)
   if symlinkExists(permit.original) or safeCanonicalPath(permit.original) != path or
@@ -881,13 +898,24 @@ proc checkShellExecution*(policy: SecurityPolicy, command: string, extraReason =
   let reason = if isDang: why
     elif ruleDec == prdAsk: "Matched permission ask rule: " & matchedRule
     else: ""
-  if extraReason.len > 0:
-    return policy.askOrDeny(paShellCommand, command,
-      if reason.len > 0: reason & "\n" & extraReason else: extraReason)
   if reason.len > 0:
-    return policy.askOrDeny(paShellCommand, command, reason)
+    let fullReason = if extraReason.len > 0: reason & "\n" & extraReason else: reason
+    return policy.askOrDeny(paShellCommand, command, fullReason)
   if ruleDec == prdAllow:
     return ""
+  if extraReason.len > 0:
+    if policy.sessionShellAccess or policy.mode == smPermissive:
+      return ""
+    if not policy.prompt.isNil:
+      case policy.prompt(paShellAccess, command, extraReason)
+      of pdAllow:
+        return ""
+      of pdAllowSession:
+        policy.sessionShellAccess = true
+        return ""
+      of pdDeny:
+        return "Blocked by user security prompt: " & extraReason
+    return "Blocked by security policy (" & $policy.mode & " mode, non-interactive): " & extraReason
   if policy.mode == smStrict:
     return policy.askOrDeny(paShellCommand, command, "Strict mode requires confirmation for shell execution")
   ""

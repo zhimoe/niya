@@ -147,6 +147,7 @@ type
     paEditExistingFile = "edit_existing_file"
     paCreateOutsideFile = "create_outside_file"
     paShellCommand = "shell_command"
+    paShellAccess = "shell_access"
     paMcpTool = "mcp_tool"
 
   PermissionDecision* = enum

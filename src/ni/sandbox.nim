@@ -51,6 +51,26 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
       var profile = "(version 1) (allow default) (deny network*) (deny file-write*) "
       if homeDir.len > 0 and homeDir != "/":
         profile.add("(deny file-read* (subpath " & escapeJson(homeDir) & ")) ")
+        var ancestorDirs: seq[string] = @[]
+        proc addHomeAncestors(target: string) =
+          if target.len == 0 or not isPathWithinDir(homeDir, target):
+            return
+          var cur = parentDir(target)
+          while cur.len > 0 and isPathWithinDir(homeDir, cur):
+            if cur notin ancestorDirs:
+              ancestorDirs.add(cur)
+            if cur == homeDir:
+              break
+            let parent = parentDir(cur)
+            if parent == cur:
+              break
+            cur = parent
+        addHomeAncestors(workspace)
+        addHomeAncestors(scratch)
+        for tdir in allowedHomeToolDirs:
+          addHomeAncestors(tdir)
+        for adir in ancestorDirs:
+          profile.add("(allow file-read-metadata (literal " & escapeJson(adir) & ")) ")
         for tdir in allowedHomeToolDirs:
           profile.add("(allow file-read* (subpath " & escapeJson(tdir) & ")) ")
       profile.add("(allow file-read* (subpath " & escapeJson(workspace) & ")) ")
