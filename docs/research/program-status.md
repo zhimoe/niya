@@ -1,6 +1,6 @@
-# Ni 的 Rex Program Status Protocol（OSC 7501）
+# Ni 的 Program Status Protocol（OSC 7501）
 
-在 Rex 直连窗格里运行 `ni` 即可启用 OSC 7501，全屏与 `--no-alt-screen` 都支持。其他兼容终端用 `NI_PROGRAM_STATUS=1 ni` 开启，Rex 中用 `NI_PROGRAM_STATUS=0 ni` 关闭。Rex 自己决定如何在标签页和会话选择器上显示状态，审批、回答和输入凭据继续在 Ni 内完成。[Rex 0.4 规范](https://www.superlogical.com/rex/docs/build/program-status)
+Ni 支持开放终端协议 Program Status Protocol（OSC 7501，由 Rex 提出），全屏与 `--no-alt-screen` 均可用。在已探测的直连终端窗格（当前通过 `REX_BLOCK` 自动识别 Rex）中默认开启；其他兼容终端用 `NI_PROGRAM_STATUS=1 ni` 开启，需要关闭时用 `NI_PROGRAM_STATUS=0 ni`。兼容终端自行决定如何在标签页和会话选择器上显示状态，审批、回答和输入凭据继续在 Ni 内完成。[Program Status 协议规范（Rex 0.4）](https://www.superlogical.com/rex/docs/build/program-status)
 
 ## 状态映射
 

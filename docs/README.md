@@ -19,6 +19,6 @@
 - [3code](research/3code.md)记录模型请求恢复、长任务与沙箱的实现思路。
 - [浏览器、桌面与子 Agent](research/agent-integrations.md)覆盖 Ego Browser、Codex 和 oi。
 - [TUI 渲染实现](research/tui-rendering.md)对比 Ratatui、Bubble Tea、tcell、Pi 和 Ink。
-- [Rex OSC 7501](research/rex-program-status.md)记录启用方式、状态映射和 Rex 验收方法。
+- [Program Status Protocol（OSC 7501）](research/program-status.md)记录启用方式、状态映射和端到端验收方法。
 
 [项目 README](../README.md)提供运行和使用说明。[main 状态与能力缺口](../TODO.md)集中记录当前验收范围和待办。

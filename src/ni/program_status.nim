@@ -32,9 +32,9 @@ proc newProgramStatusReporter*(): ProgramStatusReporter =
   if not isInteractiveTerminal() or not supportsAnsiOutput():
     return nil
   let setting = getEnv("NI_PROGRAM_STATUS")
-  let directRex = getEnv("REX_BLOCK").startsWith("block:") and
-    getEnv("TMUX").len == 0 and getEnv("STY").len == 0
-  if setting == "1" or (setting.len == 0 and directRex):
+  let directTerminal = getEnv("TMUX").len == 0 and getEnv("STY").len == 0
+  let autoDetected = directTerminal and getEnv("REX_BLOCK").startsWith("block:")
+  if setting == "1" or (setting.len == 0 and autoDetected):
     result = ProgramStatusReporter()
 
 proc state*(reporter: ProgramStatusReporter): ProgramStatus =

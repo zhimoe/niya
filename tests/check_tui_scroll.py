@@ -183,7 +183,8 @@ with tempfile.TemporaryDirectory(prefix="ni-scroll-") as tmp, \
 
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 80, 0, 0))
-    env = {**os.environ, "TERM": "xterm-256color", "NO_COLOR": "1"}
+    env = {**os.environ, "TERM": "xterm-256color", "NO_COLOR": "1", "NI_PROGRAM_STATUS": "0"}
+    env.pop("REX_BLOCK", None)
     env.pop("HTTPS_PROXY", None)
     env.pop("HTTP_PROXY", None)
     shell = shutil.which("zsh") or shutil.which("bash")
