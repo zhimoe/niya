@@ -139,6 +139,7 @@ proc buildSlashCommandDefs*(rt: AgentRuntime): seq[SlashCommandDef] =
     SlashCommandDef(name: "export", argumentHint: "[path.html|path.md|path.jsonl]", description: "Export active session transcript", source: "builtin"),
     SlashCommandDef(name: "compact", description: "Summarize older turns to free context tokens", source: "builtin"),
     SlashCommandDef(name: "clear", description: "Reset to a clean root conversation branch", source: "builtin"),
+    SlashCommandDef(name: "status", description: "Show session directory, context, token usage, memory, and runtime status", source: "builtin"),
     SlashCommandDef(name: "session", description: "Show session ID, file path, token usage, and cost", source: "builtin"),
     SlashCommandDef(name: "name", argumentHint: "<title>", description: "Set display title for the current session", source: "builtin"),
     SlashCommandDef(name: "skills", description: "List discovered Agent Skills", source: "builtin"),
@@ -1475,7 +1476,8 @@ const helpSections: seq[HelpSection] = @[
   ("Session", @[
     ("/new · /resume · /clear", "Start, resume, or reset the session"),
     ("/tree · /fork · /rewind", "Switch branch, fork the session, or rewind files"),
-    ("/compact · /session · /name", "Compact context, show tokens and cost, or rename"),
+    ("/status · /session · /compact", "Show runtime status, tokens, memory, or compact context"),
+    ("/name <title>", "Set display title for the current session"),
     ("/search [query]", "Find text in this conversation"),
     ("/export [path]", "Export as .html, .md, or .jsonl"),
   ]),
@@ -1579,6 +1581,200 @@ proc renderHelpSections(heading: string, sections: openArray[HelpSection], cols:
         let lead = "    " & styleHelpKey(key) & " ".repeat(keyWidth - keyW + 2)
         result.add(wrapAnsiText(styleMuted(desc), width, firstIndent = lead,
           contIndent = " ".repeat(descIndent)))
+  result.add("")
+
+when defined(macosx):
+  type MachTaskBasicInfo {.importc: "struct mach_task_basic_info", header: "<mach/mach.h>".} = object
+    virtual_size: uint64
+    resident_size: uint64
+    resident_size_max: uint64
+  var machTaskSelf {.importc: "mach_task_self_", header: "<mach/mach.h>".}: cuint
+  proc machTaskInfo(targetTask: cuint, flavor: cint, taskInfoOut: pointer,
+                    taskInfoOutCnt: ptr cuint): cint
+    {.importc: "task_info", header: "<mach/mach.h>".}
+  const MachTaskBasicInfoFlavor = 20'i32
+elif defined(windows):
+  type ProcessMemoryCounters {.bycopy.} = object
+    cb: uint32
+    pageFaultCount: uint32
+    peakWorkingSetSize: uint
+    workingSetSize: uint
+    quotaPeakPagedPoolUsage: uint
+    quotaPagedPoolUsage: uint
+    quotaPeakNonPagedPoolUsage: uint
+    quotaNonPagedPoolUsage: uint
+    pagefileUsage: uint
+    peakPagefileUsage: uint
+  proc getCurrentProcessWin(): pointer {.stdcall, dynlib: "kernel32", importc: "GetCurrentProcess".}
+  proc getProcessMemoryInfoWin(hProcess: pointer, ppsmemCounters: ptr ProcessMemoryCounters, cb: uint32): int32
+    {.stdcall, dynlib: "psapi", importc: "GetProcessMemoryInfo".}
+
+proc processRssBytes*(): int64 =
+  ## Return current resident set size (RSS) of the Ni process in bytes, or 0 if unavailable.
+  when defined(macosx):
+    var info: MachTaskBasicInfo
+    var count = cuint(sizeof(MachTaskBasicInfo) div sizeof(cint))
+    if machTaskInfo(machTaskSelf, MachTaskBasicInfoFlavor, addr info, addr count) == 0:
+      return int64(info.resident_size)
+    0'i64
+  elif defined(linux):
+    try:
+      for line in readFile("/proc/self/status").splitLines():
+        if line.startsWith("VmRSS:"):
+          let parts = line[6 .. ^1].strip().splitWhitespace()
+          if parts.len > 0:
+            return parseBiggestInt(parts[0]) * 1024'i64
+    except CatchableError:
+      discard
+    0'i64
+  elif defined(windows):
+    var pmc: ProcessMemoryCounters
+    pmc.cb = uint32(sizeof(ProcessMemoryCounters))
+    if getProcessMemoryInfoWin(getCurrentProcessWin(), addr pmc, pmc.cb) != 0:
+      return int64(pmc.workingSetSize)
+    0'i64
+  else:
+    0'i64
+
+proc formatMemBytes(bytes: int64): string =
+  if bytes <= 0:
+    return "n/a"
+  if bytes >= 1024'i64 * 1024 * 1024:
+    formatFloat(bytes.float / (1024.0 * 1024.0 * 1024.0), ffDecimal, 2) & " GiB"
+  elif bytes >= 1024'i64 * 1024:
+    formatFloat(bytes.float / (1024.0 * 1024.0), ffDecimal, 1) & " MiB"
+  else:
+    formatFloat(bytes.float / 1024.0, ffDecimal, 0) & " KiB"
+
+proc formatCompactTokens(n: int): string =
+  if n >= 1_000_000:
+    formatFloat(n.float / 1_000_000.0, ffDecimal, 2) & "M"
+  elif n >= 1_000:
+    formatFloat(n.float / 1_000.0, ffDecimal, 1) & "k"
+  else:
+    $n
+
+proc renderStatusPanel*(rt: AgentRuntime, vp: DockViewport = nil, cols = 80): seq[string] =
+  ## Render `/status` with banner-style top and bottom dashed rules (no box borders) for clean display in any font.
+  let width = clamp(cols - 1, 24, 76)
+  let rule = styleBorder("─".repeat(width))
+  proc row(label, value: string): seq[string] =
+    if width - 16 >= 24:
+      wrapAnsiText(value, width, firstIndent = "    " & styleHint(alignLeft(label, 12)),
+        contIndent = " ".repeat(16))
+    else:
+      @["    " & styleHint(label)] &
+        wrapAnsiText(value, width, firstIndent = "      ", contIndent = "      ")
+
+  let snap = rt.statusSnapshot()
+  let u = snap.totalUsage
+  let (msgs, _, _) = rt.session.buildActiveContext()
+  let estTokens = estimateContextTokens(rt.runtimeSystemPrompt(), msgs)
+  let keyReady = rt.providerRegistry.resolveProviderApiKey(rt.cfg, rt.currentModel.provider, rt.cliApiKey).isSome
+  let gitBranch = if not vp.isNil and vp.gitBranch.len > 0: vp.gitBranch else: detectGitBranch(rt.cfg.cwd)
+
+  var workspaceVal = styleText(rt.cfg.cwd)
+  if gitBranch.len > 0:
+    workspaceVal.add(styleMuted(" (" & gitBranch & ")"))
+
+  var sessionParts = @[snap.sessionId]
+  if snap.sessionName.len > 0:
+    sessionParts.add(snap.sessionName)
+  sessionParts.add($rt.session.entries.len & " entries")
+  if snap.leafId.len > 0:
+    sessionParts.add("leaf " & snap.leafId)
+
+  let sessionDirVal =
+    if snap.sessionFile.len > 0:
+      styleText(parentDir(snap.sessionFile)) & styleMuted("  (" & extractFilename(snap.sessionFile) & ")")
+    else:
+      styleMuted("(in-memory · not persisted)")
+
+  var modelVal = styleText(snap.model.provider & "/" & snap.model.id) &
+    styleHint(" · ") & styleMuted("thinking " & $snap.thinkingLevel)
+  if snap.oauthBacked:
+    modelVal.add(styleHint(" · ") & styleMuted("OAuth"))
+  modelVal.add(if keyReady: styleSuccess(" ✓") else: styleWarning(" (no key)"))
+
+  var ctxParts = @["~" & formatCompactTokens(estTokens) & " / " & formatCompactTokens(snap.model.contextWindow) &
+                   " (" & $snap.contextPct & "%)"]
+  ctxParts.add($snap.activeMessageCount & " msgs")
+  ctxParts.add(if snap.autoCompactionEnabled: "auto-compact on" else: "auto-compact off")
+  if not vp.isNil:
+    ctxParts.add("transcript " & $vp.transcript.lines.len & "/" & $vp.transcript.maxLines & " lines")
+
+  var tokParts = @[
+    "in " & formatCompactTokens(u.inputTokens),
+    "out " & formatCompactTokens(u.outputTokens)
+  ]
+  if u.cacheReadTokens > 0 or u.cacheWriteTokens > 0:
+    tokParts.add("cache " & formatCompactTokens(u.cacheReadTokens) & "/" & formatCompactTokens(u.cacheWriteTokens))
+  tokParts.add("total " & formatCompactTokens(u.totalTokens))
+  tokParts.add("$" & formatFloat(u.costTotal, ffDecimal, 4))
+
+  let rss = processRssBytes()
+  var memParts: seq[string] = @[]
+  if rss > 0:
+    memParts.add("RSS " & formatMemBytes(rss))
+  let nimHeap = int64(getOccupiedMem())
+  if nimHeap > 0:
+    memParts.add("Nim heap " & formatMemBytes(nimHeap))
+  if memParts.len == 0:
+    memParts.add("n/a")
+  if not rt.subagentManager.isNil:
+    try:
+      let reply = rt.subagentManager.manage("list_agents", newJObject(), newAbortFlag())
+      if not reply.isError:
+        let agents = parseJson(collectText(reply.content)){"agents"}
+        if not agents.isNil and agents.kind == JArray and agents.len > 0:
+          var running = 0
+          for a in agents.items:
+            if a{"status"}.getStr("") == "running":
+              inc running
+          memParts.add($running & "/" & $agents.len & " subagents active")
+    except CatchableError:
+      discard
+
+  let sbLabel = case rt.security.sandboxKind
+    of sbSeatbelt: "seatbelt (" & $rt.security.sandboxMode & ")"
+    of sbBubblewrap: "bwrap (" & $rt.security.sandboxMode & ")"
+    of sbWindowsJob: "windows-job (" & $rt.security.sandboxMode & ")"
+    of sbNone: "off"
+  var secParts = @[
+    $rt.security.mode,
+    (if rt.cfg.projectTrusted: "trusted" else: "untrusted"),
+    "sandbox " & sbLabel
+  ]
+  if snap.planMode:
+    secParts.add("Plan Mode")
+
+  var resParts = @[$rt.toolRegistry.activeNames.len & " tools"]
+  if rt.mcpManager.servers.len > 0:
+    var connected = 0
+    for _, srv in rt.mcpManager.servers.pairs:
+      if srv.state == mcsConnected: inc connected
+    resParts.add($connected & "/" & $rt.mcpManager.servers.len & " MCP")
+  if rt.skills.len > 0:
+    resParts.add($rt.skills.len & " skills")
+  if rt.promptTemplates.len > 0:
+    resParts.add($rt.promptTemplates.len & " prompts")
+  if not rt.lspManager.isNil and rt.cfg.settings.lsp.enabled:
+    resParts.add("LSP on")
+  if not rt.goalStore.isNil and rt.goalStore.isArmed():
+    resParts.add("Goal armed")
+
+  result.add(rule)
+  result.add(row("Version", styleText(NiVersion)))
+  result.add(row("Workspace", workspaceVal))
+  result.add(row("Session", dotJoin(sessionParts)))
+  result.add(row("Session Dir", sessionDirVal))
+  result.add(row("Model", modelVal))
+  result.add(row("Context", dotJoin(ctxParts)))
+  result.add(row("Tokens", dotJoin(tokParts)))
+  result.add(row("Memory", dotJoin(memParts)))
+  result.add(row("Security", dotJoin(secParts)))
+  result.add(row("Resources", dotJoin(resParts)))
+  result.add(rule)
   result.add("")
 
 proc handleCopyCommand*(rt: AgentRuntime, argStr: string, vp: DockViewport = nil) =
@@ -2554,6 +2750,8 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         else:
           vp.printAboveDock("  Project trusted: " & (if rt.cfg.projectTrusted: styleSuccess("yes") else: styleBrand("no")) &
                             " (security mode: " & $rt.security.mode & ")")
+      of "/status":
+        vp.printAboveDock(renderStatusPanel(rt, vp, cols))
       of "/session":
         let u = rt.session.totalUsage
         vp.printAboveDock(@[

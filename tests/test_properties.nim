@@ -2,7 +2,7 @@
 
 import std/[json, monotimes, options, os, random, sets, strutils, tempfiles, times, unicode, unittest]
 import ni/[types, utf8, terminal_io, viewport, markdown, trust, tools, redaction, taint,
-           session, rewind, file_snapshots, jsonschema, loopguard]
+           session, rewind, file_snapshots, jsonschema, loopguard, runtime_factory, tui]
 
 suite "Property-Based Invariants & Bug Regressions":
   test "UTF-8 validation idempotence, boundary clamping, and arbitrary chunking":
@@ -377,3 +377,35 @@ suite "Property-Based Invariants & Bug Regressions":
     check guard.observe("screenshot", %*{}, img1).verdict == lvContinue
     check guard.observe("screenshot", %*{}, img2).verdict == lvContinue
     check guard.observe("screenshot", %*{}, img2).verdict == lvWarn
+
+  test "/status panel uses top/bottom dashed rules without square boxes and reports session dir, tokens, and memory":
+    let tmp = createTempDir("ni-prop-status-", "")
+    defer: removeDir(tmp)
+    let sm = newSessionManager(tmp, tmp / "sessions", persist = true)
+    let bundle = buildRuntimeBundle(RuntimeBuildOptions(
+      cwd: tmp,
+      agentDir: tmp / "agent",
+      noMcp: true
+    ), sm)
+    defer: bundle.close()
+    let lines = renderStatusPanel(bundle.rt, nil, cols = 80)
+    check lines.len >= 12
+    let topRule = stripAnsi(lines[0])
+    let bottomRule = stripAnsi(lines[^2])
+    check topRule.startsWith("────")
+    check bottomRule == topRule
+    let joined = lines.join("\n")
+    let plain = stripAnsi(joined)
+    for boxChar in ["╭", "╮", "╰", "╯", "┌", "┐", "└", "┘", "│"]:
+      check boxChar notin plain
+    check "ni status" notin plain
+    check "Version" in plain
+    check "Workspace" in plain
+    check "Session Dir" in plain
+    check "Tokens" in plain
+    check "Memory" in plain
+    check "Security" in plain
+    for ln in lines:
+      check visibleWidth(ln) <= 79
+    when defined(macosx) or defined(linux):
+      check processRssBytes() > 0

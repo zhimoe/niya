@@ -1,1 +1,1 @@
-const NiVersion* = "0.7.1"
+const NiVersion* = "0.8.0"
