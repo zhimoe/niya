@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="brand/web/logo-icon-dark.svg" alt="Niya Agent" width="96" height="96" />
-</p>
-
 # Niya Agent
 
 **A fast, single-binary coding agent written in Nim — with zero external Nimble dependencies, OS-level sandboxing, crash-safe file rewind, and full [Pi](https://github.com/earendil-works/pi) configuration & session compatibility.**
