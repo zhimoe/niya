@@ -72,10 +72,21 @@ when defined(windows):
   const
     CP_UTF8_ID = 65001'u32
 
-  type ConsoleOutputMode = object
-    handle: Handle
-    original: DWORD
-    available: bool
+  type
+    ConsoleOutputMode = object
+      handle: Handle
+      original: DWORD
+      available: bool
+
+    ConsoleSmallRect = object
+      left, top, right, bottom: SHORT
+
+    ConsoleScreenBufferInfoWin = object
+      dwSize: COORD
+      dwCursorPosition: COORD
+      wAttributes: int16
+      srWindow: ConsoleSmallRect
+      dwMaximumWindowSize: COORD
 
   var windowsVtOutput = false
   var consoleOutputModes: array[2, ConsoleOutputMode]
@@ -89,6 +100,12 @@ when defined(windows):
     {.stdcall, dynlib: "kernel32", importc: "SetConsoleOutputCP".}
   proc setConsoleCPWin(wCodePageID: uint32): WINBOOL
     {.stdcall, dynlib: "kernel32", importc: "SetConsoleCP".}
+  proc getConsoleScreenBufferInfoWin(hConsoleOutput: Handle,
+      lpConsoleScreenBufferInfo: ptr ConsoleScreenBufferInfoWin): WINBOOL
+    {.stdcall, dynlib: "kernel32", importc: "GetConsoleScreenBufferInfo".}
+  proc writeConsoleW(hConsoleOutput: Handle, lpBuffer: pointer, nNumberOfCharsToWrite: DWORD,
+      lpNumberOfCharsWritten: ptr DWORD, lpReserved: pointer): WINBOOL
+    {.stdcall, dynlib: "kernel32", importc: "WriteConsoleW".}
 
   proc isConsoleHandle(handle: Handle): bool =
     var mode: DWORD
@@ -102,6 +119,73 @@ when defined(windows):
 
   proc readWideConsole(handle: Handle, buffer: pointer, capacity: DWORD, count: ptr DWORD,
                        control: pointer): WINBOOL {.stdcall, dynlib: "kernel32", importc: "ReadConsoleW".}
+
+  proc queryWindowsConsoleWindow(): tuple[ok: bool, left, top, cols, rows: int] =
+    ## Query the active console screen buffer via CONOUT$ so alternate-screen dimensions stay accurate.
+    var info: ConsoleScreenBufferInfoWin
+    let conout = createFileW(newWideCString("CONOUT$"), DWORD(GENERIC_READ or GENERIC_WRITE),
+      DWORD(FILE_SHARE_READ or FILE_SHARE_WRITE), nil, DWORD(OPEN_EXISTING), 0, 0)
+    if conout != INVALID_HANDLE_VALUE and conout != 0:
+      defer: discard closeHandle(conout)
+      if getConsoleScreenBufferInfoWin(conout, addr info) != 0:
+        let cols = int(info.srWindow.right - info.srWindow.left + 1)
+        let rows = int(info.srWindow.bottom - info.srWindow.top + 1)
+        if cols > 0 and rows > 0:
+          return (true, int(info.srWindow.left), int(info.srWindow.top), cols, rows)
+    let fallback = getStdHandle(STD_OUTPUT_HANDLE)
+    if getConsoleScreenBufferInfoWin(fallback, addr info) != 0:
+      let cols = int(info.srWindow.right - info.srWindow.left + 1)
+      let rows = int(info.srWindow.bottom - info.srWindow.top + 1)
+      if cols > 0 and rows > 0:
+        return (true, int(info.srWindow.left), int(info.srWindow.top), cols, rows)
+
+  proc writeWindowsConsole(text: string): bool =
+    ## Write UTF-16 directly via WriteConsoleW to avoid CRT 4KB stdio buffer splits mid-UTF8/CSI.
+    if text.len == 0:
+      return true
+    let handle = getStdHandle(STD_OUTPUT_HANDLE)
+    if not isConsoleHandle(handle):
+      return false
+    try:
+      stdout.flushFile()
+    except IOError:
+      discard
+    let wide = newWideCString(text)
+    let totalUnits = wide.len
+    if totalUnits <= 0:
+      return true
+    let units = cast[ptr UncheckedArray[uint16]](addr wide[0])
+    var offset = 0
+    while offset < totalUnits:
+      var chunk = min(8192, totalUnits - offset)
+      if offset + chunk < totalUnits and units[offset + chunk - 1] in 0xD800'u16 .. 0xDBFF'u16 and chunk > 1:
+        dec chunk
+      var written: DWORD
+      if writeConsoleW(handle, addr units[offset], DWORD(chunk), addr written, nil) == 0:
+        return false
+      if written == 0:
+        return false
+      offset += int(written)
+    true
+
+proc ensureWindowsVtOutput*() =
+  ## Re-verify VT output processing and UTF-8 codepage after external processes or editor handoff.
+  when defined(windows):
+    for i, id in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]:
+      let handle = getStdHandle(id)
+      var mode: DWORD
+      if getConsoleMode(handle, addr mode) != 0:
+        let desired = mode or ENABLE_PROCESSED_OUTPUT or ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        if desired != mode:
+          discard setConsoleMode(handle, desired)
+        if i == 0:
+          windowsVtOutput = (desired == mode) or (getConsoleMode(handle, addr mode) != 0 and
+            (mode and ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0)
+    if consoleOutputModes[0].available or consoleOutputModes[1].available:
+      if getConsoleOutputCPWin() != CP_UTF8_ID:
+        discard setConsoleOutputCPWin(CP_UTF8_ID)
+    if isConsoleHandle(getStdHandle(STD_INPUT_HANDLE)) and getConsoleCPWin() != CP_UTF8_ID:
+      discard setConsoleCPWin(CP_UTF8_ID)
 
 proc isStdinTty*(): bool =
   when defined(windows): isConsoleHandle(getStdHandle(STD_INPUT_HANDLE))
@@ -198,27 +282,37 @@ proc fullScreenEnabled*(): bool =
   ## Return true while the alternate screen buffer is active.
   fullScreenActive
 
+proc writeTerminalSeq(seqText: string) =
+  when defined(windows):
+    if writeWindowsConsole(seqText):
+      return
+  stdout.write(seqText)
+  stdout.flushFile()
+
 proc enterFullScreen*() =
   ## Enter the alternate screen buffer and capture wheel and drag events.
   if fullScreenActive or not supportsFullScreen():
     return
-  stdout.write("\x1b[?1049h\x1b[H\x1b[2J\x1b[?1002h\x1b[?1006h\x1b[?25l")
-  stdout.flushFile()
+  ensureWindowsVtOutput()
+  # Reset any stale synchronized-output, SGR, scroll region, or auto-wrap state left by an unclean exit.
+  when defined(windows):
+    # Native Win32 ReadConsoleInput handles mouse events directly; avoid conflicting VT mouse capture in ConPTY.
+    writeTerminalSeq("\x1b[?2026l\x1b[?1049h\x1b[0m\x1b[r\x1b[?7h\x1b[H\x1b[2J\x1b[?25l")
+  else:
+    writeTerminalSeq("\x1b[?2026l\x1b[?1049h\x1b[0m\x1b[r\x1b[?7h\x1b[H\x1b[2J\x1b[?1002h\x1b[?1006h\x1b[?25l")
   fullScreenActive = true
 
 proc exitFullScreen*() =
   ## Leave the alternate screen buffer, release mouse capture, and restore the cursor.
   if not fullScreenActive:
     return
-  stdout.write("\x1b[?1006l\x1b[?1002l\x1b[?25h\x1b[?1049l")
-  stdout.flushFile()
+  writeTerminalSeq("\x1b[?2026l\x1b[?1006l\x1b[?1002l\x1b[r\x1b[?7h\x1b[0m\x1b[?25h\x1b[?1049l")
   fullScreenActive = false
 
 proc clearFullScreen*() =
   ## Erase the whole alternate screen and home the cursor (used before modal widgets).
   if fullScreenActive:
-    stdout.write("\x1b[2J\x1b[H")
-    stdout.flushFile()
+    writeTerminalSeq("\x1b[2J\x1b[H")
 
 proc colorsActive*(): bool =
   ## Return true when ANSI styling sequences should be emitted.
@@ -232,6 +326,10 @@ proc terminalSize*(): tuple[cols: int, rows: int] =
   ## Query current terminal dimensions with safe fallbacks when stdout is not a TTY.
   var cols = 80
   var rows = 24
+  when defined(windows):
+    let win = queryWindowsConsoleWindow()
+    if win.ok:
+      return (clamp(win.cols, 20, 512), clamp(win.rows, 8, 256))
   try:
     let w = terminalWidth()
     if w > 0: cols = w
@@ -265,23 +363,23 @@ proc endSyncOutput*() =
 
 proc writeSyncOutput*(output: string) =
   ## Submit an already composed frame in one buffered write.
-  if supportsAnsiOutput():
-    stdout.write(BeginSyncSequence & output & EndSyncSequence)
+  let payload = if supportsAnsiOutput():
+    BeginSyncSequence & output & EndSyncSequence
   else:
-    stdout.write(output)
-  stdout.flushFile()
+    output
+  writeTerminalSeq(payload)
 
 proc enableBracketedPaste*() =
   ## Enable xterm bracketed paste mode (`\x1b[200~` ... `\x1b[201~`).
-  if supportsAnsiOutput():
-    stdout.write("\x1b[?2004h")
-    stdout.flushFile()
+  when not defined(windows):
+    if supportsAnsiOutput():
+      writeTerminalSeq("\x1b[?2004h")
 
 proc disableBracketedPaste*() =
   ## Disable xterm bracketed paste mode cleanly before running child processes or exiting.
-  if supportsAnsiOutput():
-    stdout.write("\x1b[?2004l")
-    stdout.flushFile()
+  when not defined(windows):
+    if supportsAnsiOutput():
+      writeTerminalSeq("\x1b[?2004l")
 
 # ANSI & OSC 8 styling helpers
 
@@ -1013,9 +1111,12 @@ proc setRawInputMode(): bool =
     let handle = getStdHandle(STD_INPUT_HANDLE)
     if getConsoleMode(handle, addr savedConsoleMode) == 0:
       return false
-    # Preserve console Ctrl+C signals so commands can be interrupted while the editor is idle.
-    let flags = ENABLE_LINE_INPUT or ENABLE_ECHO_INPUT or ENABLE_MOUSE_INPUT or ENABLE_VIRTUAL_TERMINAL_INPUT
-    var raw = savedConsoleMode and not DWORD(flags)
+    # Clear ENABLE_PROCESSED_INPUT so Ctrl+C arrives as a normal kkCtrlC key event
+    # (matching POSIX clearing ISIG) instead of echoing `^C` on the console caret and
+    # risking an abrupt Ctrl+C exit that leaves the alternate screen active.
+    let flags = ENABLE_LINE_INPUT or ENABLE_ECHO_INPUT or ENABLE_PROCESSED_INPUT or
+                ENABLE_MOUSE_INPUT or ENABLE_VIRTUAL_TERMINAL_INPUT
+    var raw = (savedConsoleMode and not DWORD(flags)) or DWORD(ENABLE_WINDOW_INPUT)
     if fullScreenEnabled():
       const EnableExtendedFlags = DWORD(0x0080)
       raw = (raw or DWORD(ENABLE_MOUSE_INPUT) or EnableExtendedFlags) and not DWORD(ENABLE_QUICK_EDIT_MODE)
@@ -1038,6 +1139,21 @@ proc restoreInputMode() =
     discard setConsoleMode(getStdHandle(STD_INPUT_HANDLE), savedConsoleMode)
   else:
     discard tcSetAttr(getFileHandle(stdin), TCSANOW, addr savedOrigTerm)
+
+proc resetTerminalEmergency*() =
+  ## Best-effort synchronous terminal reset for emergency/signal exits (leaves alt screen and restores modes).
+  const ResetSeq = "\x1b[?2026l\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[r\x1b[?7h\x1b[0m\x1b[?25h\x1b[?1049l\n"
+  when defined(windows):
+    if supportsAnsiOutput() or fullScreenActive:
+      discard writeWindowsConsole(ResetSeq)
+    fullScreenActive = false
+    if rawModeDepth > 0:
+      restoreInputMode()
+      rawModeDepth = 0
+    restoreTerminal()
+  else:
+    discard posix.write(STDOUT_FILENO, cstring(ResetSeq), ResetSeq.len)
+    fullScreenActive = false
 
 proc enterRawTerminalMode*() =
   ## Enable direct key input without echo and restore the original mode on exit.
@@ -1127,6 +1243,8 @@ when defined(windows):
     of 0x2e: return "\x1b[3~" # Delete
     else: discard
 
+    if unit == 0 and ctrl and not alt and record.wVirtualKeyCode == 0x43:
+      return "\x03"
     if alt and not ctrl and unit in [ord('b'), ord('B'), ord('f'), ord('F')]:
       return "\x1b" & char(unit)
     if unit == 13:
@@ -1136,8 +1254,13 @@ when defined(windows):
       result = $Rune(unit)
 
   proc consoleMouseBytes(record: ConsoleMouseRecord): string =
-    # The alternate screen is viewport-sized, so its buffer origin is the visible top left.
-    let coordinates = ";" & $(record.position.x.int + 1) & ";" & $(record.position.y.int + 1)
+    # Convert console buffer coordinates into 1-based viewport coordinates.
+    let win = queryWindowsConsoleWindow()
+    let originX = if win.ok: win.left else: 0
+    let originY = if win.ok: win.top else: 0
+    let col = max(0, record.position.x.int - originX)
+    let row = max(0, record.position.y.int - originY)
+    let coordinates = ";" & $(col + 1) & ";" & $(row + 1)
     if record.flags == 0x0004: # MOUSE_WHEELED
       let delta = cast[int16](uint16(cast[uint32](record.buttons) shr 16))
       if delta == 0: return ""
@@ -1168,6 +1291,10 @@ when defined(windows):
       if readConsoleInput(handle, addr record, 1, addr count) == 0:
         return -2
       if count == 0: continue
+      if record.key.eventType == 4: # WINDOW_BUFFER_SIZE_EVENT
+        if timeoutMs >= 0:
+          return -1
+        continue
       if record.key.eventType == 2 and fullScreenEnabled():
         consoleBytes = consoleMouseBytes(record.mouse)
         if consoleBytes.len > 0: consoleRepeats = 1
@@ -1412,7 +1539,7 @@ proc promptQuestionWidget*(item: AskQuestionItem): AskQuestionAnswer =
     stdout.write("\n" & styleBrand("? ") & styleBold(item.question) & "\n  " & styleBrand("> "))
     stdout.flushFile()
     var line = ""
-    if stdin.readLine(line):
+    if readTerminalLine(line):
       return AskQuestionAnswer(id: item.id, question: item.question, selected: @[line.strip()], customText: line.strip())
     return AskQuestionAnswer(id: item.id, question: item.question, cancelled: true)
 
@@ -1518,7 +1645,7 @@ proc promptQuestionWidget*(item: AskQuestionItem): AskQuestionAnswer =
   if wantsCustom:
     stdout.write("  " & styleBrand("Custom answer > "))
     stdout.flushFile()
-    if stdin.readLine(customText):
+    if readTerminalLine(customText):
       customText = customText.strip()
       if customText.len > 0:
         chosenLabels.add(customText)

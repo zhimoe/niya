@@ -116,6 +116,11 @@ def check_console(binary, root):
                            for unit, in struct.iter_unpack("<H", text.encode("utf-16-le")))
         send_records(handle, records)
 
+    def send_ctrl_c(handle):
+        # VK_C (0x43) with LEFT_CTRL_PRESSED (0x08) and uChar = 3 (ETX).
+        record = struct.pack("<H2xiHHHHI", 1, 1, 1, 0x43, 0, 3, 0x08)
+        send_records(handle, record)
+
     def check_mouse_selection(keys, phrase, child):
         left, top, rows = screen_rows()
         row, line = next((i, text) for i, text in enumerate(rows) if phrase in text)
@@ -207,6 +212,31 @@ def check_console(binary, root):
                             child.kill()
                 assert (mode(keys), mode(output)) == original_modes
                 assert kernel.GetConsoleCP() == kernel.GetConsoleOutputCP() == 437
+
+            # Verify Ctrl+C double-press exits cleanly (restoring alt screen & modes) and a fresh launch renders the dock.
+            env.pop("TERM", None)
+            with subprocess.Popen(command, env=env, cwd=root) as child:
+                try:
+                    wait_for("Ask anything", child)
+                    send_ctrl_c(keys)
+                    wait_for("Press Ctrl+C again", child)
+                    send_ctrl_c(keys)
+                    assert child.wait(timeout=8) == 130
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+            assert (mode(keys), mode(output)) == original_modes
+            assert kernel.GetConsoleCP() == kernel.GetConsoleOutputCP() == 437
+            with subprocess.Popen(command, env=env, cwd=root) as child:
+                try:
+                    wait_for("Ask anything", child)
+                    send_keys(keys, "/quit\r")
+                    assert child.wait(timeout=8) == 0
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+            assert (mode(keys), mode(output)) == original_modes
+            assert kernel.GetConsoleCP() == kernel.GetConsoleOutputCP() == 437
             env.pop("TERM", None)
             with open(os.devnull, "rb") as nul:
                 result = subprocess.run(command, stdin=nul, env=env, cwd=root, timeout=8)

@@ -44,7 +44,7 @@ var sigintCount: Atomic[int]
 var sigintExitRequested: Atomic[bool]
 
 when not defined(windows):
-  const TermResetSeq = "\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?25h\x1b[?1049l\n"
+  const TermResetSeq = "\x1b[?2026l\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[r\x1b[?7h\x1b[0m\x1b[?25h\x1b[?1049l\n"
 
   proc handleTermSignal(sig: cint) {.noconv.} =
     # Async-signal-safe: immediately restore terminal modes and request graceful exit;
@@ -77,6 +77,7 @@ proc installCtrlCHandler() =
           discard posix.write(STDOUT_FILENO, cstring(TermResetSeq), TermResetSeq.len)
           exitnow(130)
         else:
+          resetTerminalEmergency()
           quit(130)
   )
 
@@ -372,6 +373,7 @@ proc resumeDock*(vp: DockViewport) =
   ## Re-anchor the transcript viewport and the docked input box after a modal closes.
   if vp.isNil:
     return
+  ensureWindowsVtOutput()
   vp.suspended = false
   vp.gitBranch = detectGitBranch(vp.rt.cfg.cwd)
   vp.drawnFrame.setLen(0)
