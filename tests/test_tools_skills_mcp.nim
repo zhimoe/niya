@@ -1,9 +1,9 @@
 # Unit and live subprocess integration tests for built-in tools, Agent Skills, MCP (stdio + HTTP SSE), and clipboard helpers.
 
 import std/[json, options, os, osproc, sets, strutils, tables, tempfiles, unittest]
-import ../src/ni/[types, config, trust, tools, skills, mcp, terminal_io, lsp, doctor]
+import ../src/niya/[types, config, trust, tools, skills, mcp, terminal_io, lsp, doctor]
 when defined(macosx) or defined(linux):
-  import ../src/ni/sandbox
+  import ../src/niya/sandbox
 
 suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
   when defined(macosx) or defined(linux):
@@ -11,7 +11,7 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
       if defined(linux) and findExe("bwrap").len == 0:
         skip()
       else:
-        let root = getTempDir() / ("ni_sandbox_" & $nowUnixMs())
+        let root = getTempDir() / ("niya_sandbox_" & $nowUnixMs())
         let workspace = root / "workspace"
         createDir(workspace)
         defer: removeDir(root)
@@ -51,7 +51,7 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
           check readFile(root / "outside.txt") == "outside"
 
   test "read, write, edit (BOM + CRLF preservation + uniqueness + diff), ls, find, grep, bash":
-    let ws = getTempDir() / ("ni_tools_" & $nowUnixMs())
+    let ws = getTempDir() / ("niya_tools_" & $nowUnixMs())
     createDir(ws)
     defer: removeDir(ws)
 
@@ -107,16 +107,16 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
     check "demo.nim:3:" in collectText(grepOut.content)
 
     # bash execution + timeout handling
-    let bOk = reg.invokeTool("bash", %*{ "command": "printf 'ni-bash-ok'" }, ctx)
+    let bOk = reg.invokeTool("bash", %*{ "command": "printf 'niya-bash-ok'" }, ctx)
     check not bOk.isError
-    check collectText(bOk.content) == "ni-bash-ok"
+    check collectText(bOk.content) == "niya-bash-ok"
 
     let bTimeout = reg.invokeTool("bash", %*{ "command": "sleep 3", "timeout": 0.2 }, ctx)
     check bTimeout.isError
     check "timed out" in collectText(bTimeout.content).toLowerAscii()
 
   test "Balanced file tools reuse session permissions and recheck the approved version":
-    let root = createTempDir("ni-balanced-", "")
+    let root = createTempDir("niya-balanced-", "")
     defer: removeDir(root)
     let ws = root / "workspace"
     createDir(ws)
@@ -179,7 +179,7 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
     if findExe("git").len == 0:
       skip()
     else:
-      let root = createTempDir("ni-balanced-git-", "")
+      let root = createTempDir("niya-balanced-git-", "")
       defer: removeDir(root)
       proc gitFixture(args: varargs[string]) =
         let (output, code) = execCmdEx(quoteShellCommand(@["git", "-C", root] & @args))
@@ -191,7 +191,7 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
       writeFile(root / ".gitattributes", "windows.txt text eol=crlf\n")
       writeFile(root / "windows.txt", "initial\r\n")
       gitFixture("add", ".")
-      gitFixture("-c", "user.name=Ni Test", "-c", "user.email=ni@example.test",
+      gitFixture("-c", "user.name=Niya Test", "-c", "user.email=niya@example.test",
         "-c", "commit.gpgsign=false", "commit", "-m", "Baseline")
       writeFile(root / "staged", "staged")
       gitFixture("add", "staged")
@@ -207,7 +207,7 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
       let ctx = ToolContext(cwd: root, settings: defaultSettings(), security: policy)
       let reg = newToolRegistry(DefaultBuiltInTools)
       for name in ["clean", "new", "clean", "new", "windows.txt"]:
-        check not reg.invokeTool("write", %*{"path": name, "content": name & " by Ni"}, ctx).isError
+        check not reg.invokeTool("write", %*{"path": name, "content": name & " by Niya"}, ctx).isError
       check targets.len == 0
       for name in ["staged", "unstaged", "untracked", "deleted"]:
         check reg.invokeTool("write", %*{"path": name, "content": "overwrite"}, ctx).isError
@@ -222,7 +222,7 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
       if defined(linux) and findExe("bwrap").len == 0:
         skip()
       else:
-        let ws = createTempDir("ni-balanced-shell-", "")
+        let ws = createTempDir("niya-balanced-shell-", "")
         defer: removeDir(ws)
         writeFile(ws / "user.txt", "keep me")
         var prompts = 0
@@ -234,7 +234,7 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
         let ctx = ToolContext(cwd: ws, settings: defaultSettings(), security: policy, abort: newAbortFlag())
         let reg = newToolRegistry(DefaultBuiltInTools)
         let scoped = reg.invokeTool("bash", %*{"command":
-          """printf build > "$NI_SCRATCH_DIR/obj" && rm "$NI_SCRATCH_DIR/obj" && printf log > "$TMPDIR/log""""}, ctx)
+          """printf build > "$NIYA_SCRATCH_DIR/obj" && rm "$NIYA_SCRATCH_DIR/obj" && printf log > "$TMPDIR/log""""}, ctx)
         checkpoint(collectText(scoped.content))
         require not scoped.isError
         let scratch = policy.scratchDir
@@ -251,7 +251,7 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
       if (defined(linux) and findExe("bwrap").len == 0) or findExe("git").len == 0:
         skip()
       else:
-        let ws = createTempDir("ni-balanced-git-shell-", "")
+        let ws = createTempDir("niya-balanced-git-shell-", "")
         defer: removeDir(ws)
         proc gitFixture(args: varargs[string]) =
           let (output, code) = execCmdEx(quoteShellCommand(@["git", "-C", ws] & @args))
@@ -260,7 +260,7 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
         gitFixture("init")
         writeFile(ws / "hello.txt", "initial\n")
         gitFixture("add", ".")
-        gitFixture("-c", "user.name=Ni Test", "-c", "user.email=ni@example.test",
+        gitFixture("-c", "user.name=Niya Test", "-c", "user.email=niya@example.test",
           "-c", "commit.gpgsign=false", "commit", "-m", "Baseline commit")
 
         var actions: seq[PermissionAction]
@@ -330,7 +330,7 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
     check clipped.output.startsWith(prefix & "\n…13 bytes truncated…\n" & suffix & "\n")
 
   test "SKILL.md discovery, validation, <available_skills> XML, and /skill:<name> expansion":
-    let root = getTempDir() / ("ni_skills_" & $nowUnixMs())
+    let root = getTempDir() / ("niya_skills_" & $nowUnixMs())
     let agentDir = root / "agent"
     let ws = root / "ws"
     createDir(agentDir / "skills" / "nim-style")
@@ -370,7 +370,7 @@ Step 1: Run full suite before tagging.""")
     if pythonExe.len == 0:
       echo "  (Skipping live Python MCP subprocess test: python3 not on PATH)"
     else:
-      let root = getTempDir() / ("ni_mcp_" & $nowUnixMs())
+      let root = getTempDir() / ("niya_mcp_" & $nowUnixMs())
       let agentDir = root / "agent"
       let ws = root / "ws"
       createDir(agentDir)
@@ -532,8 +532,8 @@ for raw in sys.stdin:
     check blocks[0] == "echo 123"
     check blocks[1] == "ls -la"
 
-  test "ni doctor checks, shell completions, and stdio LSP diagnostics client":
-    let tmp = getTempDir() / ("ni_doctor_lsp_" & $nowUnixMs())
+  test "niya doctor checks, shell completions, and stdio LSP diagnostics client":
+    let tmp = getTempDir() / ("niya_doctor_lsp_" & $nowUnixMs())
     let ws = tmp / "ws"
     let agentDir = tmp / "agent"
     createDir(ws)
@@ -545,7 +545,7 @@ for raw in sys.stdin:
     let reportJson = doctorChecksToJson(checks)
     check reportJson.hasKey("checks")
     check reportJson["checks"].len >= 6
-    check "ni doctor" in formatDoctorReport(checks)
+    check "niya doctor" in formatDoctorReport(checks)
 
     # 2. Shell completions for bash, zsh, and fish
     for sh in ["bash", "zsh", "fish"]:

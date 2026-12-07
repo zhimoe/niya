@@ -1,6 +1,6 @@
 # 工具输出的 taint 与 secret redaction
 
-本文定义 Ni 对“外部内容进入模型上下文”的统一处理。目标不是阻止模型使用外部内容，而是让模型知道它是数据，并把已知凭据从模型请求、会话和 hooks 中移除。
+本文定义 Niya 对“外部内容进入模型上下文”的统一处理。目标不是阻止模型使用外部内容，而是让模型知道它是数据，并把已知凭据从模型请求、会话和 hooks 中移除。
 
 ## 威胁模型
 
@@ -40,7 +40,7 @@
 - 用户自己键入的 prompt 不自动 redact；附件、工具输出、Shell 输出、子 Agent 报告和 hook 输出会。
 - checkpoint 现有 redaction 复用一个实现，不能维护两份模式列表。
 
-建议模式（实现时集中放在 `src/ni/redaction.nim`）：
+建议模式（实现时集中放在 `src/niya/redaction.nim`）：
 
 ```text
 sk-ant-  sk-proj-  sk_live_  sk-

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-compile and assemble portable Ni packages from macOS or Linux."""
+"""Cross-compile and assemble portable Niya packages from macOS or Linux."""
 
 import argparse
 import hashlib
@@ -14,13 +14,13 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGE_README = """# Ni for Windows
+PACKAGE_README = """# Niya for Windows
 
-Run `ni.exe --version` and `ni.exe --help` from CMD or PowerShell.
-Keep both OpenSSL DLLs and `cacert.pem` beside `ni.exe`.
+Run `niya.exe --version` and `niya.exe --help` from CMD or PowerShell.
+Keep both OpenSSL DLLs and `cacert.pem` beside `niya.exe`.
 
-Ni uses the Pi configuration in `%USERPROFILE%\\.pi\\agent` by default.
-Run `ni.exe auth login <provider>` to configure a provider.
+Niya uses the Pi configuration in `%USERPROFILE%\\.pi\\agent` by default.
+Run `niya.exe auth login <provider>` to configure a provider.
 Git for Windows provides Bash for the shell tool.
 
 The package targets the architecture in its archive name. For troubleshooting,
@@ -72,7 +72,7 @@ def package_target(arch, nim, zig, work, output):
     subprocess.run([
         nim, "c", "-d:release", "--os:windows", f'--cpu:{target["cpu"]}', "--cc:clang",
         f"--clang.exe:{wrapper}", f"--clang.linkerexe:{wrapper}", f"--nimcache:{work / ('cache-' + arch)}",
-        f"-o:{stage / 'ni.exe'}", "src/ni.nim",
+        f"-o:{stage / 'niya.exe'}", "src/niya.nim",
     ], cwd=ROOT, check=True)
 
     download = work / target["archive"]
@@ -94,16 +94,16 @@ def package_target(arch, nim, zig, work, output):
     with zipfile.ZipFile(download) as archive:
         for source_path, filename in files.items():
             (stage / filename).write_bytes(archive.read(f'{target["prefix"]}/{source_path}'))
-    for filename in ("ni.exe", ssl, crypto):
+    for filename in ("niya.exe", ssl, crypto):
         verify_machine(stage / filename, target["machine"])
     if b"-----BEGIN CERTIFICATE-----" not in (stage / "cacert.pem").read_bytes():
         raise ValueError("The CA bundle contains no PEM certificates")
     shutil.copyfile(ROOT / "LICENSE", stage / "LICENSE")
     (stage / "README.md").write_text(PACKAGE_README, encoding="utf-8")
 
-    archive_path = output / f"ni-windows-{arch}.zip"
+    archive_path = output / f"niya-windows-{arch}.zip"
     staged_archive = work / archive_path.name
-    members = ["ni.exe", *files.values(), "LICENSE", "README.md"]
+    members = ["niya.exe", *files.values(), "LICENSE", "README.md"]
     with zipfile.ZipFile(staged_archive, "w", zipfile.ZIP_DEFLATED) as archive:
         for filename in sorted(members):
             archive.write(stage / filename, filename)
@@ -125,7 +125,7 @@ def main():
 
     output = ROOT / "dist" / "windows"
     output.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".ni-package-", dir=output) as tmp:
+    with tempfile.TemporaryDirectory(prefix=".niya-package-", dir=output) as tmp:
         for arch in TARGETS if args.arch == "all" else (args.arch,):
             package_target(arch, nim, zig, Path(tmp), output)
     (output / "README.md").write_text(PACKAGE_README, encoding="utf-8")

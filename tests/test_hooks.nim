@@ -1,11 +1,11 @@
 # Shell hook lifecycle tests.
 
 import std/[json, os, strutils, times, unittest]
-import ../src/ni/[config, hooks, trust, types]
+import ../src/niya/[config, hooks, trust, types]
 
 proc runScript(command: string, event = heBeforeTool, toolName = "bash",
                timeoutMs = 5000): HookResult =
-  let root = getTempDir() / ("ni_hooks_" & $nowUnixMs())
+  let root = getTempDir() / ("niya_hooks_" & $nowUnixMs())
   createDir(root)
   defer: removeDir(root)
   var settings = defaultSettings()
@@ -43,7 +43,7 @@ suite "Hooks":
   test "matcher filters tool names":
     var settings = defaultSettings()
     settings.hooks.enabled = true
-    let root = getTempDir() / ("ni_hooks_match_" & $nowUnixMs())
+    let root = getTempDir() / ("niya_hooks_match_" & $nowUnixMs())
     createDir(root)
     defer: removeDir(root)
     let policy = newSecurityPolicy(root, root / "agent", smPermissive)

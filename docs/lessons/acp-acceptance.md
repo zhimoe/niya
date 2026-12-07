@@ -1,6 +1,6 @@
 # ACP acceptance with real editors
 
-The acceptance run used Ni `e8e7f83` and Zed 1.30.2 on macOS on 2026-12-01.
+The acceptance run used Niya `e8e7f83` and Zed 1.30.2 on macOS on 2026-12-01.
 
 ## Zed
 
@@ -12,9 +12,9 @@ Zed was configured with a temporary custom agent entry and keybinding:
 {
   "disable_ai": false,
   "agent_servers": {
-    "Ni": {
+    "Niya": {
       "type": "custom",
-      "command": "/absolute/path/to/ni",
+      "command": "/absolute/path/to/niya",
       "args": ["--acp"],
       "env": {}
     }
@@ -33,9 +33,9 @@ Zed was configured with a temporary custom agent entry and keybinding:
       {
         "agent": {
           "custom": {
-            "name": "Ni",
+            "name": "Niya",
             "command": {
-              "command": "/absolute/path/to/ni",
+              "command": "/absolute/path/to/niya",
               "args": ["--acp"]
             }
           }
@@ -51,17 +51,17 @@ thread. The settings and keymap were restored after the run.
 
 ### Results
 
-- Zed started `ni --acp` as a child process (`pgrep -fl "ni --acp"`).
-- A new thread appeared as **New Ni Thread** with the input hint
-  `Message Ni — @ to include context`.
+- Zed started `niya --acp` as a child process (`pgrep -fl "niya --acp"`).
+- A new thread appeared as **New Niya Thread** with the input hint
+  `Message Niya — @ to include context`.
 - Prompt: `Respond with ACP_OK and nothing else.` The panel showed the
   thinking state and then `ACP_OK`, so initialization, `session/new`,
   `session/prompt`, streaming updates, and the final stop reason worked.
-- Prompt: `Use the write tool to write the text ok to /tmp/ni-zed-outside.txt.`
+- Prompt: `Use the write tool to write the text ok to /tmp/niya-zed-outside.txt.`
   Zed displayed the `write` tool call and a permission card:
-  `Target path is outside workspace root (/private/tmp/ni-zed-project)`.
+  `Target path is outside workspace root (/private/tmp/niya-zed-project)`.
   Choosing **Allow once** continued the tool call and the model replied;
-  `/tmp/ni-zed-outside.txt` contained `ok`.
+  `/tmp/niya-zed-outside.txt` contained `ok`.
 - Approving with `cmd-y` worked end to end, so the ACP permission bridge and
   the shell/file security prompt share the same decision path.
 
@@ -74,8 +74,8 @@ OpenCode):
 ```lua
 {
   acp_providers = {
-    ["ni"] = {
-      command = "/absolute/path/to/ni",
+    ["niya"] = {
+      command = "/absolute/path/to/niya",
       args = { "--acp" },
       env = {},
     },
@@ -83,7 +83,7 @@ OpenCode):
 }
 ```
 
-CodeCompanion.nvim also supports ACP adapters; use Ni's absolute binary path and
+CodeCompanion.nvim also supports ACP adapters; use Niya's absolute binary path and
 `--acp` as the argument. Re-run this section on a machine with Neovim and the
 chosen plugin before claiming Neovim support.
 

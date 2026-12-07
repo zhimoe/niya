@@ -1,6 +1,6 @@
-"""Run Ni in an isolated local Rex server and verify OSC 7501 events.
+"""Run Niya in an isolated local Rex server and verify OSC 7501 events.
 
-Usage: python3 tests/check_rex_program_status.py /path/to/ni /path/to/rex
+Usage: python3 tests/check_rex_program_status.py /path/to/niya /path/to/rex
 """
 
 import http.server
@@ -93,7 +93,7 @@ class Rex:
 
     def new(self, label, command, setting=""):
         created = json.loads(self.call("new", label, "--keep-open", "--shell=none", "--json",
-            "--env", f"NI_PROGRAM_STATUS={setting}", "--env", "TMUX=", "--env", "STY=",
+            "--env", f"NIYA_PROGRAM_STATUS={setting}", "--env", "TMUX=", "--env", "STY=",
             "--env", "HERDR_ENV=", "--env", "NO_COLOR=1", "--cwd", str(self.cwd), "--", *command))
         return created["session_id"], created["initial_windows"][0]["block_ids"][0]
 
@@ -127,7 +127,7 @@ def exercise(rex, command, label, model_server):
             received += 1
         assert event["reason"] == "report" and event["id"] == "", event
         record = event["record"]
-        assert record["app"] == "ni" and record["state"] == expected, record
+        assert record["app"] == "niya" and record["state"] == expected, record
         assert record.get("kind") == kind and record.get("msg") == message, record
 
     status("idle")
@@ -185,8 +185,8 @@ def exercise(rex, command, label, model_server):
     print(f"Rex {label}: approval, denial, question, shell, auth, cancellation, and failure passed")
 
 
-def main(ni, rex_binary):
-    with tempfile.TemporaryDirectory(prefix="ni-rex-", dir="/tmp") as tmp, \
+def main(niya, rex_binary):
+    with tempfile.TemporaryDirectory(prefix="niya-rex-", dir="/tmp") as tmp, \
             http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model) as model_server:
         model_server.release_interrupt = threading.Event()
         threading.Thread(target=model_server.serve_forever, daemon=True).start()
@@ -200,7 +200,7 @@ def main(ni, rex_binary):
             "baseUrl": f"http://127.0.0.1:{model_server.server_port}/v1", "models": [{"id": "test"}],
         }}}), encoding="utf-8")
         (agent_dir / "settings.json").write_text('{"shellPath":"/bin/sh"}', encoding="utf-8")
-        command = [str(ni), "--agent-dir", str(agent_dir), "--model", "mock/test", "--no-mcp",
+        command = [str(niya), "--agent-dir", str(agent_dir), "--model", "mock/test", "--no-mcp",
                    "--no-session", "--security", "strict", "--tools", "write,ask_question"]
 
         socket = Path(tmp) / "rex.sock"
@@ -245,7 +245,7 @@ def main(ni, rex_binary):
                     rex.call("wait", success_block, "--for", "5s")
                     assert [record["state"] for record in rex.program_status(success_block)] == ["done"]
 
-                    env = {**os.environ, "NI_PROGRAM_STATUS": "1", "REX_BLOCK": "block:test"}
+                    env = {**os.environ, "NIYA_PROGRAM_STATUS": "1", "REX_BLOCK": "block:test"}
                     printed = subprocess.run([*command, "--mode", "json", "hello"], cwd=workspace, env=env,
                         capture_output=True, check=True, timeout=8)
                     assert b"\x1b]7501;" not in printed.stdout + printed.stderr

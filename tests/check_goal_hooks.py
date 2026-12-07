@@ -1,7 +1,7 @@
 """Exercise goal mode and shell hooks through the real CLI.
 
 Usage:
-    python3 tests/check_goal_hooks.py ./ni
+    python3 tests/check_goal_hooks.py ./niya
 """
 
 import http.server
@@ -99,7 +99,7 @@ def write_settings(agent, hooks=None):
 
 def main():
     binary = str(Path(sys.argv[1]).resolve())
-    with tempfile.TemporaryDirectory(prefix="ni-goal-hooks-") as tmp, \
+    with tempfile.TemporaryDirectory(prefix="niya-goal-hooks-") as tmp, \
             Server(("127.0.0.1", 0), Provider) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         root = Path(tmp)

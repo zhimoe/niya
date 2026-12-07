@@ -1,4 +1,4 @@
-# NimScript compiler configuration for ni
+# NimScript compiler configuration for niya
 switch("mm", "yrc")
 switch("threads", "on")
 switch("define", "ssl")

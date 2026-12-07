@@ -1,4 +1,4 @@
-"""Smoke-test Ni in an isolated Windows console with Unicode keys and mouse records."""
+"""Smoke-test Niya in an isolated Windows console with Unicode keys and mouse records."""
 
 import ctypes
 from ctypes import wintypes
@@ -99,7 +99,7 @@ def check_console(binary, root):
             if label in contents:
                 return
             if process.poll() is not None:
-                raise AssertionError(f"Ni exited before displaying {label!r}, code {process.returncode}")
+                raise AssertionError(f"Niya exited before displaying {label!r}, code {process.returncode}")
             time.sleep(0.04)
         raise AssertionError(f"Did not see {label!r} in the console:\n{contents}")
 
@@ -176,7 +176,7 @@ def check_console(binary, root):
         try:
             require(kernel.SetConsoleCP(437) and kernel.SetConsoleOutputCP(437))
             original_modes = (mode(keys), mode(output))
-            for term, no_alt, label in [(None, False, "Ask anything"), ("dumb", False, "ni> "),
+            for term, no_alt, label in [(None, False, "Ask anything"), ("dumb", False, "niya> "),
                                        (None, True, "Ask anything")]:
                 if term:
                     env["TERM"] = term
@@ -191,8 +191,8 @@ def check_console(binary, root):
                         wait_for("ECHO:", child)
                         wait_for(label, child)
                         if term is None and not no_alt:
-                            send_keys(keys, "!echo NI_TUI_SHELL_OK\r")
-                            wait_for("  NI_TUI_SHELL_OK", child)
+                            send_keys(keys, "!echo NIYA_TUI_SHELL_OK\r")
+                            wait_for("  NIYA_TUI_SHELL_OK", child)
                             wait_for(label, child)
                             phrase = "mouse-selection-probe"
                             send_keys(keys, phrase)
@@ -251,7 +251,7 @@ def check_console(binary, root):
             assert server.prompts.get(timeout=8) == PROMPT
             commands = [
                 {"id": "before", "type": "get_state"},
-                {"id": "shell", "type": "bash", "command": "echo NI_CMD_OK"},
+                {"id": "shell", "type": "bash", "command": "echo NIYA_CMD_OK"},
                 {"id": "after", "type": "get_state"},
             ]
             rpc_input = b"".join((json.dumps(record) + "\n").encode() for record in commands)
@@ -264,7 +264,7 @@ def check_console(binary, root):
             # State queries can return while the Shell command is still running.
             assert len(records) == 3 and set(responses) == {"before", "shell", "after"}, lines
             assert all(response.get("success") for response in responses.values()), responses
-            assert responses["shell"]["data"]["output"].strip() == "NI_CMD_OK"
+            assert responses["shell"]["data"]["output"].strip() == "NIYA_CMD_OK"
         finally:
             kernel.CloseHandle(keys)
             kernel.CloseHandle(output)
@@ -284,8 +284,8 @@ if __name__ == "__main__":
             report.write_text(traceback.format_exc(), encoding="utf-8")
             raise
     else:
-        binary = Path(sys.argv[1] if len(sys.argv) > 1 else "ni.exe").resolve(strict=True)
-        with tempfile.TemporaryDirectory(prefix="ni-win-console-") as tmp:
+        binary = Path(sys.argv[1] if len(sys.argv) > 1 else "niya.exe").resolve(strict=True)
+        with tempfile.TemporaryDirectory(prefix="niya-win-console-") as tmp:
             child = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--child", str(binary), tmp],
                                    creationflags=subprocess.CREATE_NEW_CONSOLE, timeout=45)
             report = Path(tmp) / "report.txt"

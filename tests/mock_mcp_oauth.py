@@ -1,4 +1,4 @@
-"""Exercise Ni's OAuth transport against a loopback MCP and authorization server."""
+"""Exercise Niya's OAuth transport against a loopback MCP and authorization server."""
 import base64
 import hashlib
 import http.server
@@ -122,7 +122,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_json(404)
 
 
-with tempfile.TemporaryDirectory(prefix="ni-mcp-oauth-") as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+with tempfile.TemporaryDirectory(prefix="niya-mcp-oauth-") as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     origin = f"http://127.0.0.1:{server.server_port}"
@@ -132,13 +132,13 @@ with tempfile.TemporaryDirectory(prefix="ni-mcp-oauth-") as tmp, http.server.Thr
     (agent_dir / "models.json").write_text(json.dumps({"providers": {"mock": {"baseUrl": origin + "/v1",
         "api": "openai-completions", "models": [{"id": "mock"}]}}}))
 
-    def ni(*args, expect=0):
+    def niya(*args, expect=0):
         result = subprocess.run([binary, *args, "--agent-dir", agent_dir], cwd=tmp,
                                 capture_output=True, text=True, encoding="utf-8", timeout=12)
         assert result.returncode == expect, (result.returncode, result.stdout, result.stderr)
         return result.stdout
 
-    details = json.loads(ni("mcp", "list", "--json", expect=1))
+    details = json.loads(niya("mcp", "list", "--json", expect=1))
     assert details["servers"][0]["errorKind"] == "authentication"
 
     login = subprocess.Popen([binary, "mcp", "login", "secure", "--no-browser", "--agent-dir", agent_dir],
@@ -159,24 +159,24 @@ with tempfile.TemporaryDirectory(prefix="ni-mcp-oauth-") as tmp, http.server.Thr
             login.wait()
 
     assert state["registration"] == 1
-    assert json.loads(ni("mcp", "list", "--json"))["servers"][0]["state"] == "connected"
+    assert json.loads(niya("mcp", "list", "--json"))["servers"][0]["state"] == "connected"
     assert state["refreshes"] == 1
     credentials = next((agent_dir / "mcp-credentials").glob("*.json"))
     stored = json.loads(credentials.read_text())
     stored["expiresMs"] = 1
     credentials.write_text(json.dumps(stored))
-    assert "Connected" in ni("mcp", "reconnect", "secure")
+    assert "Connected" in niya("mcp", "reconnect", "secure")
     assert state["refreshes"] == 2
-    assert "mcp-result" in ni("-p", "--no-session", "--model", "mock/mock", "--api-key", "fake", "Call the MCP tool")
+    assert "mcp-result" in niya("-p", "--no-session", "--model", "mock/mock", "--api-key", "fake", "Call the MCP tool")
     assert not state["expire_session"]
 
-    ni("mcp", "disable", "secure", "--tool", "lookup")
-    assert json.loads(ni("mcp", "list", "--json"))["servers"][0]["tools"][0]["exposure"] == "hidden"
-    ni("mcp", "enable", "secure", "--tool", "lookup")
-    ni("mcp", "disable", "secure")
-    assert json.loads(ni("mcp", "list", "--json"))["servers"][0]["state"] == "disabled"
-    ni("mcp", "enable", "secure")
-    ni("mcp", "logout", "secure")
+    niya("mcp", "disable", "secure", "--tool", "lookup")
+    assert json.loads(niya("mcp", "list", "--json"))["servers"][0]["tools"][0]["exposure"] == "hidden"
+    niya("mcp", "enable", "secure", "--tool", "lookup")
+    niya("mcp", "disable", "secure")
+    assert json.loads(niya("mcp", "list", "--json"))["servers"][0]["state"] == "disabled"
+    niya("mcp", "enable", "secure")
+    niya("mcp", "logout", "secure")
     assert not credentials.exists()
-    assert json.loads(ni("mcp", "list", "--json", expect=1))["servers"][0]["errorKind"] == "authentication"
+    assert json.loads(niya("mcp", "list", "--json", expect=1))["servers"][0]["errorKind"] == "authentication"
     server.shutdown()

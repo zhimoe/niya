@@ -1,7 +1,7 @@
 # Unit tests for sub-agent profiles and permission narrowing.
 
 import std/[json, options, os, osproc, sequtils, sets, strutils, unittest]
-import ../src/ni/[types, trust, subagent_profiles, jsonschema, worktree, sandbox, subagents]
+import ../src/niya/[types, trust, subagent_profiles, jsonschema, worktree, sandbox, subagents]
 
 proc profileMarkdown(body: string, extra = ""): string =
   "---\ndescription: Reviews code\ntools: [read, grep, bash]\nmode: read-only\n" &
@@ -18,7 +18,7 @@ suite "Sub-agent profiles":
     check explore.tools == @["read", "grep", "find", "ls"]
 
   test "user profile fields parse and output schema loads":
-    let root = getTempDir() / ("ni_profiles_" & $nowUnixMs())
+    let root = getTempDir() / ("niya_profiles_" & $nowUnixMs())
     let agentDir = root / "agent"
     let profileDir = agentDir / "agents"
     createDir(profileDir)
@@ -45,7 +45,7 @@ suite "Sub-agent profiles":
   test "spawn is opt-in per profile":
     check not findProfile(discoverSubagentProfiles("", getTempDir(), false).profiles,
       "general").get().spawn
-    let root = getTempDir() / ("ni_profiles_spawn_" & $nowUnixMs())
+    let root = getTempDir() / ("niya_profiles_spawn_" & $nowUnixMs())
     let profileDir = root / "agent" / "agents"
     createDir(profileDir)
     defer: removeDir(root)
@@ -56,7 +56,7 @@ suite "Sub-agent profiles":
     check not findProfile(found.profiles, "explore").get().spawn
 
   test "invalid profiles are reported instead of silently ignored":
-    let root = getTempDir() / ("ni_profiles_bad_" & $nowUnixMs())
+    let root = getTempDir() / ("niya_profiles_bad_" & $nowUnixMs())
     let profileDir = root / "agent" / "agents"
     createDir(profileDir)
     defer: removeDir(root)
@@ -67,7 +67,7 @@ suite "Sub-agent profiles":
     check "description" in found.diagnostics[0]
 
   test "project profiles require trust and override user profiles":
-    let root = getTempDir() / ("ni_profiles_project_" & $nowUnixMs())
+    let root = getTempDir() / ("niya_profiles_project_" & $nowUnixMs())
     let agentDir = root / "agent"
     let ws = root / "ws"
     createDir(agentDir / "agents")
@@ -152,7 +152,7 @@ suite "Worktree isolation":
     if findExe("git").len == 0:
       skip()
     else:
-      let root = getTempDir() / ("ni_worktree_" & $nowUnixMs())
+      let root = getTempDir() / ("niya_worktree_" & $nowUnixMs())
       let repo = root / "repo"
       let agentDir = root / "agent"
       createDir(repo)
@@ -164,7 +164,7 @@ suite "Worktree isolation":
       discard execCmdEx(quoteShellCommand([findExe("git"), "-C", repo, "add", "file.txt"]))
       let nullDevice = when defined(windows): "NUL" else: "/dev/null"
       let commit = execCmdEx(quoteShellCommand([findExe("git"), "-C", repo,
-        "-c", "user.name=Ni Test", "-c", "user.email=ni@example.invalid",
+        "-c", "user.name=Niya Test", "-c", "user.email=niya@example.invalid",
         "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" & nullDevice,
         "commit", "-qm", "base"]))
       check commit.exitCode == 0
@@ -194,7 +194,7 @@ suite "Worktree isolation":
       writeFile(committed.path / "committed.txt", "done\n")
       discard execCmdEx(quoteShellCommand([findExe("git"), "-C", committed.path, "add", "committed.txt"]))
       let subCommit = execCmdEx(quoteShellCommand([findExe("git"), "-C", committed.path,
-        "-c", "user.name=Ni Test", "-c", "user.email=ni@example.invalid",
+        "-c", "user.name=Niya Test", "-c", "user.email=niya@example.invalid",
         "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" & nullDevice,
         "commit", "-qm", "subagent work"]))
       check subCommit.exitCode == 0

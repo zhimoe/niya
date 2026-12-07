@@ -92,47 +92,47 @@ jobs:
             --ro-bind / / --proc /proc --dev /dev -- /bin/true
 
       - name: Compile lint
-        run: nim check --hints:off --styleCheck:error src/ni.nim
+        run: nim check --hints:off --styleCheck:error src/niya.nim
 
       - name: Build and run the test suite
         run: nimble test
 
       - name: Compile embedding SDK example
-        run: nim check --hints:off examples/embed_ni.nim
+        run: nim check --hints:off examples/embed_niya.nim
 
       - name: PTY scroll, selection, and mouse regression
         if: runner.os != 'Windows'
-        run: python3 tests/check_tui_scroll.py "$PWD/ni"
+        run: python3 tests/check_tui_scroll.py "$PWD/niya"
 
       - name: PTY rewind regression
         if: runner.os != 'Windows'
-        run: python3 tests/check_tui_rewind.py "$PWD/ni"
+        run: python3 tests/check_tui_rewind.py "$PWD/niya"
 
       - name: Advanced subagent regression
         if: runner.os != 'Windows'
-        run: python3 tests/check_subagent_advanced.py "$PWD/ni"
+        run: python3 tests/check_subagent_advanced.py "$PWD/niya"
 
       - name: ACP v1/v2 regression
         if: runner.os != 'Windows'
-        run: python3 tests/check_acp.py "$PWD/ni"
+        run: python3 tests/check_acp.py "$PWD/niya"
 
       - name: HTTP API and SSE regression
         if: runner.os != 'Windows'
-        run: python3 tests/check_http.py "$PWD/ni"
+        run: python3 tests/check_http.py "$PWD/niya"
 
       - name: Goal mode and shell hooks regression
         if: runner.os != 'Windows'
-        run: python3 tests/check_goal_hooks.py "$PWD/ni"
+        run: python3 tests/check_goal_hooks.py "$PWD/niya"
 
       - name: ACP v1/v2 regression (Windows)
         if: runner.os == 'Windows'
-        run: python3 tests/check_acp.py .\ni.exe
+        run: python3 tests/check_acp.py .\niya.exe
 
       - name: HTTP API and SSE regression (Windows)
         if: runner.os == 'Windows'
-        run: python3 tests/check_http.py .\ni.exe
+        run: python3 tests/check_http.py .\niya.exe
 
       - name: Native Windows console regression
         if: runner.os == 'Windows'
         shell: pwsh
-        run: python tests/check_windows_console.py .\ni.exe
+        run: python tests/check_windows_console.py .\niya.exe

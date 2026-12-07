@@ -1,6 +1,6 @@
 # Hooks v1
 
-Hooks 是 Ni 在 agent 生命周期固定位置执行的本地 Shell 命令。它不引入 JavaScript VM、插件 manifest 或常驻进程，适合格式化、测试回灌、危险命令拦截和通知。
+Hooks 是 Niya 在 agent 生命周期固定位置执行的本地 Shell 命令。它不引入 JavaScript VM、插件 manifest 或常驻进程，适合格式化、测试回灌、危险命令拦截和通知。
 
 ## 范围
 
@@ -68,12 +68,12 @@ Hook 通过 stdin 收到 JSON：
 同时提供环境变量：
 
 ```text
-NI_HOOK_EVENT
-NI_SESSION_ID
-NI_TOOL_NAME
-NI_TOOL_CALL_ID
-NI_FILE
-NI_MESSAGE
+NIYA_HOOK_EVENT
+NIYA_SESSION_ID
+NIYA_TOOL_NAME
+NIYA_TOOL_CALL_ID
+NIYA_FILE
+NIYA_MESSAGE
 ```
 
 Hook 的 stdout 用于回答，stderr 在退出码 2 时作为反馈。输出上限 256 KiB。
@@ -107,7 +107,7 @@ Hook 的 stdout 用于回答，stderr 在退出码 2 时作为反馈。输出上
 - Hook 命令由 POSIX shell 执行，Windows 上使用 Git Bash。找不到可用的 POSIX shell 时记录诊断。
 - stderr 单独捕获。Windows 路径按 Git Bash 的语法引用。启用进程沙箱时，捕获文件放在沙箱可写的临时目录。
 - 不继承 API key、OAuth token、MCP 凭据等敏感环境变量。只保留 `PATH`、`HOME`、`USER`、`SHELL`、`TERM`、`LANG`、`TZ`、`LC_*`、临时目录和 `NI_*`。
-- 设置 `NI_HOOK=1`；hook 内部再次启动 Ni 时不会递归执行 hooks。
+- 设置 `NIYA_HOOK=1`；hook 内部再次启动 Niya 时不会递归执行 hooks。
 - 若当前 sandbox 不为 `off`，使用 `SecurityPolicy.wrapProcess` 把 hook 放进同一文件/网络边界。
 - 受当前 `AbortFlag` 控制；Esc 或取消会终止 hook 进程树。
 - Hook 输出在回灌模型前经过 `redactSecrets` 和 `untrusted-data` 包装。

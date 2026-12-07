@@ -1,22 +1,22 @@
-# Embedding Ni
+# Embedding Niya
 
-`src/ni/sdk.nim` is the supported embedding API. It runs without a TTY, does not import the TUI, and keeps each `NiAgent` independent. Internal modules such as `agent.nim`, `session.nim`, and `provider.nim` are implementation details; their APIs may change.
+`src/niya/sdk.nim` is the supported embedding API. It runs without a TTY, does not import the TUI, and keeps each `NiyaAgent` independent. Internal modules such as `agent.nim`, `session.nim`, and `provider.nim` are implementation details; their APIs may change.
 
 ## Example
 
-See [examples/embed_ni.nim](../../examples/embed_ni.nim):
+See [examples/embed_niya.nim](../../examples/embed_niya.nim):
 
 ```nim
-import ni/sdk
+import niya/sdk
 
-let agent = newNiAgent(NiAgentOptions(
+let agent = newNiyaAgent(NiyaAgentOptions(
   cwd: getCurrentDir(),
   noMcp: true,
   persist: false
 ))
 defer: agent.close()
 
-let reply = agent.prompt("Summarize this repository.", onEvent = proc(ev: NiEvent) =
+let reply = agent.prompt("Summarize this repository.", onEvent = proc(ev: NiyaEvent) =
   case ev.kind
   of nieTextDelta: stdout.write(ev.text)
   of nieToolStart: stderr.writeLine("[tool] " & ev.toolName)
@@ -50,7 +50,7 @@ let reply = agent.prompt("Summarize this repository.", onEvent = proc(ev: NiEven
 - `nieRunEnd` (stop reason, turns, final usage)
 - `nieError`
 
-Only one turn may be active per `NiAgent`. Call `interrupt` to stop it, and `close` to release the session, MCP processes, sandbox temp directory, and subagent manager.
+Only one turn may be active per `NiyaAgent`. Call `interrupt` to stop it, and `close` to release the session, MCP processes, sandbox temp directory, and subagent manager.
 
 ## Sessions, models, and rewind
 
@@ -80,8 +80,8 @@ The verifier is a zero-tool model call. Goal state is stored in `<session>.jsonl
 
 ## Relationship to ACP and HTTP
 
-`ni --acp` and `ni serve` use the same runtime factory underneath. They are separate transports; the SDK is the in-process facade. Do not import adapter modules from an embedded program.
+`niya --acp` and `niya serve` use the same runtime factory underneath. They are separate transports; the SDK is the in-process facade. Do not import adapter modules from an embedded program.
 
 ## Versioning
 
-Additive fields and event kinds are preferred. Breaking changes to `sdk.nim` require a major version bump. Pin Ni's version in your build and compile the example in CI.
+Additive fields and event kinds are preferred. Breaking changes to `sdk.nim` require a major version bump. Pin Niya's version in your build and compile the example in CI.

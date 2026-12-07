@@ -1,8 +1,8 @@
 # TUI 渲染实现调研
 
-以下为 Ni 排查滚动与闪烁问题时对 Rust、Go 和 TypeScript 终端库的实现对照。实测复现及帧数见 [TUI 渲染踩坑记录](../lessons/tui-rendering.md)。
+以下为 Niya 排查滚动与闪烁问题时对 Rust、Go 和 TypeScript 终端库的实现对照。实测复现及帧数见 [TUI 渲染踩坑记录](../lessons/tui-rendering.md)。
 
-| 实现 | 如何控制绘制 | 对 Ni 的启发 |
+| 实现 | 如何控制绘制 | 对 Niya 的启发 |
 | --- | --- | --- |
 | Rust · Ratatui 与 Crossterm | 组件写入当前单元格缓冲，`Terminal::draw` 根据上一缓冲计算差异，再由后端输出。格子的文本与样式分开表示。Crossterm 提供成对的同步更新命令。 | 先从状态合成可独立比较的行，再交由终端写入。维持一个已提交的帧缓存。同步更新包装整帧。 [Ratatui 渲染实现](https://www.ratatui.rs/concepts/rendering/under-the-hood/) · [Crossterm 同步更新](https://docs.rs/crossterm/latest/crossterm/terminal/struct.BeginSynchronizedUpdate.html) |
 | Go · Bubble Tea 2.2.0 与 Ultraviolet | 事件循环更新模型，渲染器保存最新视图。定时器按配置帧率提交，空闲时暂停。同步更新根据终端模式响应启用。该版本在 Windows 关闭 Ultraviolet 的滚动优化。 | 应用状态逐条更新，屏幕提交合并到统一时钟。能力或几何变化时保留坐标差量路径。 [Bubble Tea 事件循环与定时器](https://github.com/charmbracelet/bubbletea/blob/v2.2.0/tea.go) · [Bubble Tea 终端渲染器](https://github.com/charmbracelet/bubbletea/blob/v2.2.0/cursed_renderer.go) |

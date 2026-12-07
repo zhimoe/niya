@@ -44,7 +44,7 @@ Goal Mode 把一个“完成条件”绑定到会话，并在每轮结束时用�
 
 ## 生命周期
 
-1. `/goal <text>` 或 `ni --goal <text>` 写入 goal 状态，`startEntryId` 指向当前 leaf。
+1. `/goal <text>` 或 `niya --goal <text>` 写入 goal 状态，`startEntryId` 指向当前 leaf。
 2. 写入一条 kickoff 用户消息并运行一轮（TUI/CLI 自动开始；RPC/HTTP/SDK 返回后由客户端发送第一条 prompt）。
 3. 每轮模型以 `stop` 结束且没有工具调用时，运行 verifier。
 4. 不满足：把 verifier feedback 作为新的用户消息追加，继续同一 run，直到满足、达到检查上限、轮数上限、取消或错误。
@@ -105,7 +105,7 @@ Verifier 是一个**无工具、单次调用**的模型请求：
 - RPC：`set_goal`、`get_goal`、`cancel_goal`。
 - HTTP：`GET/POST /v1/sessions/{id}/goal`、`POST .../goal/cancel`。
 - SDK：`setGoal`、`goal`、`cancelGoal`。
-- ACP：作为 `_ni/goal` 扩展或 `session/set_config_option` 的 Ni 扩展；不改变 ACP 标准方法。
+- ACP：作为 `_niya/goal` 扩展或 `session/set_config_option` 的 Niya 扩展；不改变 ACP 标准方法。
 
 ## 安全
 

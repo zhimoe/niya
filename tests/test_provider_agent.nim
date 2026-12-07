@@ -1,12 +1,12 @@
 # Unit and integration tests for LLM providers (SSE streaming, DeepSeek reasoning_content, OpenAI Responses), sessions, and Agent loop.
 
 import std/[json, options, os, sets, strutils, tables, unittest]
-import ../src/ni/[types, config, trust, provider, tools, mcp, session, agent, loopguard, file_snapshots, rewind, sha256,
+import ../src/niya/[types, config, trust, provider, tools, mcp, session, agent, loopguard, file_snapshots, rewind, sha256,
                  storage_paths, turn_runner, tui, event_json]
 
 suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
   test "OpenAI Completions SSE streaming with DeepSeek reasoning_content & multi-chunk tool_calls":
-    let tmp = getTempDir() / ("ni_prov_" & $nowUnixMs())
+    let tmp = getTempDir() / ("niya_prov_" & $nowUnixMs())
     createDir(tmp)
     defer: removeDir(storagePath(tmp))
 
@@ -36,7 +36,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
         return HttpStreamResponse(statusCode: 200)
       elif callNum == 3:
         onLine("""data: {"choices":[{"delta":{"reasoning_content":"Writing file now."}}]}""")
-        onLine("""data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_w1","type":"function","function":{"name":"write","arguments":"{\"path\":\"hello.txt\",\"content\":\"Hello from ni!\\n\"}"}}]},"finish_reason":"tool_calls"}]}""")
+        onLine("""data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_w1","type":"function","function":{"name":"write","arguments":"{\"path\":\"hello.txt\",\"content\":\"Hello from niya!\\n\"}"}}]},"finish_reason":"tool_calls"}]}""")
         onLine("data: [DONE]")
         return HttpStreamResponse(statusCode: 200)
       else:
@@ -85,7 +85,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check askInvoked == true
     check finalMsg.stopReason == srStop
     check collectText(finalMsg.assistantBlocks) == "Created hello.txt successfully."
-    check readFile(ws / "hello.txt") == "Hello from ni!\n"
+    check readFile(ws / "hello.txt") == "Hello from niya!\n"
 
     # Verify DeepSeek multi-turn tool call payload replayed reasoning_content on prior assistant turn!
     check capturedBodies.len == 4
@@ -115,7 +115,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check snapIndex[0].tool == "write"
     check snapIndex[0].rel == "hello.txt"
     check snapIndex[0].existedBefore == false
-    check snapIndex[0].afterHash == sha256Hex("Hello from ni!\n")
+    check snapIndex[0].afterHash == sha256Hex("Hello from niya!\n")
 
     # Rewinding to before the write deletes the created file.
     let firstId = reloaded.entries[1].id # first message after session_info
@@ -131,7 +131,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check branchedMsgs.len == 1
 
   test "DeepSeek replays tool output containing malformed UTF-8 from a saved session":
-    let tmp = getTempDir() / ("ni_utf8_" & $nowUnixMs())
+    let tmp = getTempDir() / ("niya_utf8_" & $nowUnixMs())
     createDir(tmp)
     defer: removeDir(tmp)
 
@@ -189,7 +189,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check escapeJson(validOutput) in readFile(exported)
 
   test "Context overflow compacts once and preserves all results for the retained tool call":
-    let tmp = getTempDir() / ("ni_overflow_" & $nowUnixMs())
+    let tmp = getTempDir() / ("niya_overflow_" & $nowUnixMs())
     createDir(tmp)
     defer: removeDir(tmp)
     let sess = newSessionManager(tmp, tmp / "sessions", persist = false)
@@ -231,7 +231,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check resultIds == @["first_call", "second_call"]
 
   test "A selected session branch persists until another entry is appended":
-    let tmp = getTempDir() / ("ni_leaf_" & $nowUnixMs())
+    let tmp = getTempDir() / ("niya_leaf_" & $nowUnixMs())
     createDir(tmp)
     defer: removeDir(tmp)
     let session = newSessionManager(tmp, tmp / "sessions")
@@ -251,7 +251,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check loadSessionFile(external, persist = false).activeBranchEntries().len == 0
 
   test "Resume and fork keep Pi extension entries and their parent links":
-    let tmp = getTempDir() / ("ni_extensions_" & $nowUnixMs())
+    let tmp = getTempDir() / ("niya_extensions_" & $nowUnixMs())
     createDir(tmp)
     defer: removeDir(tmp)
     let sourcePath = tmp / "pi.jsonl"
@@ -280,7 +280,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
       check entries[2].parentId == "other"
 
   test "Steering batches attachments and file references before one-at-a-time follow-ups":
-    let tmp = getTempDir() / ("ni_queue_" & $nowUnixMs())
+    let tmp = getTempDir() / ("niya_queue_" & $nowUnixMs())
     createDir(tmp)
     defer: removeDir(tmp)
     writeFile(tmp / "notes.txt", "queue context")
@@ -323,7 +323,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check requests[3][requests[3].len - 1]["content"].getStr() == "second follow-up"
 
   test "OpenAI Responses (/v1/responses) SSE streaming adapter":
-    let tmp = getTempDir() / ("ni_resp_" & $nowUnixMs())
+    let tmp = getTempDir() / ("niya_resp_" & $nowUnixMs())
     createDir(tmp)
     defer: removeDir(tmp)
 
@@ -425,7 +425,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check guard.observe("read", otherArgs, changed).verdict == lvContinue
 
   test "Agent run stops after the loop guard's abort threshold":
-    let tmp = getTempDir() / ("ni_loop_" & $nowUnixMs())
+    let tmp = getTempDir() / ("niya_loop_" & $nowUnixMs())
     createDir(tmp)
     defer: removeDir(tmp)
     let agentDir = tmp / "agent"
@@ -472,7 +472,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check "stopping this run" in notices[1]
 
   test "Empty replies auto-continue once before ending the run":
-    let tmp = getTempDir() / ("ni_empty_" & $nowUnixMs())
+    let tmp = getTempDir() / ("niya_empty_" & $nowUnixMs())
     createDir(tmp)
     defer: removeDir(tmp)
     let agentDir = tmp / "agent"
@@ -528,7 +528,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check sawNudge
 
   test "Prompt identity sidecar survives a session reload":
-    let tmp = getTempDir() / ("ni_identity_" & $nowUnixMs())
+    let tmp = getTempDir() / ("niya_identity_" & $nowUnixMs())
     createDir(tmp)
     defer: removeDir(tmp)
 
@@ -545,7 +545,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check reloaded.readPromptIdentity() == "hash-123"
 
   test "Incomplete tool transactions are repaired on reload and persisted before next prompt":
-    let tmp = getTempDir() / ("ni_incomplete_tx_" & $nowUnixMs())
+    let tmp = getTempDir() / ("niya_incomplete_tx_" & $nowUnixMs())
     createDir(tmp)
     defer: removeDir(tmp)
     let agentDir = tmp / "agent"
@@ -616,7 +616,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check reloaded.trailingIncompleteToolCalls().len == 0
 
   test "Consecutive read-only tool calls execute in parallel and commit results in deterministic order":
-    let tmp = getTempDir() / ("ni_parallel_tools_" & $nowUnixMs())
+    let tmp = getTempDir() / ("niya_parallel_tools_" & $nowUnixMs())
     createDir(tmp)
     defer: removeDir(tmp)
     writeFile(tmp / "f1.txt", "content-one")
@@ -685,7 +685,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check "content-three" in endedTexts[2]
 
   test "streamCompletion suppresses premature sekError on retry and does not retry mid-stream":
-    let tmp = getTempDir() / ("ni_retry_events_" & $nowUnixMs())
+    let tmp = getTempDir() / ("niya_retry_events_" & $nowUnixMs())
     let agentDir = tmp / "agent"
     createDir(agentDir)
     defer: removeDir(tmp)
@@ -892,7 +892,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check gemPlainMsg.usage.totalTokens == 9
 
   test "Plan Mode restricts tools read-only, and Headless budgets & output-schema enforce exit codes":
-    let tmp = getTempDir() / ("ni_plan_headless_" & $nowUnixMs())
+    let tmp = getTempDir() / ("niya_plan_headless_" & $nowUnixMs())
     let ws = tmp / "ws"
     let agentDir = tmp / "agent"
     createDir(ws)

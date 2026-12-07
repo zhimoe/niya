@@ -1,7 +1,7 @@
 """Exercise the HTTP API and SSE against a local mock provider.
 
 Usage:
-    python3 tests/check_http.py ./ni
+    python3 tests/check_http.py ./niya
 """
 
 import http.client
@@ -181,7 +181,7 @@ def wait_for_event(events, kind, start=0, timeout=10):
 
 def main():
     binary = str(Path(sys.argv[1]).resolve())
-    with tempfile.TemporaryDirectory(prefix="ni-http-") as tmp, \
+    with tempfile.TemporaryDirectory(prefix="niya-http-") as tmp, \
             Server(("127.0.0.1", 0), Provider) as provider:
         threading.Thread(target=provider.serve_forever, daemon=True).start()
         root = Path(tmp)
@@ -214,7 +214,7 @@ def main():
             assert diagnostic in invalid.stderr and "listening" not in invalid.stderr, invalid.stderr
         help_result = subprocess.run([binary, "serve", "--help"], capture_output=True,
                                      text=True, timeout=10, check=True)
-        assert "Usage: ni serve" in help_result.stdout
+        assert "Usage: niya serve" in help_result.stdout
         process = subprocess.Popen(
             [binary, "serve", "--port", "0", "--token", "test-token",
              "--agent-dir", str(agent), "--workspace", str(workspace),

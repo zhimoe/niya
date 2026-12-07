@@ -1,20 +1,20 @@
 # TUI 滚动与渲染踩坑记录
 
-Ni 的全屏模式把历史区和输入栏合成一帧，再写入终端。此前的修复处理了顶部越界、制表符换行、滚轮突发和最后一格的重绘范围。后续排查确认了三条故障路径。历史行重放了 Shell 输出里的清屏指令，流式回复在轮询间隙连续提交过多帧，触控板的横向报告被误解为纵向滚动。
+Niya 的全屏模式把历史区和输入栏合成一帧，再写入终端。此前的修复处理了顶部越界、制表符换行、滚轮突发和最后一格的重绘范围。后续排查确认了三条故障路径。历史行重放了 Shell 输出里的清屏指令，流式回复在轮询间隙连续提交过多帧，触控板的横向报告被误解为纵向滚动。
 
 ## 输出与帧调度故障
 
 ### 历史行携带了终端操作
 
-临时会话中的 Shell 输出含有 `CSI 2 J` 时，旧版 Ni 会把这段字节随历史行写回 PTY。终端擦掉整屏，差量缓存却仍认为未改动的行已经显示。滚回底部后，tmux 中的旧历史和输入栏提示都消失，只剩后续补写的行。重新全量绘制可以暂时恢复，下一次重放该行会再次触发。清屏的终端语义见 [XTerm 控制序列](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html)。
+临时会话中的 Shell 输出含有 `CSI 2 J` 时，旧版 Niya 会把这段字节随历史行写回 PTY。终端擦掉整屏，差量缓存却仍认为未改动的行已经显示。滚回底部后，tmux 中的旧历史和输入栏提示都消失，只剩后续补写的行。重新全量绘制可以暂时恢复，下一次重放该行会再次触发。清屏的终端语义见 [XTerm 控制序列](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html)。
 
-Ni 保留按行渲染，由 `fitScreenRow` 把内容整理成可独立绘制的一行。保留 SGR 文字样式和 OSC 8 超链接，补齐行尾复位及链接关闭。把制表符、回车和换行整理成布局可计算的空格。丢弃光标移动、清屏和终端模式指令，终端操作继续由绘制层发出。见 [终端行与 ANSI 处理](../../src/ni/terminal_io.nim)。
+Niya 保留按行渲染，由 `fitScreenRow` 把内容整理成可独立绘制的一行。保留 SGR 文字样式和 OSC 8 超链接，补齐行尾复位及链接关闭。把制表符、回车和换行整理成布局可计算的空格。丢弃光标移动、清屏和终端模式指令，终端操作继续由绘制层发出。见 [终端行与 ANSI 处理](../../src/niya/terminal_io.nim)。
 
 ### 滚轮合并覆盖不了模型流
 
 旧版只合并相邻滚轮报告。流式 Markdown、思考计时和工具状态仍各自触发立即绘制。单个回答到达频率高时，即使滚轮已经合并，其他事件仍可以在很短时间内提交多帧。
 
-Ni 现在让全屏更新先修改状态，再标记待绘制。普通帧使用单调时钟，提交间隔至少 17 ms。空闲输入循环按下一帧截止时间等待，流式回复和 Shell 在轮询时处理待绘制帧。弹窗返回或回复结束时可以立即提交最新状态。全屏的 `Ctrl+L` 使帧缓存失效，再通过同一路径重绘。上一次加入的滚动区域优化继续在重叠行匹配时复用正文。见 [帧调度](../../src/ni/tui.nim) 与 [视口差量](../../src/ni/viewport.nim)。
+Niya 现在让全屏更新先修改状态，再标记待绘制。普通帧使用单调时钟，提交间隔至少 17 ms。空闲输入循环按下一帧截止时间等待，流式回复和 Shell 在轮询时处理待绘制帧。弹窗返回或回复结束时可以立即提交最新状态。全屏的 `Ctrl+L` 使帧缓存失效，再通过同一路径重绘。上一次加入的滚动区域优化继续在重叠行匹配时复用正文。见 [帧调度](../../src/niya/tui.nim) 与 [视口差量](../../src/niya/viewport.nim)。
 
 ## 修复前后复测
 
@@ -32,7 +32,7 @@ Ni 现在让全屏更新先修改状态，再标记待绘制。普通帧使用�
 
 ```sh
 nimble test
-python3 tests/check_tui_scroll.py "$PWD/ni"
+python3 tests/check_tui_scroll.py "$PWD/niya"
 ```
 
 ## 触控板到达底部后的跳动
@@ -52,7 +52,7 @@ python3 tests/check_tui_scroll.py "$PWD/ni"
 
 ### 根因与验收
 
-Herdr 会转发横向滚轮报告。旧解码器只检查按钮码的 `64` 位，再用奇偶性决定上下方向，导致 `66` 被解为向上滚动一格，`67` 被解为向下。Ni 一格移动三行，与录屏一致。修复在 `decodeCsiSequence` 里仅屏蔽 Shift、Meta、Ctrl 修饰位，随后只把以 `M` 结尾、按钮号为 `64` 或 `65` 的 SGR 报告转换成纵向滚动。 [Ni 终端输入解码](../../src/ni/terminal_io.nim) · [XTerm 滚轮按钮编码](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Wheel-mice) · [Herdr 0.9.5 滚轮转发](https://github.com/herdrdev/herdr/blob/v0.9.5/src/pane/input.rs)
+Herdr 会转发横向滚轮报告。旧解码器只检查按钮码的 `64` 位，再用奇偶性决定上下方向，导致 `66` 被解为向上滚动一格，`67` 被解为向下。Niya 一格移动三行，与录屏一致。修复在 `decodeCsiSequence` 里仅屏蔽 Shift、Meta、Ctrl 修饰位，随后只把以 `M` 结尾、按钮号为 `64` 或 `65` 的 SGR 报告转换成纵向滚动。 [Niya 终端输入解码](../../src/niya/terminal_io.nim) · [XTerm 滚轮按钮编码](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Wheel-mice) · [Herdr 0.9.5 滚轮转发](https://github.com/herdrdev/herdr/blob/v0.9.5/src/pane/input.rs)
 
 自动回归先用正向用例证明纵向滚动确实可以离开底部并返回，包括 Shift+向上 `68M` 和 Ctrl+向下 `81M`。回到底部后再逐条发送 `65M`、`66M`、`65M`、`67M`、`70M`、`83M`、`64m`，每条分别观察 150 ms，要求 PTY 输出为空。150 ms 跨过当前 12 ms 输入合并窗口和 17 ms 帧间隔，能捕捉旧版先离开再返回的中间帧。最后检查滚轮后紧跟的普通字符能进入编辑区。 [PTY 滚动回归](../../tests/check_tui_scroll.py)
 

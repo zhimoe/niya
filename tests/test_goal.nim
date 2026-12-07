@@ -1,11 +1,11 @@
 # Goal sidecar and verifier loop tests.
 
 import std/[json, os, sequtils, strutils, tables, unittest]
-import ../src/ni/[types, config, trust, provider, tools, mcp, session, agent, goal]
+import ../src/niya/[types, config, trust, provider, tools, mcp, session, agent, goal]
 
 suite "Goal state":
   test "goal sidecar saves, reloads, and cancels without touching JSONL":
-    let tmp = getTempDir() / ("ni_goal_state_" & $nowUnixMs())
+    let tmp = getTempDir() / ("niya_goal_state_" & $nowUnixMs())
     createDir(tmp)
     defer: removeDir(tmp)
     let ws = tmp / "ws"
@@ -33,7 +33,7 @@ suite "Goal state":
     reopened.close()
 
   test "goal sidecar reload preserves cache tokens and costTotal":
-    let tmp = getTempDir() / ("ni_goal_usage_" & $nowUnixMs())
+    let tmp = getTempDir() / ("niya_goal_usage_" & $nowUnixMs())
     createDir(tmp)
     defer: removeDir(tmp)
     let ws = tmp / "ws"
@@ -66,7 +66,7 @@ suite "Goal state":
     check u.costTotal > 0.041 and u.costTotal < 0.043
 
   test "in-memory goal has no sidecar":
-    let tmp = getTempDir() / ("ni_goal_memory_" & $nowUnixMs())
+    let tmp = getTempDir() / ("niya_goal_memory_" & $nowUnixMs())
     createDir(tmp)
     defer: removeDir(tmp)
     let sess = newSessionManager(tmp, "", persist = false)
@@ -78,7 +78,7 @@ suite "Goal state":
 
 suite "Goal verifier loop":
   test "failed checks feed back and a satisfying check retires the goal":
-    let tmp = getTempDir() / ("ni_goal_loop_" & $nowUnixMs())
+    let tmp = getTempDir() / ("niya_goal_loop_" & $nowUnixMs())
     createDir(tmp)
     defer: removeDir(tmp)
     let agentDir = tmp / "agent"
@@ -143,7 +143,7 @@ suite "Goal verifier loop":
     check bodies.len == 4
 
   test "compaction, goal verifier, and auxiliary usage persist across session reloads":
-    let tmp = getTempDir() / ("ni_usage_persist_" & $nowUnixMs())
+    let tmp = getTempDir() / ("niya_usage_persist_" & $nowUnixMs())
     let ws = tmp / "ws"
     let agentDir = tmp / "agent"
     createDir(ws)

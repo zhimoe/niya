@@ -1,7 +1,7 @@
 """Exercise /rewind against the real fullscreen TUI.
 
 Usage:
-    python3 tests/check_tui_rewind.py ./ni
+    python3 tests/check_tui_rewind.py ./niya
 """
 
 import fcntl
@@ -32,7 +32,7 @@ def read_until(master, marker, timeout=10):
 
 def main():
     binary = sys.argv[1]
-    with tempfile.TemporaryDirectory(prefix="ni-tui-rewind-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="niya-tui-rewind-") as tmp:
         root = Path(tmp)
         workspace = root / "workspace"
         workspace.mkdir()
@@ -49,7 +49,7 @@ def main():
             }
         }), encoding="utf-8")
 
-        after = "hello from ni\n"
+        after = "hello from niya\n"
         digest = hashlib.sha256(after.encode()).hexdigest()
         target = workspace / "a.txt"
         target.write_text(after, encoding="utf-8")
