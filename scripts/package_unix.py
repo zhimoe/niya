@@ -18,7 +18,8 @@ TARGET_CPUS = {"arm64": "arm64", "x64": "amd64"}
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=["macos", "linux"])
-    parser.add_argument("--arch", choices=TARGET_CPUS, required=True)
+    parser.add_argument("--arch", choices=TARGET_CPUS, default="x64",
+                        help="target architecture (default: x64; use arm64 only for UTM verification)")
     parser.add_argument("--openssl-lib-dir", type=Path, help="macOS OpenSSL 3 static libraries")
     parser.add_argument("--openssl-license", type=Path, help="license for the macOS OpenSSL build")
     args = parser.parse_args()

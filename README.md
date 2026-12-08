@@ -74,6 +74,8 @@ Prebuilt archives are emitted to `dist/<platform>/<arch>` (`arm64` or `x64`):
 | **Linux** | `niya-linux-<arch>.tar.gz` | glibc 2.28+, OpenSSL 3, system CA certificates. Install `bubblewrap` (`bwrap`) for OS sandboxing. |
 | **Windows** | `niya-windows-<arch>.zip` | Keep bundled OpenSSL DLLs and `cacert.pem` beside `niya.exe`. Git for Windows provides Bash for shell tools. |
 
+Default packaging builds x64 only. Build ARM64 archives with `scripts/package_arm64.py` when verifying in a UTM VM.
+
 Verify an extracted package with `./niya --version` (`.\niya.exe --version` in PowerShell). See the [packaging checklist](docs/lessons/release-checks.md#打包), [build validation record](docs/lessons/package-validation.md), and [Windows console notes](docs/lessons/windows-console.md).
 
 ---

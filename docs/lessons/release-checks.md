@@ -2,25 +2,41 @@
 
 ## 打包
 
-从仓库根目录运行。准备 Nim 2.4.2 和 Python 3.11 或更新版本。Linux 与 Windows 目标还需要 Zig。macOS 目标在有 Xcode 命令行工具的 Mac 上构建，并使用目标架构的 OpenSSL 3 静态库和对应许可证。
+从仓库根目录运行。默认只构建 x64 发布包；ARM64 包单独构建，通常只用于 UTM 虚拟机验证。准备 Nim 2.4.2 和 Python 3.11 或更新版本。Linux 与 Windows 目标还需要 Zig。macOS 目标在有 Xcode 命令行工具的 Mac 上构建，并使用 x86_64 的 OpenSSL 3 静态库和对应许可证。
 
 ```sh
-python3 scripts/package_unix.py linux --arch x64
-python3 scripts/package_unix.py linux --arch arm64
+python3 scripts/package_unix.py linux
 python3 scripts/package_windows.py
 ```
 
-macOS 两种架构使用同一脚本。以下目录示例指向从 OpenSSL 源码构建出的 ARM64 静态库。
+macOS 使用同一脚本，并传入 x86_64 的 OpenSSL 静态库：
 
 ```sh
-python3 scripts/package_unix.py macos --arch arm64 \
+python3 scripts/package_unix.py macos \
+  --openssl-lib-dir /path/to/x64/openssl \
+  --openssl-license /path/to/x64/openssl/LICENSE.txt
+```
+
+从同一份 OpenSSL 3 源码配置 `darwin64-x86_64-cc`，使用 `MACOSX_DEPLOYMENT_TARGET=11.0`、`no-shared no-module no-tests`，再运行 `make build_libs`。
+
+### ARM64（仅 UTM 验证）
+
+日常打包不需要 ARM64。仅在需要进入 UTM 虚拟机验证时构建 Linux 或 Windows 版本：
+
+```sh
+python3 scripts/package_arm64.py linux
+python3 scripts/package_arm64.py windows
+```
+
+macOS ARM64 需要 arm64 的 OpenSSL 静态库，配置方式为 `darwin64-arm64-cc`：
+
+```sh
+python3 scripts/package_arm64.py macos \
   --openssl-lib-dir /path/to/arm64/openssl \
   --openssl-license /path/to/arm64/openssl/LICENSE.txt
 ```
 
-Intel 版本使用 `--arch x64` 和 x86_64 的库。从同一份 OpenSSL 3 源码分别在独立目录配置 `darwin64-arm64-cc` 和 `darwin64-x86_64-cc`，使用 `MACOSX_DEPLOYMENT_TARGET=11.0`、`no-shared no-module no-tests`，再运行 `make build_libs`。
-
-两种脚本在 `dist/<平台>` 下输出归档和可直接运行的架构目录。归档成员、二进制格式和架构核对后，从 `dist` 生成校验表。
+打包脚本在 `dist/<平台>` 下输出归档和可直接运行的架构目录。归档成员、二进制格式和架构核对后，从 `dist` 生成校验表。
 
 ```sh
 cd dist

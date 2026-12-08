@@ -117,7 +117,8 @@ def package_target(arch, nim, zig, work, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arch", choices=["all", *TARGETS], default="all")
+    parser.add_argument("--arch", choices=["all", *TARGETS], default="x64",
+                        help="target architecture (default: x64; use arm64 only for UTM verification)")
     args = parser.parse_args()
     nim, zig = shutil.which("nim"), shutil.which("zig")
     if not nim or not zig:
