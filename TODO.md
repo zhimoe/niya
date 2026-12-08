@@ -38,7 +38,7 @@
 | macOS ARM64 · Nim 2.4.2 | `nimble test` 通过 111 个用例，七组独立回归（HTTP/SSE、PTY 滚动、PTY 回退、ACP、子 Agent、进阶子 Agent、Goal/hooks）通过。ARM64 与 x64 发行版启动、ACP 与 HTTP/SSE 通过，x64 通过 Rosetta 运行。 |
 | Ubuntu 24.04 ARM64 容器 · Nim 2.4.2 | 使用真实 bubblewrap 的 `nimble test` 通过 98 个用例，SDK 示例通过。Linux ARM64 和 x64 发行二进制均通过 PTY、rewind、进阶子 Agent、ACP、HTTP/SSE、Goal/hooks 回归。 |
 | Windows x64 / ARM64 | 两包的 PE 位宽、机器类型、OpenSSL DLL 与证书包已检查。x64 在 Wine 11.0 下通过启动、帮助、无效沙箱参数拒绝及本地模拟模型往返。Windows ARM64 运行和两种架构的原生控制台仍待复测。 |
-| GitHub Actions · `f0ea2c2` | Linux x64 与 Windows x64 的 Nim 套件失败。 [失败详情](docs/lessons/package-validation.md#推送后的源码-ci) · [CI 记录](https://github.com/zhimoe/ni-agent/actions/runs/46821380413) |
+| GitHub Actions · `f0ea2c2` | Linux x64 与 Windows x64 的 Nim 套件失败。 [失败详情](docs/lessons/package-validation.md#推送后的源码-ci) · [CI 记录](https://github.com/zhimoe/niya/actions/runs/46821380413) |
 | 真实编辑器 · `e8e7f83` | 已有 Zed 1.30.2 对话、流式更新、权限批准实测。Neovim 与真实编辑器中的取消、恢复需要补测。 [ACP 验收](docs/lessons/acp-acceptance.md) |
 
 ## P0 · 正确性与发布门槛

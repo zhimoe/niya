@@ -1,4 +1,4 @@
-# Niya Agent
+# Niya
 
 **A fast, single-binary coding agent written in Nim — with zero external Nimble dependencies, OS-level sandboxing, crash-safe file rewind, and full [Pi](https://github.com/earendil-works/pi) configuration & session compatibility.**
 
