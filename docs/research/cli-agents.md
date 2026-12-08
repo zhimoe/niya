@@ -1,6 +1,6 @@
 # CLI Agent 能力对比
 
-2026-11-26 的调研基线为 Pi 1.6.0、Codex CLI 0.172.0、Claude Code 2.1.316。本机核对了 CLI 帮助和 Pi 协议交互，其余产品行为来自当时的官方文档。OpenCode 和 Gemini CLI 用于补充实现对照。Ni 的合并后状态见 [main 状态与能力缺口](../../TODO.md)。
+2026-11-26 的调研基线为 Pi 1.6.0、Codex CLI 0.172.0、Claude Code 2.1.316。本机核对了 CLI 帮助和 Pi 协议交互，其余产品行为来自当时的官方文档。OpenCode 和 Gemini CLI 用于补充实现对照。Niya 的合并后状态见 [main 状态与能力缺口](../../TODO.md)。
 
 ## 编程、终端与长任务
 

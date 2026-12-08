@@ -1,38 +1,38 @@
-# End-to-end blackbox CLI tests against the compiled `./ni` binary using a real local HTTP SSE LLM + Streamable HTTP MCP server.
+# End-to-end blackbox CLI tests against the compiled `./niya` binary using a real local HTTP SSE LLM + Streamable HTTP MCP server.
 
 import std/[json, os, osproc, streams, strutils, unittest]
-import ../src/ni/[release_info, session, types]
+import ../src/niya/[release_info, session, types]
 
 suite "End-to-End CLI Binary + Live Local HTTP SSE Provider + Live Streamable HTTP MCP":
   test "Subagents run in parallel with read-only tools and stop when the parent ends":
     let pythonExe = findExe("python3")
-    let niBin = getCurrentDir() / addFileExt("ni", ExeExt)
-    if pythonExe.len == 0 or not fileExists(niBin):
-      echo "  (Skipping subagent E2E test: requires python3 and compiled ./ni)"
+    let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)
+    if pythonExe.len == 0 or not fileExists(niyaBin):
+      echo "  (Skipping subagent E2E test: requires python3 and compiled ./niya)"
     else:
       let fixture = getCurrentDir() / "tests" / "check_subagents.py"
-      let (output, status) = execCmdEx(quoteShellCommand([pythonExe, fixture, niBin]))
+      let (output, status) = execCmdEx(quoteShellCommand([pythonExe, fixture, niyaBin]))
       if status != 0: echo output
       check status == 0
 
   test "HTTP MCP OAuth discovery, PKCE login, credential refresh and connection management":
     let pythonExe = findExe("python3")
-    let niBin = getCurrentDir() / addFileExt("ni", ExeExt)
-    if pythonExe.len == 0 or not fileExists(niBin):
-      echo "  (Skipping MCP OAuth E2E test: requires python3 and compiled ./ni)"
+    let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)
+    if pythonExe.len == 0 or not fileExists(niyaBin):
+      echo "  (Skipping MCP OAuth E2E test: requires python3 and compiled ./niya)"
     else:
       let fixture = getCurrentDir() / "tests" / "mock_mcp_oauth.py"
-      let (output, status) = execCmdEx(quoteShellCommand([pythonExe, fixture, niBin]))
+      let (output, status) = execCmdEx(quoteShellCommand([pythonExe, fixture, niyaBin]))
       if status != 0: echo output
       check status == 0
 
   test "CLI auth, MCP, model turns, session persistence, JSONL, and exit codes":
     let pythonExe = findExe("python3")
-    let niBin = getCurrentDir() / addFileExt("ni", ExeExt)
-    if pythonExe.len == 0 or not fileExists(niBin):
-      echo "  (Skipping blackbox HTTP E2E test: requires python3 and compiled ./ni)"
+    let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)
+    if pythonExe.len == 0 or not fileExists(niyaBin):
+      echo "  (Skipping blackbox HTTP E2E test: requires python3 and compiled ./niya)"
     else:
-      let root = getTempDir() / ("ni_e2e_" & $nowUnixMs())
+      let root = getTempDir() / ("niya_e2e_" & $nowUnixMs())
       let agentDir = root / "agent"
       let ws = root / "ws"
       createDir(agentDir)
@@ -164,18 +164,18 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       # limits; loop detection would stop it first.
       writeFile(agentDir / "settings.json", """{"loopDetection":{"enabled":false}}""")
 
-      # 1. Test `ni auth login` & `ni auth check`
-      let (_, loginCode) = execCmdEx(quoteShell(niBin) & " auth login mocklocal --api-key test-key-99 --agent-dir " & quoteShell(agentDir))
+      # 1. Test `niya auth login` & `niya auth check`
+      let (_, loginCode) = execCmdEx(quoteShell(niyaBin) & " auth login mocklocal --api-key test-key-99 --agent-dir " & quoteShell(agentDir))
       check loginCode == 0
-      let (chkOut, chkCode) = execCmdEx(quoteShell(niBin) & " auth check --provider mocklocal --json --agent-dir " & quoteShell(agentDir))
+      let (chkOut, chkCode) = execCmdEx(quoteShell(niyaBin) & " auth check --provider mocklocal --json --agent-dir " & quoteShell(agentDir))
       check chkCode == 0
       check parseJson(chkOut.strip())["status"].getStr() == "ready"
 
-      # 2. Test `ni mcp add --url` & `ni mcp list --json` against live Streamable HTTP SSE MCP server
+      # 2. Test `niya mcp add --url` & `niya mcp list --json` against live Streamable HTTP SSE MCP server
       let mcpUrl = "http://127.0.0.1:" & port & "/mcp"
-      let (_, addCode) = execCmdEx(quoteShell(niBin) & " mcp add remote-http --exposure direct --url " & quoteShell(mcpUrl) & " --agent-dir " & quoteShell(agentDir))
+      let (_, addCode) = execCmdEx(quoteShell(niyaBin) & " mcp add remote-http --exposure direct --url " & quoteShell(mcpUrl) & " --agent-dir " & quoteShell(agentDir))
       check addCode == 0
-      let (mcpOut, mcpCode) = execCmdEx(quoteShell(niBin) & " mcp list --json --agent-dir " & quoteShell(agentDir))
+      let (mcpOut, mcpCode) = execCmdEx(quoteShell(niyaBin) & " mcp list --json --agent-dir " & quoteShell(agentDir))
       check mcpCode == 0
       let mcpJson = parseJson(mcpOut.strip())
       check mcpJson["servers"][0]["state"].getStr() == "connected"
@@ -184,9 +184,9 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       proc execInWorkspace(command: string): tuple[output: string, exitCode: int] =
         execCmdEx(command, workingDir = ws)
 
-      # 3. Test `ni --print` over real AsyncHttpClient SSE + `read` tool execution in workspace
+      # 3. Test `niya --print` over real AsyncHttpClient SSE + `read` tool execution in workspace
       let (pOut, pCode) = execInWorkspace(
-        quoteShell(niBin) &
+        quoteShell(niyaBin) &
         " -p --model mocklocal/local-coder --agent-dir " & quoteShell(agentDir) &
         " \"Read note.txt and report its content\""
       )
@@ -194,7 +194,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       check "NIM_SECRET_NUMBER=777" in pOut
       check "untrusted-data" in pOut
       let (disabledOut, disabledCode) = execInWorkspace(
-        quoteShell(niBin) &
+        quoteShell(niyaBin) &
         " -p --no-tools --no-session --model mocklocal/local-coder --agent-dir " & quoteShell(agentDir) &
         " \"Inspect note.txt\""
       )
@@ -202,9 +202,9 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       check "Tool 'read' is not enabled" in disabledOut
       check "NIM_SECRET_NUMBER=777" notin disabledOut
 
-      # 4. Test `ni --mode json` structured JSONL event stream
+      # 4. Test `niya --mode json` structured JSONL event stream
       let (jOut, jCode) = execInWorkspace(
-        quoteShell(niBin) &
+        quoteShell(niyaBin) &
         " --mode json --no-session --model mocklocal/local-coder --agent-dir " & quoteShell(agentDir) &
         " \"Inspect note.txt\""
       )
@@ -217,11 +217,11 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       check ephemeralHeader["cwd"] == %expandFilename(ws)
 
       let sessions = root / "sessions"
-      let cli = quoteShellCommand([niBin, "--no-mcp",
+      let cli = quoteShellCommand([niyaBin, "--no-mcp",
         "--model", "mocklocal/local-coder", "--agent-dir", agentDir, "--session-dir", sessions])
-      let (versionOut, versionCode) = execCmdEx(quoteShellCommand([niBin, "--version"]))
+      let (versionOut, versionCode) = execCmdEx(quoteShellCommand([niyaBin, "--version"]))
       check versionCode == 0
-      check versionOut.strip() == "ni " & NiVersion
+      check versionOut.strip() == "niya " & NiyaVersion
       for (invalid, expected) in [
         (@["--mode", "invalid"], "--mode expects text, json, or rpc"),
         (@["--security", "invalid"], "--security expects strict, balanced, or permissive"),
@@ -294,7 +294,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       check verifiedCode == 0
       check "History was loaded" in verifiedOut
 
-      let owner = startProcess(niBin, workingDir = ws, args = @["--mode", "rpc", "--session-id", "parallel-session",
+      let owner = startProcess(niyaBin, workingDir = ws, args = @["--mode", "rpc", "--session-id", "parallel-session",
         "--no-mcp", "--model", "mocklocal/local-coder", "--agent-dir", agentDir, "--session-dir", sessions],
         options = {poStdErrToStdOut})
       defer:

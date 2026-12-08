@@ -140,7 +140,7 @@ def apply_repaints(screen, output):
             screen.update(shifted)
 
 
-with tempfile.TemporaryDirectory(prefix="ni-scroll-") as tmp, \
+with tempfile.TemporaryDirectory(prefix="niya-scroll-") as tmp, \
         http.server.ThreadingHTTPServer(("127.0.0.1", 0), ModelServer) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     root = Path(tmp)
@@ -172,7 +172,7 @@ with tempfile.TemporaryDirectory(prefix="ni-scroll-") as tmp, \
         (workspace / "tracked.txt").write_text("base\n")
         (workspace / ".gitignore").write_text("ignored.txt\nallow-shell-finish\n")
         git_run("add", ".")
-        git_run("-c", "user.name=Ni Test", "-c", "user.email=ni@example.invalid",
+        git_run("-c", "user.name=Niya Test", "-c", "user.email=niya@example.invalid",
                 "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + os.devnull,
                 "commit", "-qm", "Initial commit")
         (workspace / "tracked.txt").write_text("staged-content\n")
@@ -183,7 +183,7 @@ with tempfile.TemporaryDirectory(prefix="ni-scroll-") as tmp, \
 
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 80, 0, 0))
-    env = {**os.environ, "TERM": "xterm-256color", "NO_COLOR": "1", "NI_PROGRAM_STATUS": "0"}
+    env = {**os.environ, "TERM": "xterm-256color", "NO_COLOR": "1", "NIYA_PROGRAM_STATUS": "0"}
     env.pop("REX_BLOCK", None)
     env.pop("HTTPS_PROXY", None)
     env.pop("HTTP_PROXY", None)
@@ -451,18 +451,18 @@ with tempfile.TemporaryDirectory(prefix="ni-scroll-") as tmp, \
                 os.write(master, unicode_prompt.encode() + b"\r")
                 output = read_repaints(master, marker=b"Ask anything")
             else:
-                shown = read_until(master, b"ni> ")
+                shown = read_until(master, b"niya> ")
                 os.write(master, b"/search History line 011\r")
-                search_output = read_until(master, b"ni> ")
+                search_output = read_until(master, b"niya> ")
                 assert b"Conversation match" in search_output and b"History line 010" in search_output
                 os.write(master, b"!echo public-fallback\r")
-                shell_output = read_until(master, b"ni> ")
+                shell_output = read_until(master, b"niya> ")
                 assert b"  public-fallback" in shell_output
                 os.write(master, b"!!echo private-fallback\r")
-                shell_output = read_until(master, b"ni> ")
+                shell_output = read_until(master, b"niya> ")
                 assert b"  private-fallback" in shell_output
                 os.write(master, unicode_prompt.encode() + b"\r")
-                output = read_until(master, b"ni> ")
+                output = read_until(master, b"niya> ")
                 assert b"\x1b[" not in shown + output
             assert ("echo:" + unicode_prompt).encode() in output
             request = json.dumps(model_requests[-1])

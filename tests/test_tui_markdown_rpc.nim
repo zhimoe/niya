@@ -1,7 +1,7 @@
 # Comprehensive unit & E2E tests for TUI width/wrapping, InputEditor, Markdown/Syntax renderer, Gemini SSE, Prompt Templates, Fuzzy Edit, Session Tree/Export, and `--mode rpc`.
 
 import std/[json, options, os, osproc, sequtils, streams, strutils, tables, unittest]
-import ../src/ni/[amber_theme, types, config, trust, provider, tools, skills, mcp, session, agent, terminal_io, keybindings, editor, markdown, viewport, tui, session_ops, rewind, workspace_diff, prompt]
+import ../src/niya/[amber_theme, types, config, trust, provider, tools, skills, mcp, session, agent, terminal_io, keybindings, editor, markdown, viewport, tui, session_ops, rewind, workspace_diff, prompt]
 
 proc readRpcOutput(stream: Stream): string =
   ## Windows pipes can return a short read between two JSONL responses.
@@ -28,8 +28,8 @@ suite "TUI Layout, Multi-line Input Editor, and Terminal Markdown Renderer":
 
     check visibleWidth("hello") == 5
     check visibleWidth("你好世界") == 8
-    check visibleWidth("ni输入框") == 8
-    check visibleWidth(styleBold(styleCyan("你好 ni"))) == 7
+    check visibleWidth("niya输入框") == 10
+    check visibleWidth(styleBold(styleCyan("你好 niya"))) == 9
     check visibleWidth(styleHyperlink("https://example.com", "文档链接")) == 8
     let clippedLink = truncateVisible(styleHyperlink("https://example.com", "文档链接"), 5)
     check clippedLink.endsWith("\x1b]8;;\x07…")
@@ -46,14 +46,14 @@ suite "TUI Layout, Multi-line Input Editor, and Terminal Markdown Renderer":
     setColorsEnabled(true)
     defer: setColorsEnabled(prevColors)
 
-    let root = getTempDir() / ("ni_ed_" & $nowUnixMs())
+    let root = getTempDir() / ("niya_ed_" & $nowUnixMs())
     let ws = root / "ws"
     createDir(ws / "src")
     writeFile(ws / "src" / "main.nim", "echo 1\n")
     writeFile(ws / "README.md", "# Demo\n")
     defer: removeDir(root)
 
-    let histFile = root / "ni_history.jsonl"
+    let histFile = root / "niya_history.jsonl"
     let cmds = @[
       SlashCommandDef(name: "model", argumentHint: "[provider/model]", description: "Switch model", source: "builtin"),
       SlashCommandDef(name: "mcp", description: "Inspect MCP", source: "builtin"),
@@ -212,7 +212,7 @@ suite "TUI Layout, Multi-line Input Editor, and Terminal Markdown Renderer":
       check visibleWidth(line) <= 22
 
   test "Follow-up reads the Pi shortcut and supports disabling it":
-    let root = getTempDir() / ("ni_keys_" & $nowUnixMs())
+    let root = getTempDir() / ("niya_keys_" & $nowUnixMs())
     createDir(root)
     defer: removeDir(root)
     let path = root / "keybindings.json"
@@ -523,7 +523,7 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
     check frame.len == 16
     let tail = stripAnsi(frame[^1])
     check "local-model" in tail
-    check "ni" in tail
+    check "niya" in tail
     check stripAnsi(frame[^3]).strip() == "draft prompt"
     for row in frame[^4 .. ^2]:
       check row.startsWith("\x1b[" & fg(AmberToken.text) & ";" & bg(AmberToken.surface) & "m")
@@ -611,18 +611,18 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
     test "PTY repaint preserves history, streaming and terminal input fallbacks":
       let pythonExe = findExe("python3")
       let root = getCurrentDir()
-      let niBin = root / addFileExt("ni", ExeExt)
-      if pythonExe.len == 0 or not fileExists(niBin):
-        echo "  (Skipping TUI scroll test: requires python3 and compiled ./ni)"
+      let niyaBin = root / addFileExt("niya", ExeExt)
+      if pythonExe.len == 0 or not fileExists(niyaBin):
+        echo "  (Skipping TUI scroll test: requires python3 and compiled ./niya)"
       else:
         let script = root / "tests" / "check_tui_scroll.py"
-        let (output, status) = execCmdEx(quoteShellCommand([pythonExe, script, niBin]))
+        let (output, status) = execCmdEx(quoteShellCommand([pythonExe, script, niyaBin]))
         if status != 0: echo output
         check status == 0
 
 suite "Native Gemini Streaming Provider, Prompt Templates, Fuzzy Edit, and RPC":
   test "Google Gemini (:streamGenerateContent?alt=sse) SSE streaming and thoughtSignature replay":
-    let tmp = getTempDir() / ("ni_gem_" & $nowUnixMs())
+    let tmp = getTempDir() / ("niya_gem_" & $nowUnixMs())
     createDir(tmp / "ws")
     defer: removeDir(tmp)
 
@@ -681,7 +681,7 @@ suite "Native Gemini Streaming Provider, Prompt Templates, Fuzzy Edit, and RPC":
     check replayedModelParts[1]["thoughtSignature"].getStr() == validB64Sig
 
   test "Prompt templates ($1, $@, ${2:-default}, ${@:2}), fuzzy edit fallback, and session tree + HTML/MD export":
-    let root = getTempDir() / ("ni_tpl_" & $nowUnixMs())
+    let root = getTempDir() / ("niya_tpl_" & $nowUnixMs())
     let ws = root / "ws"
     let agentDir = root / "agent"
     createDir(ws / ".pi" / "prompts")
@@ -744,13 +744,13 @@ All args: $@""")
     check "Branched second answer" in readFile(htmlPath)
     check "Branched second answer" in readFile(mdPath)
 
-  test "Headless `ni --mode rpc` E2E over stdin/stdout JSONL":
+  test "Headless `niya --mode rpc` E2E over stdin/stdout JSONL":
     let pythonExe = findExe("python3")
-    let niBin = getCurrentDir() / addFileExt("ni", ExeExt)
-    if pythonExe.len == 0 or not fileExists(niBin):
-      echo "  (Skipping RPC E2E test: requires python3 and compiled ./ni)"
+    let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)
+    if pythonExe.len == 0 or not fileExists(niyaBin):
+      echo "  (Skipping RPC E2E test: requires python3 and compiled ./niya)"
     else:
-      let root = getTempDir() / ("ni_rpc_" & $nowUnixMs())
+      let root = getTempDir() / ("niya_rpc_" & $nowUnixMs())
       let agentDir = root / "agent"
       let ws = root / "ws"
       createDir(agentDir / "prompts")
@@ -821,7 +821,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       }""")
 
       let rpcProc = startProcess(
-        niBin,
+        niyaBin,
         workingDir = ws,
         args = @["--mode", "rpc", "--no-mcp", "--model", "rpcmock/rpc-model", "--agent-dir", agentDir],
         options = {poUsePath}
@@ -888,7 +888,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       check "\"type\":\"agent_settled\"" in rpcOut
 
       let liveRpc = startProcess(
-        niBin,
+        niyaBin,
         workingDir = ws,
         args = @["--mode", "rpc", "--no-session", "--no-mcp", "--model", "rpcmock/rpc-model", "--agent-dir", agentDir],
         options = {poUsePath}
@@ -938,7 +938,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       check responses["abort"]["success"].getBool()
       check endedAt >= 0 and abortAt > endedAt
 
-      let bashRpc = startProcess(niBin, workingDir = ws, args = @["--mode", "rpc", "--no-session",
+      let bashRpc = startProcess(niyaBin, workingDir = ws, args = @["--mode", "rpc", "--no-session",
         "--no-mcp", "--agent-dir", agentDir], options = {poUsePath})
       defer: bashRpc.close()
       bashRpc.inputStream.writeLine($(%*{"id": "shell", "type": "bash", "command": "printf '\\360'; sleep 15"}))
@@ -960,9 +960,9 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       check sawValidDelta and sawCancelled
 
   test "RPC reads Pi session branches, labels, and append-order cursors":
-    let niBin = getCurrentDir() / addFileExt("ni", ExeExt)
-    require fileExists(niBin)
-    let root = getTempDir() / ("ni_rpc_history_" & $nowUnixMs())
+    let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)
+    require fileExists(niyaBin)
+    let root = getTempDir() / ("niya_rpc_history_" & $nowUnixMs())
     createDir(root / "agent")
     defer: removeDir(root)
 
@@ -977,7 +977,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
 {"type":"label","id":"cleared","parentId":"temporary","timestamp":"2026-01-01T00:00:05.000Z","targetId":"first"}
 {"type":"session_info","id":"orphan","parentId":"missing","timestamp":"2026-01-01T00:00:06.000Z","name":"Imported"}
 """)
-    let rpc = startProcess(niBin, workingDir = root, args = @[
+    let rpc = startProcess(niyaBin, workingDir = root, args = @[
       "--mode", "rpc", "--no-mcp", "--session", sessionFile, "--agent-dir", root / "agent"
     ], options = {poUsePath})
     defer: rpc.close()
@@ -1027,9 +1027,9 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     check children[1]["entry"] == all["entries"][1]
 
   test "RPC session stats count saved branches and report post-compaction context availability":
-    let niBin = getCurrentDir() / addFileExt("ni", ExeExt)
-    require fileExists(niBin)
-    let root = getTempDir() / ("ni_rpc_stats_" & $nowUnixMs())
+    let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)
+    require fileExists(niyaBin)
+    let root = getTempDir() / ("niya_rpc_stats_" & $nowUnixMs())
     createDir(root)
     defer: removeDir(root)
     let sess = newSessionManager(root, root / "sessions")
@@ -1046,7 +1046,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       usage: Usage(inputTokens: 8, outputTokens: 2, totalTokens: 10)))
 
     proc getStats(): JsonNode =
-      let rpc = startProcess(niBin, workingDir = root, args = @[
+      let rpc = startProcess(niyaBin, workingDir = root, args = @[
         "--mode", "rpc", "--no-mcp", "--no-session", "--session", sess.filePath, "--agent-dir", root / "agent"
       ], options = {poUsePath})
       defer: rpc.close()
@@ -1098,7 +1098,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     check "Second prompt" in stripAnsi(page[0]) or "First prompt" in stripAnsi(page[0])
 
   test "SessionManager caches buildActiveContext and invalidates on append or branchTo":
-    let root = getTempDir() / ("ni_ctx_cache_" & $nowUnixMs())
+    let root = getTempDir() / ("niya_ctx_cache_" & $nowUnixMs())
     createDir(root)
     defer: removeDir(root)
     let sm = newSessionManager(root, root / "sessions", persist = true)
@@ -1116,7 +1116,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     check c4.messages.len == 1
 
   test "summarizeSessionFile streams large logs and refreshes cache on append":
-    let root = getTempDir() / ("ni_sum_stream_" & $nowUnixMs())
+    let root = getTempDir() / ("niya_sum_stream_" & $nowUnixMs())
     createDir(root)
     defer: removeDir(root)
     let sm = newSessionManager(root, root / "sessions", persist = true)
@@ -1136,7 +1136,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     check s2.get.messageCount == 2
 
   test "SessionOps unifies model, thinking, session, goal, and rewind operations":
-    let root = getTempDir() / ("ni_sess_ops_" & $nowUnixMs())
+    let root = getTempDir() / ("niya_sess_ops_" & $nowUnixMs())
     createDir(root)
     defer: removeDir(root)
     let agentDir = root / "agent"
@@ -1226,7 +1226,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
 
     # Editor @file indexing must survive circular directory symlinks
     when not defined(windows):
-      let symRoot = getTempDir() / ("ni_sym_loop_" & $nowUnixMs())
+      let symRoot = getTempDir() / ("niya_sym_loop_" & $nowUnixMs())
       createDir(symRoot / "sub")
       writeFile(symRoot / "sub" / "hello.txt", "hi")
       createSymlink(symRoot, symRoot / "sub" / "loop")
@@ -1297,12 +1297,12 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     check "Use grep instead of shell grep/rg" in sysPrompt
     check "read whole files or generous line ranges" in sysPrompt
 
-    let cwd = "/Users/zhimoe/code/ni-agent"
-    check stripLeadingCwdCd("cd /Users/zhimoe/code/ni-agent && git status", cwd) == "git status"
-    check stripLeadingCwdCd("cd \"/Users/zhimoe/code/ni-agent/\" && git log -5", cwd) == "git log -5"
-    check stripLeadingCwdCd("cd '/Users/zhimoe/code/ni-agent'; ls -la", cwd) == "ls -la"
+    let cwd = "/Users/zhimoe/code/niya-agent"
+    check stripLeadingCwdCd("cd /Users/zhimoe/code/niya-agent && git status", cwd) == "git status"
+    check stripLeadingCwdCd("cd \"/Users/zhimoe/code/niya-agent/\" && git log -5", cwd) == "git log -5"
+    check stripLeadingCwdCd("cd '/Users/zhimoe/code/niya-agent'; ls -la", cwd) == "ls -la"
     check stripLeadingCwdCd("cd /Users/zhimoe/other && ls", cwd) == "cd /Users/zhimoe/other && ls"
-    check summarizeToolArgs("bash", %*{"command": "cd /Users/zhimoe/code/ni-agent && git log --oneline -5"}, cwd) ==
+    check summarizeToolArgs("bash", %*{"command": "cd /Users/zhimoe/code/niya-agent && git log --oneline -5"}, cwd) ==
       "git log --oneline -5"
 
     check summarizeToolArgs("bash", %*{"command": "printf 'one\ntwo'"}, cwd) == "printf 'one\ntwo'"

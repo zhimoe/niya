@@ -1,7 +1,7 @@
 """End-to-end checks for profiles, structured reports, background delivery, and worktrees.
 
 Usage:
-    python3 tests/check_subagent_advanced.py ./ni
+    python3 tests/check_subagent_advanced.py ./niya
 """
 
 import http.server
@@ -46,7 +46,7 @@ def unwrap_untrusted(text):
 
 class Provider(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "NiAdvancedFixture"
+    server_version = "NiyaAdvancedFixture"
 
     def log_message(self, *_):
         pass
@@ -136,7 +136,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
                 assert results[-1].startswith('<untrusted-data source="tool:wait_agent">'), results[-1]
                 job = json.loads(unwrap_untrusted(results[-1]))["agents"][0]
                 assert job["status"] == "completed", job
-                assert job["worktree"]["branch"].startswith("ni/"), job
+                assert job["worktree"]["branch"].startswith("niya/"), job
                 assert job["worktree"]["changed"], job
                 worktree = Path(job["worktree"]["path"])
                 assert (worktree / "worktree.txt").read_text() == "worktree wrote\n", job
@@ -191,7 +191,7 @@ def rpc_read_until(lines, marker, timeout=20):
 
 def main():
     binary = sys.argv[1]
-    with tempfile.TemporaryDirectory(prefix="ni-subagent-advanced-") as tmp, \
+    with tempfile.TemporaryDirectory(prefix="niya-subagent-advanced-") as tmp, \
             Server(("127.0.0.1", 0), Provider) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         root = Path(tmp)
@@ -211,7 +211,7 @@ def main():
             subprocess.run([git, "init", "-q"], cwd=workspace, check=True)
             (workspace / "base.txt").write_text("base\n")
             subprocess.run([git, "add", "."], cwd=workspace, check=True)
-            subprocess.run([git, "-c", "user.name=Ni Test", "-c", "user.email=ni@example.invalid",
+            subprocess.run([git, "-c", "user.name=Niya Test", "-c", "user.email=niya@example.invalid",
                             "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + os.devnull,
                             "commit", "-qm", "base"], cwd=workspace, check=True)
 

@@ -1,8 +1,4 @@
-<p align="center">
-  <img src="brand/web/logo-icon-dark.svg" alt="Ni Agent" width="96" height="96" />
-</p>
-
-# Ni Agent
+# Niya
 
 **A fast, single-binary coding agent written in Nim — with zero external Nimble dependencies, OS-level sandboxing, crash-safe file rewind, and full [Pi](https://github.com/earendil-works/pi) configuration & session compatibility.**
 
@@ -15,18 +11,18 @@
 
 ## Overview
 
-Ni is a multi-interface coding agent runtime built for terminal workflows, editor integrations, headless automation, and embedded Nim applications. It compiles to a single native executable using only the Nim standard library and system OpenSSL, reuses `~/.pi/agent` settings, credentials, models, skills, and Pi v3 JSONL sessions out of the box, and enforces strict security boundaries around tools, subprocesses, and untrusted tool output.
+Niya is a multi-interface coding agent runtime built for terminal workflows, editor integrations, headless automation, and embedded Nim applications. It compiles to a single native executable using only the Nim standard library and system OpenSSL, reuses `~/.pi/agent` settings, credentials, models, skills, and Pi v3 JSONL sessions out of the box, and enforces strict security boundaries around tools, subprocesses, and untrusted tool output.
 
 ### Runtime Interfaces
 
 | Mode | Invocation | Use Case |
 | --- | --- | --- |
-| **Interactive TUI** | `ni` / `ni --no-alt-screen` | Diff-buffered fullscreen terminal UI with streaming Markdown, diffs, `/search`, `/rewind`, and mouse copy |
-| **Headless CLI** | `ni -p "..."` / `ni --mode json` | One-shot scripting and structured Pi v3 JSONL event streams with deterministic exit codes |
-| **JSONL RPC** | `ni --mode rpc` | Bidirectional stdin/stdout control protocol with live steering, follow-ups, tree inspection, and rewind |
-| **Editor ACP** | `ni --acp` | Native [Agent Client Protocol](docs/lessons/acp-acceptance.md) v1/v2 server over stdio (tested with Zed) |
-| **HTTP + SSE API** | `ni serve --port 4096` | Authenticated local HTTP API with per-session worker threads, SSE replay (`Last-Event-ID`), and interactive approval dialogs |
-| **Nim SDK** | `import ni/sdk` | In-process [embedding API](docs/architecture/sdk.md) driving the full runtime without a TTY |
+| **Interactive TUI** | `niya` / `niya --no-alt-screen` | Diff-buffered fullscreen terminal UI with streaming Markdown, diffs, `/search`, `/rewind`, and mouse copy |
+| **Headless CLI** | `niya -p "..."` / `niya --mode json` | One-shot scripting and structured Pi v3 JSONL event streams with deterministic exit codes |
+| **JSONL RPC** | `niya --mode rpc` | Bidirectional stdin/stdout control protocol with live steering, follow-ups, tree inspection, and rewind |
+| **Editor ACP** | `niya --acp` | Native [Agent Client Protocol](docs/lessons/acp-acceptance.md) v1/v2 server over stdio (tested with Zed) |
+| **HTTP + SSE API** | `niya serve --port 4096` | Authenticated local HTTP API with per-session worker threads, SSE replay (`Last-Event-ID`), and interactive approval dialogs |
+| **Nim SDK** | `import niya/sdk` | In-process [embedding API](docs/architecture/sdk.md) driving the full runtime without a TTY |
 
 ---
 
@@ -37,35 +33,35 @@ Ni is a multi-interface coding agent runtime built for terminal workflows, edito
 Requires **Nim 2.4.0+** (tested on **Nim 2.4.2**, using `--mm:yrc` for thread-safe cycle collection) and OpenSSL 3.
 
 ```sh
-nim c -d:release -o:ni src/ni.nim
-./ni
+nim c -d:release -o:niya src/niya.nim
+./niya
 ```
 
 ### Configure Credentials & Run
 
-Ni reads configuration from `~/.pi/agent` by default (`%USERPROFILE%\.pi\agent` on Windows). Pass `--agent-dir <path>` to isolate configuration.
+Niya reads configuration from `~/.pi/agent` by default (`%USERPROFILE%\.pi\agent` on Windows). Pass `--agent-dir <path>` to isolate configuration.
 
 ```sh
 # Store a provider API key atomically with 0600 permissions (or use /login inside the TUI)
-./ni auth login anthropic
+./niya auth login anthropic
 
 # Interactive session with explicit model & reasoning effort
-./ni -m anthropic/claude-sonnet-4-6:high
+./niya -m anthropic/claude-sonnet-4-6:high
 
 # One-shot prompt referencing a workspace file, or validated JSON output with cost/time budgets
-./ni -p "Summarize @src/ni/agent.nim"
-./ni -p "Return repo stats" --output-schema schema.json --output-file out.json --max-cost 0.50 --timeout 120
+./niya -p "Summarize @src/niya/agent.nim"
+./niya -p "Return repo stats" --output-schema schema.json --output-file out.json --max-cost 0.50 --timeout 120
 
 # Environment diagnostics & shell autocompletion
-./ni doctor
-./ni completions zsh > ~/.zsh/completions/_ni
+./niya doctor
+./niya completions zsh > ~/.zsh/completions/_niya
 
 # Structured JSONL stream or bidirectional RPC
-./ni --mode json "List files in src/"
-./ni --mode rpc
+./niya --mode json "List files in src/"
+./niya --mode rpc
 
 # Cap agent turns per run (default: 64)
-./ni --max-turns 24 -p "Fix failing unit tests"
+./niya --max-turns 24 -p "Fix failing unit tests"
 ```
 
 ### Binary Packages
@@ -74,11 +70,13 @@ Prebuilt archives are emitted to `dist/<platform>/<arch>` (`arm64` or `x64`):
 
 | Platform | Archive | Runtime Requirements |
 | --- | --- | --- |
-| **macOS** | `ni-macos-<arch>.tar.gz` | macOS 11+. OpenSSL 3 is linked into `ni`; uses built-in Seatbelt (`sandbox-exec`) for sandboxing. |
-| **Linux** | `ni-linux-<arch>.tar.gz` | glibc 2.28+, OpenSSL 3, system CA certificates. Install `bubblewrap` (`bwrap`) for OS sandboxing. |
-| **Windows** | `ni-windows-<arch>.zip` | Keep bundled OpenSSL DLLs and `cacert.pem` beside `ni.exe`. Git for Windows provides Bash for shell tools. |
+| **macOS** | `niya-macos-<arch>.tar.gz` | macOS 11+. OpenSSL 3 is linked into `niya`; uses built-in Seatbelt (`sandbox-exec`) for sandboxing. |
+| **Linux** | `niya-linux-<arch>.tar.gz` | glibc 2.28+, OpenSSL 3, system CA certificates. Install `bubblewrap` (`bwrap`) for OS sandboxing. |
+| **Windows** | `niya-windows-<arch>.zip` | Keep bundled OpenSSL DLLs and `cacert.pem` beside `niya.exe`. Git for Windows provides Bash for shell tools. |
 
-Verify an extracted package with `./ni --version` (`.\ni.exe --version` in PowerShell). See the [packaging checklist](docs/lessons/release-checks.md#打包), [build validation record](docs/lessons/package-validation.md), and [Windows console notes](docs/lessons/windows-console.md).
+Default packaging builds x64 only. Build ARM64 archives with `scripts/package_arm64.py` when verifying in a UTM VM.
+
+Verify an extracted package with `./niya --version` (`.\niya.exe --version` in PowerShell). See the [packaging checklist](docs/lessons/release-checks.md#打包), [build validation record](docs/lessons/package-validation.md), and [Windows console notes](docs/lessons/windows-console.md).
 
 ---
 
@@ -100,21 +98,21 @@ Verify an extracted package with `./ni --version` (`.\ni.exe --version` in Power
 - **Plan Mode, Review, Collapsible Logs & Clipboard Images:** Use `/plan [task|approve|off]` to lock read-only tools while drafting and approving a plan before execution; `/review [base-ref]` for read-only diff review; `Ctrl+O` / `/expand` to toggle truncated tool outputs; and `Ctrl+V` / `/paste` to attach PNG screenshots from the OS clipboard.
 - **Optional Post-Edit LSP Diagnostics:** Enable `"lsp": {"enabled": true}` in `~/.pi/agent/settings.json` to lazily start configured/detected stdio language servers (`nimlangserver`, `typescript-language-server`, `pyright-langserver`, `gopls`, `rust-analyzer`) and feed post-edit compiler/type diagnostics back to the model.
 - **Local Commands & Copy:** `!cmd` runs a shell command and attaches its output to context; `!!cmd` runs locally only. Use `/diff`, `/search [query]`, `/copy`, or fullscreen mouse drag-to-copy.
-- **Program Status Protocol (OSC 7501):** Ni reports work, approvals, questions, and results via OSC 7501 so compatible terminals can surface pane status. Auto-enabled in direct Rex panes; set `NI_PROGRAM_STATUS=1` to enable in other compatible terminals or `NI_PROGRAM_STATUS=0` to disable it. [Protocol notes and integration test](docs/research/program-status.md)
+- **Program Status Protocol (OSC 7501):** Niya reports work, approvals, questions, and results via OSC 7501 so compatible terminals can surface pane status. Auto-enabled in direct Rex panes; set `NIYA_PROGRAM_STATUS=1` to enable in other compatible terminals or `NIYA_PROGRAM_STATUS=0` to disable it. [Protocol notes and integration test](docs/research/program-status.md)
 - **Herdr Integration:** Automatically registers live agent status (idle, working, waiting for decision) in [Herdr](https://herdr.dev/tui/docs/configuration/#custom-command-keybindings). Optional launch keybinding in `~/.config/herdr/config.toml`:
 
 ```toml
 [[keys.command]]
 key = "prefix+i"
 type = "pane"
-description = "Open Ni"
-command = "ni"
+description = "Open Niya"
+command = "niya"
 ```
 
 ### 3. Security Boundaries, OS Sandboxing & Transcript Safety
 
 - **Default `balanced` mode:** The file tools can create new files and edit clean tracked files in the current Git workspace or an isolated subagent worktree. They can also create files under system temp directories and keep editing files this session wrote while their versions match. Existing files with outside changes or in non-Git directories require confirmation. In the TUI, ACP and HTTP API, approvals can cover further edits to the same version chain or creation of new files in one output directory for the active session.
-- **Shell in `balanced` mode:** Model-run Shell commands use a read-only workspace and write build artifacts and logs to `NI_SCRATCH_DIR` and the redirected temp directory. Ni cleans up scratch when the session closes or switches. Commands requesting broader access require approval, as do commands on systems where the scratch sandbox is unavailable. Headless runs block requests that require approval.
+- **Shell in `balanced` mode:** Model-run Shell commands use a read-only workspace and write build artifacts and logs to `NIYA_SCRATCH_DIR` and the redirected temp directory. Niya cleans up scratch when the session closes or switches. Commands requesting broader access require approval, as do commands on systems where the scratch sandbox is unavailable. Headless runs block requests that require approval.
 - **Tool & Security Modes:** Limit tools via `--tools read,grep,find,ls` or `--no-tools`. Under `--security strict`, sensitive file reads (e.g., `auth.json`, `.env`, `~/.ssh/id_rsa`) require explicit approval even when OS sandboxing is off, and command risk classification normalizes quotes, escapes, and split flags. User-scoped `"permissions": {"allow": [...], "ask": [...], "deny": [...]}` rules support glob matching (`bash(git status*)`, `write(docs/**)`, `read(**/*.secret)`) with `deny > ask > allow` precedence.
 - **OS Process Sandbox (`--sandbox read-only` | `--sandbox workspace-write`):**
   - **macOS (Seatbelt):** Denies `$HOME` reads broadly and denies all network access; selectively permits the workspace, private scratch directory, and read-only toolchain paths while explicitly blocking `agentDir`, `.ssh`, `.aws`, `.kube`, `.gnupg`, `.netrc`, and `.git/hooks`/`config` writes.
@@ -138,14 +136,14 @@ command = "ni"
 - **Rewind & Recovery:** Every `write`/`edit` mutation records before/after snapshots beside the session (`<session>.jsonl.files/`). Interrupted multi-file rewinds preserve a recovery journal instead of half-moving the conversation branch.
 
 ```sh
-ni log                                  # inspect the session tree
-ni rewind <entry-id>                    # restore branch + tracked files
-ni rewind <entry-id> --dry-run          # preview restored/deleted files
-ni rewind <entry-id> --no-files         # move conversation branch only
-ni rewind <entry-id> --force            # overwrite user-modified files too
-ni rewind recover status|resume|rollback
-ni checkpoint export <session> <dir>    # portable session + redacted snapshots
-ni checkpoint import <dir>              # resume in another workspace/machine
+niya log                                  # inspect the session tree
+niya rewind <entry-id>                    # restore branch + tracked files
+niya rewind <entry-id> --dry-run          # preview restored/deleted files
+niya rewind <entry-id> --no-files         # move conversation branch only
+niya rewind <entry-id> --force            # overwrite user-modified files too
+niya rewind recover status|resume|rollback
+niya checkpoint export <session> <dir>    # portable session + redacted snapshots
+niya checkpoint import <dir>              # resume in another workspace/machine
 ```
 
 Inside the TUI, `/tree`, `/rewind`, `/fork`, `/resume`, and `/compact` expose the same branch engine.
@@ -169,14 +167,14 @@ You review; you never edit. Quote the lines you rely on.
 ```
 
 - **Goal Mode (`--goal "<condition>"` / `/goal`):** Runs a zero-tool verifier with recent tool/file evidence and workspace diffs before completing a run; failed checks feed structured feedback back into the loop until satisfied. Available in TUI, CLI, RPC, HTTP, ACP, and SDK. See [Goal mode](docs/architecture/goal-mode.md).
-- **Lifecycle Hooks:** Shell commands at `user_prompt`, `before_tool`, `after_tool`, and `stop` that receive JSON on stdin and `NI_HOOK_*` variables, execute under the active sandbox without inheriting API keys, and obey redaction/taint rules. Project hooks require user opt-in (`hooks.allowProject`). See [Hooks](docs/architecture/hooks.md).
-- **MCP (stdio & Streamable HTTP + OAuth):** Manage servers with `ni mcp list|add|remove|login|logout|reconnect|enable|disable` (and `/mcp` in the TUI). Supports OAuth discovery, dynamic client registration, per-tool enable/disable, deferred tool discovery (`tool_search`), and resource reads.
+- **Lifecycle Hooks:** Shell commands at `user_prompt`, `before_tool`, `after_tool`, and `stop` that receive JSON on stdin and `NIYA_HOOK_*` variables, execute under the active sandbox without inheriting API keys, and obey redaction/taint rules. Project hooks require user opt-in (`hooks.allowProject`). See [Hooks](docs/architecture/hooks.md).
+- **MCP (stdio & Streamable HTTP + OAuth):** Manage servers with `niya mcp list|add|remove|login|logout|reconnect|enable|disable` (and `/mcp` in the TUI). Supports OAuth discovery, dynamic client registration, per-tool enable/disable, deferred tool discovery (`tool_search`), and resource reads.
 
 ### 6. Local HTTP + SSE Server & Editor ACP
 
 ```sh
 # Start local API server (binds 127.0.0.1 by default, prints random Bearer token)
-ni serve --port 4096
+niya serve --port 4096
 
 # Create session, run a prompt, and stream SSE events
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:4096/v1/sessions \
@@ -189,8 +187,8 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 - **Concurrency & Backpressure:** Session initialization (including MCP connections) runs off the HTTP event loop; each session serializes turns and mutations on its own worker thread (`409` while busy, `POST /cancel` to interrupt). SSE streams support `Last-Event-ID` replay (512-event window), bounded per-session subscriber caps, per-write timeouts, and `resync_required` signals.
 - **Endpoints:** `/v1/health`, `/v1/models`, `/v1/admin/shutdown`, and per-session `/prompt`, `/cancel`, `/events`, `/dialogs`, `/messages`, `/tree`, `/stats`, `/model`, `/thinking`, `/compact`, `/fork`, `/close`, `/rewind`, `/rewind/plan`, `/rewind/journal`, and `/goal`.
-- **Network Note:** `ni serve` serves plaintext HTTP; place it behind a TLS reverse proxy if binding remotely with `--host`.
-- **ACP:** `ni --acp` negotiates ACP v1 or v2 over stdio on a shared session/permission/tool engine. See [ACP acceptance](docs/lessons/acp-acceptance.md).
+- **Network Note:** `niya serve` serves plaintext HTTP; place it behind a TLS reverse proxy if binding remotely with `--host`.
+- **ACP:** `niya --acp` negotiates ACP v1 or v2 over stdio on a shared session/permission/tool engine. See [ACP acceptance](docs/lessons/acp-acceptance.md).
 
 ### 7. Headless Exit Codes
 
@@ -216,16 +214,16 @@ Print (`-p`) and JSONL (`--mode json`) runs return deterministic exit codes (als
 nimble test
 
 # Type-check the embedding SDK example
-nim check --hints:off examples/embed_ni.nim
+nim check --hints:off examples/embed_niya.nim
 
 # Run Python PTY, protocol, HTTP/SSE, subagent, and goal/hooks regression suites (macOS / Linux)
-python3 tests/check_tui_scroll.py "$PWD/ni"
-python3 tests/check_tui_rewind.py "$PWD/ni"
-python3 tests/check_acp.py "$PWD/ni"
-python3 tests/check_http.py "$PWD/ni"
-python3 tests/check_subagents.py "$PWD/ni"
-python3 tests/check_subagent_advanced.py "$PWD/ni"
-python3 tests/check_goal_hooks.py "$PWD/ni"
+python3 tests/check_tui_scroll.py "$PWD/niya"
+python3 tests/check_tui_rewind.py "$PWD/niya"
+python3 tests/check_acp.py "$PWD/niya"
+python3 tests/check_http.py "$PWD/niya"
+python3 tests/check_subagents.py "$PWD/niya"
+python3 tests/check_subagent_advanced.py "$PWD/niya"
+python3 tests/check_goal_hooks.py "$PWD/niya"
 ```
 
 ---
@@ -234,11 +232,11 @@ python3 tests/check_goal_hooks.py "$PWD/ni"
 
 - [Documentation index](docs/README.md) — architecture, lessons learned, and research
 - [Architecture overview](docs/architecture/README.md) — module boundaries and runtime lifecycle
-- [Embedding SDK](docs/architecture/sdk.md) — driving Ni from Nim code
+- [Embedding SDK](docs/architecture/sdk.md) — driving Niya from Nim code
 - [Transcript safety](docs/architecture/transcript-safety.md) · [Hooks](docs/architecture/hooks.md) · [Goal mode](docs/architecture/goal-mode.md)
 - [TUI rendering conventions](docs/lessons/tui-rendering.md) · [ACP acceptance](docs/lessons/acp-acceptance.md) · [Release checks](docs/lessons/release-checks.md)
 - [Roadmap & remaining work](TODO.md)
 
 ## License
 
-Ni is distributed under the [MIT License](LICENSE).
+Niya is distributed under the [MIT License](LICENSE).

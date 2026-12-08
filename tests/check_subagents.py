@@ -65,8 +65,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
     def handle_request(self):
         assert self.headers["Authorization"] == "Bearer test-subagent-api-key"
-        assert self.headers["X-Ni-Fixture"] == "inherited-header"
-        assert self.headers["X-Ni-Model"] == "model-header"
+        assert self.headers["X-Niya-Fixture"] == "inherited-header"
+        assert self.headers["X-Niya-Model"] == "model-header"
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert request["temperature"] == 0.2
         messages = request["messages"]
@@ -226,7 +226,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
         self.send_stream({"tool_calls": calls}, "tool_calls")
 
 
-with tempfile.TemporaryDirectory(prefix="ni-subagents-") as tmp, Server(("127.0.0.1", 0), Provider) as server:
+with tempfile.TemporaryDirectory(prefix="niya-subagents-") as tmp, Server(("127.0.0.1", 0), Provider) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     root = Path(tmp)
     workspace = root / "workspace"
@@ -247,9 +247,9 @@ with tempfile.TemporaryDirectory(prefix="ni-subagents-") as tmp, Server(("127.0.
         encoding="utf-8")
     (agent / "models.json").write_text(json.dumps({"providers": {"local-test": {
         "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
-        "api": "openai-completions", "headers": {"X-Ni-Fixture": "inherited-header"},
+        "api": "openai-completions", "headers": {"X-Niya-Fixture": "inherited-header"},
         "models": [{"id": "worker-test", "maxTokens": 8192,
-                    "headers": {"X-Ni-Model": "model-header"},
+                    "headers": {"X-Niya-Model": "model-header"},
                     "samplingParams": {"temperature": 0.2, "max_tokens": 8192},
                     "thinkingLevelMap": {"off": "none"}}],
     }}}))

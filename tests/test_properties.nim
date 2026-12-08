@@ -1,7 +1,7 @@
 # Property-based tests encoding every historical bug class and implicit invariant.
 
 import std/[json, monotimes, options, os, random, sets, strutils, tempfiles, times, unicode, unittest]
-import ni/[types, utf8, terminal_io, viewport, markdown, trust, tools, redaction, taint,
+import niya/[types, utf8, terminal_io, viewport, markdown, trust, tools, redaction, taint,
            session, rewind, file_snapshots, jsonschema, loopguard, runtime_factory, tui]
 
 suite "Property-Based Invariants & Bug Regressions":
@@ -204,7 +204,7 @@ suite "Property-Based Invariants & Bug Regressions":
 
   test "Security invariants: symlink+.. containment, rule canonicalization, glob ReDoS, dangerous cmds":
     when not defined(windows):
-      let root = createTempDir("ni-prop-sec-", "")
+      let root = createTempDir("niya-prop-sec-", "")
       defer: removeDir(root)
       let ws = root / "ws"
       let outside = root / "outside"
@@ -326,8 +326,8 @@ suite "Property-Based Invariants & Bug Regressions":
           inc i
 
     # Rewind directory conflict when expectExists == false must skip (not fail), and filesMoved must be false
-    let ws = createTempDir("ni-prop-rew-", "")
-    let sessDir = createTempDir("ni-prop-sess-", "")
+    let ws = createTempDir("niya-prop-rew-", "")
+    let sessDir = createTempDir("niya-prop-sess-", "")
     defer:
       removeDir(ws)
       removeDir(sessDir)
@@ -379,7 +379,7 @@ suite "Property-Based Invariants & Bug Regressions":
     check guard.observe("screenshot", %*{}, img2).verdict == lvWarn
 
   test "/status panel uses top/bottom dashed rules without square boxes and reports session dir, tokens, and memory":
-    let tmp = createTempDir("ni-prop-status-", "")
+    let tmp = createTempDir("niya-prop-status-", "")
     defer: removeDir(tmp)
     let sm = newSessionManager(tmp, tmp / "sessions", persist = true)
     let bundle = buildRuntimeBundle(RuntimeBuildOptions(
@@ -398,7 +398,7 @@ suite "Property-Based Invariants & Bug Regressions":
     let plain = stripAnsi(joined)
     for boxChar in ["╭", "╮", "╰", "╯", "┌", "┐", "└", "┘", "│"]:
       check boxChar notin plain
-    check "ni status" notin plain
+    check "niya status" notin plain
     check "Version" in plain
     check "Workspace" in plain
     check "Session Dir" in plain

@@ -1,7 +1,7 @@
 # Unit tests for secret redaction and untrusted-data framing.
 
 import std/[json, strutils, unittest]
-import ../src/ni/[types, config, redaction, taint]
+import ../src/niya/[types, config, redaction, taint]
 
 suite "Secret redaction":
   test "redacts complete known tokens without cutting trailing text":

@@ -1,6 +1,6 @@
 # 三平台构建验收
 
-2026-12-02，本地构建使用源码提交 [`584e88e`](https://github.com/zhimoe/ni-agent/commit/584e88e68797fa505cf594c85fe2006405928c89)。二进制报告 `ni 0.6.0`，已发布的 `v0.6.0` 标签指向较早的 `1d2fdc5`。下列校验值对应本次构建生成的归档。 [打包命令](release-checks.md#打包)
+2026-12-02，本地构建使用源码提交 [`584e88e`](https://github.com/zhimoe/niya/commit/584e88e68797fa505cf594c85fe2006405928c89)。二进制报告 `niya 0.6.0`，已发布的 `v0.6.0` 标签指向较早的 `1d2fdc5`。下列校验值对应本次构建生成的归档。 [打包命令](release-checks.md#打包)
 
 ## 构建与验证
 
@@ -14,20 +14,20 @@
 
 ## 推送后的源码 CI
 
-提交 `f0ea2c2` 的 GitHub Actions 在 Linux x64 和 Windows x64 的 Nim 套件中报告失败。这里的工作流从源码构建测试二进制。 [本次 CI](https://github.com/zhimoe/ni-agent/actions/runs/46821380413)
+提交 `f0ea2c2` 的 GitHub Actions 在 Linux x64 和 Windows x64 的 Nim 套件中报告失败。这里的工作流从源码构建测试二进制。 [本次 CI](https://github.com/zhimoe/niya/actions/runs/46821380413)
 
-- Linux x64 的 bubblewrap 工作区可写测试返回非零，且工作区内没有生成预期文件。运行日志未记录该命令的 stderr。 [Linux 作业](https://github.com/zhimoe/ni-agent/actions/runs/46821380413/job/143255676665)
-- Windows x64 的 rewind 和 checkpoint 在较长的快照路径上出现文件系统错误，子 Agent 结果和 Shell hook 的 stderr 回执也有断言失败。ACP、HTTP 与原生控制台步骤未运行。 [Windows 作业](https://github.com/zhimoe/ni-agent/actions/runs/46821380413/job/143255676221) · [Windows 控制台复测](windows-console.md)
+- Linux x64 的 bubblewrap 工作区可写测试返回非零，且工作区内没有生成预期文件。运行日志未记录该命令的 stderr。 [Linux 作业](https://github.com/zhimoe/niya/actions/runs/46821380413/job/143255676665)
+- Windows x64 的 rewind 和 checkpoint 在较长的快照路径上出现文件系统错误，子 Agent 结果和 Shell hook 的 stderr 回执也有断言失败。ACP、HTTP 与原生控制台步骤未运行。 [Windows 作业](https://github.com/zhimoe/niya/actions/runs/46821380413/job/143255676221) · [Windows 控制台复测](windows-console.md)
 
 ## 归档校验
 
 以下路径相对于 `dist/`，可用 `shasum -a 256 -c SHA256SUMS` 验证手头这一批归档。
 
 ```text
-6dac8bcfbff55250b1f3210d577c8f9f991da0e3d985fcbd4d18c890f4e86811  macos/ni-macos-arm64.tar.gz
-767a104fa4b3688709cc6ef916bd5d0d18f0c3e8b49441f447f509943223beb4  macos/ni-macos-x64.tar.gz
-985a53fbfe8091f4e1c82a1aadffd2630c7f3829ff3a42114c09a393d567030b  linux/ni-linux-arm64.tar.gz
-4d168016a23de9da2ae85796d3e012a684de56f2da30ab3e27fe033e48ee5be4  linux/ni-linux-x64.tar.gz
-6d8115853c510cf3bc04e2795752452a9a9aac97ff764a2489bfa9a5e67286ab  windows/ni-windows-arm64.zip
-3598f6ff37b400646c6ef3e6b642be666be4a41a6860b24f17d06a183f0ca8a0  windows/ni-windows-x64.zip
+6dac8bcfbff55250b1f3210d577c8f9f991da0e3d985fcbd4d18c890f4e86811  macos/niya-macos-arm64.tar.gz
+767a104fa4b3688709cc6ef916bd5d0d18f0c3e8b49441f447f509943223beb4  macos/niya-macos-x64.tar.gz
+985a53fbfe8091f4e1c82a1aadffd2630c7f3829ff3a42114c09a393d567030b  linux/niya-linux-arm64.tar.gz
+4d168016a23de9da2ae85796d3e012a684de56f2da30ab3e27fe033e48ee5be4  linux/niya-linux-x64.tar.gz
+6d8115853c510cf3bc04e2795752452a9a9aac97ff764a2489bfa9a5e67286ab  windows/niya-windows-arm64.zip
+3598f6ff37b400646c6ef3e6b642be666be4a41a6860b24f17d06a183f0ca8a0  windows/niya-windows-x64.zip
 ```

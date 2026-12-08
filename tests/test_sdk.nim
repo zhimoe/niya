@@ -1,11 +1,11 @@
 # Embedding SDK tests: no TTY, mock transport, multiple isolated agents.
 
 import std/[json, os, tables, unittest]
-import ../src/ni/[types, provider, sdk]
+import ../src/niya/[types, provider, sdk]
 
 suite "Embedding SDK":
   test "prompt, stream events, and two isolated agents":
-    let root = getTempDir() / ("ni_sdk_" & $nowUnixMs())
+    let root = getTempDir() / ("niya_sdk_" & $nowUnixMs())
     let agentDir = root / "agent"
     let ws = root / "ws"
     createDir(agentDir)
@@ -29,7 +29,7 @@ suite "Embedding SDK":
       onLine("data: [DONE]")
       HttpStreamResponse(statusCode: 200)
 
-    let opts = NiAgentOptions(
+    let opts = NiyaAgentOptions(
       cwd: ws,
       agentDir: agentDir,
       model: "local-test/sdk",
@@ -37,11 +37,11 @@ suite "Embedding SDK":
       persist: false,
       transport: mockTransport
     )
-    let first = newNiAgent(opts)
+    let first = newNiyaAgent(opts)
     defer: first.close()
     var text = ""
     var sawRunEnd = false
-    let reply = first.prompt("say hello", onEvent = proc(ev: NiEvent) =
+    let reply = first.prompt("say hello", onEvent = proc(ev: NiyaEvent) =
       case ev.kind
       of nieTextDelta: text.add(ev.text)
       of nieRunEnd: sawRunEnd = true
@@ -51,7 +51,7 @@ suite "Embedding SDK":
     check sawRunEnd
     check first.sessionId.len > 0
 
-    let second = newNiAgent(opts)
+    let second = newNiyaAgent(opts)
     defer: second.close()
     check second.sessionId != first.sessionId
     let secondReply = second.prompt("again")

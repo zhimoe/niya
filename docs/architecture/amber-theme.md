@@ -1,6 +1,6 @@
 # Amber 终端配色
 
-Ni 默认使用 **Amber Dark**。在浅色终端中，用 `NI_THEME=light ni` 启动 **Amber Light**。PowerShell 中先执行 `$env:NI_THEME = "light"`，再启动 `ni`。主题在启动时读取。
+Niya 默认使用 **Amber Dark**。在浅色终端中，用 `NIYA_THEME=light niya` 启动 **Amber Light**。PowerShell 中先执行 `$env:NIYA_THEME = "light"`，再启动 `niya`。主题在启动时读取。
 
 | Token | Amber Dark | Amber Light | 界面用途 |
 | --- | --- | --- | --- |

@@ -1,4 +1,4 @@
-# Master unit and integration test suite for `ni`.
+# Master unit and integration test suite for `niya`.
 
 include ./test_config_trust
 include ./test_provider_agent

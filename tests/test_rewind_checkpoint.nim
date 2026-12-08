@@ -1,7 +1,7 @@
 # Unit and integration tests for content-addressed file snapshots, rewind, and checkpoints.
 
 import std/[json, options, os, osproc, strutils, unittest]
-import ../src/ni/[sha256, types, trust, session, file_snapshots, rewind, checkpoint, storage_paths]
+import ../src/niya/[sha256, types, trust, session, file_snapshots, rewind, checkpoint, storage_paths]
 
 proc workspace(prefix: string): tuple[root, cwd, sessions: string] =
   let root = getTempDir() / (prefix & "_" & $nowUnixMs())
@@ -58,7 +58,7 @@ suite "SHA-256":
 
 suite "File snapshots and rewind":
   test "write new file is deleted when rewinding to before it":
-    let ws = workspace("ni_rewind_new")
+    let ws = workspace("niya_rewind_new")
     defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()
@@ -76,7 +76,7 @@ suite "File snapshots and rewind":
     check sm.leafId == startId
 
   test "overwrite restores previous contents and preserves blobs":
-    let ws = workspace("ni_rewind_overwrite")
+    let ws = workspace("niya_rewind_overwrite")
     defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()
@@ -96,7 +96,7 @@ suite "File snapshots and rewind":
     check toolId.len > 0
 
   test "multiple changes on one path fold to the oldest before":
-    let ws = workspace("ni_rewind_fold")
+    let ws = workspace("niya_rewind_fold")
     defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()
@@ -113,7 +113,7 @@ suite "File snapshots and rewind":
     check readFile(ws.cwd / "a.txt") == "v1"
 
   test "sibling branch redo restores the target branch state":
-    let ws = workspace("ni_rewind_branch")
+    let ws = workspace("niya_rewind_branch")
     defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()
@@ -135,7 +135,7 @@ suite "File snapshots and rewind":
     check sm.leafId == branchB
 
   test "user-modified files are skipped unless forced":
-    let ws = workspace("ni_rewind_conflict")
+    let ws = workspace("niya_rewind_conflict")
     defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()
@@ -143,7 +143,7 @@ suite "File snapshots and rewind":
     writeFile(ws.cwd / "a.txt", "base")
     let store = openFileSnapshotStore(sm).get()
     let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
-    discard recordChange(sm, store, policy, "call_1", "a.txt", some("base"), some("ni"))
+    discard recordChange(sm, store, policy, "call_1", "a.txt", some("base"), some("niya"))
     writeFile(ws.cwd / "a.txt", "user")
 
     let plan = planRewind(sm, store, startId)
@@ -153,7 +153,7 @@ suite "File snapshots and rewind":
     check "skipped:a.txt" in fileStatuses(skipped)
 
   test "force overwrites a user-modified file":
-    let ws = workspace("ni_rewind_force")
+    let ws = workspace("niya_rewind_force")
     defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()
@@ -161,7 +161,7 @@ suite "File snapshots and rewind":
     writeFile(ws.cwd / "a.txt", "base")
     let store = openFileSnapshotStore(sm).get()
     let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
-    discard recordChange(sm, store, policy, "call_1", "a.txt", some("base"), some("ni"))
+    discard recordChange(sm, store, policy, "call_1", "a.txt", some("base"), some("niya"))
     writeFile(ws.cwd / "a.txt", "user")
 
     let plan = planRewind(sm, store, startId)
@@ -170,7 +170,7 @@ suite "File snapshots and rewind":
     check readFile(ws.cwd / "a.txt") == "base"
 
   test "paths outside the session workspace are not tracked":
-    let ws = workspace("ni_rewind_outside")
+    let ws = workspace("niya_rewind_outside")
     defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()
@@ -185,7 +185,7 @@ suite "File snapshots and rewind":
     check prepared.skipped.len == 1
 
   test "in-memory sessions do not create a snapshot sidecar":
-    let ws = workspace("ni_rewind_memory")
+    let ws = workspace("niya_rewind_memory")
     defer: removeDir(storagePath(ws.root))
     let sm = newSessionManager(ws.cwd, ws.sessions, persist = false)
     defer: sm.close()
@@ -193,14 +193,14 @@ suite "File snapshots and rewind":
     check openFileSnapshotStore(sm).isNone
 
   test "partial file failure keeps session leaf unchanged and preserves journal for recovery":
-    let ws = workspace("ni_rewind_partial_fail")
+    let ws = workspace("niya_rewind_partial_fail")
     defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()
     let startId = sm.appendMessage(newUserMessage("start"))
     let store = openFileSnapshotStore(sm).get()
     let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
-    let afterId = recordChange(sm, store, policy, "call_1", "blocked.txt", none(string), some("ni"))
+    let afterId = recordChange(sm, store, policy, "call_1", "blocked.txt", none(string), some("niya"))
 
     # Replace the tracked file with a non-empty directory so deleting it fails.
     removeFile(ws.cwd / "blocked.txt")
@@ -223,7 +223,7 @@ suite "File snapshots and rewind":
     check not inspectRewindJournal(sm).pending
 
   test "recoverRewindJournal resumes an interrupted multi-file rewind and moves the branch":
-    let ws = workspace("ni_rewind_recover_resume")
+    let ws = workspace("niya_rewind_recover_resume")
     defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()
@@ -257,7 +257,7 @@ suite "File snapshots and rewind":
     check not inspectRewindJournal(sm).pending
 
   test "recoverRewindJournal rolls back partially moved files and keeps original branch":
-    let ws = workspace("ni_rewind_recover_rollback")
+    let ws = workspace("niya_rewind_recover_rollback")
     defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()
@@ -287,11 +287,11 @@ suite "File snapshots and rewind":
     check not inspectRewindJournal(sm).pending
 
   test "CLI rewind recover status and resume work end to end":
-    let niBin = getCurrentDir() / addFileExt("ni", ExeExt)
-    if not fileExists(niBin):
+    let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)
+    if not fileExists(niyaBin):
       skip()
     else:
-      let ws = workspace("ni_rewind_cli_recover")
+      let ws = workspace("niya_rewind_cli_recover")
       defer: removeDir(storagePath(ws.root))
       let agentDir = ws.root / "agent"
       createDir(agentDir)
@@ -309,14 +309,14 @@ suite "File snapshots and rewind":
       let sessionPath = sm.filePath
       sm.close()
 
-      let statusCmd = quoteShellCommand([niBin, "rewind", "recover", "status",
+      let statusCmd = quoteShellCommand([niyaBin, "rewind", "recover", "status",
         "--session", sessionPath, "--agent-dir", agentDir, "--json"])
       let (statusOut, statusCode) = execCmdEx(statusCmd, workingDir = ws.cwd)
       check statusCode == 0
       check parseJson(statusOut.strip())["pending"].getBool()
 
       removeDir(ws.cwd / "b.txt")
-      let resumeCmd = quoteShellCommand([niBin, "rewind", "recover", "resume",
+      let resumeCmd = quoteShellCommand([niyaBin, "rewind", "recover", "resume",
         "--session", sessionPath, "--agent-dir", agentDir, "--json"])
       let (resumeOut, resumeCode) = execCmdEx(resumeCmd, workingDir = ws.cwd)
       check resumeCode == 0
@@ -326,11 +326,11 @@ suite "File snapshots and rewind":
 
 suite "Rewind CLI":
   test "log, rewind, export, and import work end to end":
-    let niBin = getCurrentDir() / addFileExt("ni", ExeExt)
-    if not fileExists(niBin):
+    let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)
+    if not fileExists(niyaBin):
       skip()
     else:
-      let ws = workspace("ni_rewind_cli")
+      let ws = workspace("niya_rewind_cli")
       defer: removeDir(storagePath(ws.root))
       let agentDir = ws.root / "agent"
       createDir(agentDir)
@@ -343,13 +343,13 @@ suite "Rewind CLI":
       let sessionPath = sm.filePath
       sm.close()
 
-      let logCmd = quoteShellCommand([niBin, "log", "--session", sessionPath,
+      let logCmd = quoteShellCommand([niyaBin, "log", "--session", sessionPath,
         "--agent-dir", agentDir, "--json"])
       let (logOut, logCode) = execCmdEx(logCmd, workingDir = ws.cwd)
       check logCode == 0
       check parseJson(logOut.strip()).kind == JArray
 
-      let dryCmd = quoteShellCommand([niBin, "rewind", startId, "--session", sessionPath,
+      let dryCmd = quoteShellCommand([niyaBin, "rewind", startId, "--session", sessionPath,
         "--agent-dir", agentDir, "--dry-run"])
       let (dryOut, dryCode) = execCmdEx(dryCmd, workingDir = ws.cwd)
       check dryCode == 0
@@ -357,14 +357,14 @@ suite "Rewind CLI":
       check "restore" in dryOut
 
       let bundle = ws.root / "bundle"
-      let exportCmd = quoteShellCommand([niBin, "checkpoint", "export", sessionPath,
+      let exportCmd = quoteShellCommand([niyaBin, "checkpoint", "export", sessionPath,
         bundle, "--agent-dir", agentDir])
       let (exportOut, exportCode) = execCmdEx(exportCmd, workingDir = ws.cwd)
       check exportCode == 0
       check "Exported session" in exportOut
       check fileExists(bundle / "manifest.json")
 
-      let rewindCmd = quoteShellCommand([niBin, "rewind", startId, "--session", sessionPath,
+      let rewindCmd = quoteShellCommand([niyaBin, "rewind", startId, "--session", sessionPath,
         "--agent-dir", agentDir])
       let (rewindOut, rewindCode) = execCmdEx(rewindCmd, workingDir = ws.cwd)
       check rewindCode == 0
@@ -372,7 +372,7 @@ suite "Rewind CLI":
       check readFile(ws.cwd / "a.txt") == "base"
 
       let importRoot = ws.root / "imported-sessions"
-      let importCmd = quoteShellCommand([niBin, "checkpoint", "import", bundle,
+      let importCmd = quoteShellCommand([niyaBin, "checkpoint", "import", bundle,
         "--cwd", ws.cwd, "--session-dir", importRoot, "--agent-dir", agentDir])
       let (importOut, importCode) = execCmdEx(importCmd, workingDir = ws.cwd)
       check importCode == 0
@@ -381,7 +381,7 @@ suite "Rewind CLI":
 suite "Checkpoints":
   when defined(windows):
     test "long paths work through save, checkpoint import, and rewind":
-      let ws = workspace("ni_checkpoint_long_path")
+      let ws = workspace("niya_checkpoint_long_path")
       defer: removeDir(storagePath(ws.root))
       let sessionsRoot = ws.sessions / repeat('a', 100) / repeat('b', 100)
       let sm = newTestSession(ws.cwd, sessionsRoot)
@@ -405,7 +405,7 @@ suite "Checkpoints":
       check not fileExists(ws.cwd / "a.txt")
 
   test "export and import preserve the session tree and snapshots":
-    let ws = workspace("ni_checkpoint_roundtrip")
+    let ws = workspace("niya_checkpoint_roundtrip")
     defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     let startId = sm.appendMessage(newUserMessage("start"))
@@ -444,7 +444,7 @@ suite "Checkpoints":
     check readFile(targetCwd / "a.txt") == "base"
 
   test "snapshots containing known secrets are left out":
-    let ws = workspace("ni_checkpoint_secret")
+    let ws = workspace("niya_checkpoint_secret")
     defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()
@@ -461,7 +461,7 @@ suite "Checkpoints":
     check not fileExists(bundle / "files" / "blobs" / exported.skippedSecrets[0])
 
   test "duplicate imports are refused unless forced and renamed":
-    let ws = workspace("ni_checkpoint_duplicate")
+    let ws = workspace("niya_checkpoint_duplicate")
     defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()
@@ -483,7 +483,7 @@ suite "Checkpoints":
     check "[REDACTED:" in redacted.text
 
   test "loadBlob rejects traversal hashes and importCheckpoint rejects unsafe index paths":
-    let ws = workspace("ni_checkpoint_traversal")
+    let ws = workspace("niya_checkpoint_traversal")
     defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()
@@ -502,7 +502,7 @@ suite "Checkpoints":
       discard importCheckpoint(bundle, ws.root / "imported-sessions", ws.cwd, force = true)
 
   test "executeRewind refuses to clobber a pending rewind journal":
-    let ws = workspace("ni_rewind_no_clobber")
+    let ws = workspace("niya_rewind_no_clobber")
     defer: removeDir(storagePath(ws.root))
     let sm = newTestSession(ws.cwd, ws.sessions)
     defer: sm.close()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a macOS or Linux Ni binary and a matching tar.gz archive."""
+"""Build a macOS or Linux Niya binary and a matching tar.gz archive."""
 
 import argparse
 import os
@@ -18,7 +18,8 @@ TARGET_CPUS = {"arm64": "arm64", "x64": "amd64"}
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=["macos", "linux"])
-    parser.add_argument("--arch", choices=TARGET_CPUS, required=True)
+    parser.add_argument("--arch", choices=TARGET_CPUS, default="x64",
+                        help="target architecture (default: x64; use arm64 only for UTM verification)")
     parser.add_argument("--openssl-lib-dir", type=Path, help="macOS OpenSSL 3 static libraries")
     parser.add_argument("--openssl-license", type=Path, help="license for the macOS OpenSSL build")
     args = parser.parse_args()
@@ -41,16 +42,16 @@ def main():
 
     output = ROOT / "dist" / args.target
     output.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".ni-package-", dir=output) as work_dir:
+    with tempfile.TemporaryDirectory(prefix=".niya-package-", dir=output) as work_dir:
         work = Path(work_dir)
         command = [nim, "c", "-d:release", "--cc:clang", f"--cpu:{TARGET_CPUS[args.arch]}",
-                   f"--nimcache:{work / 'cache'}", f"-o:{work / 'ni'}"]
+                   f"--nimcache:{work / 'cache'}", f"-o:{work / 'niya'}"]
         if args.target == "macos":
             arch = "x86_64" if args.arch == "x64" else "arm64"
             command += ["--os:macosx", f"--passC:-arch {arch}", f"--passL:-arch {arch}",
                         "--dynlibOverride:ssl", "--dynlibOverride:crypto", "-d:sslVersion=3"]
             command += [f"--passL:{shlex.quote(str(path))}" for path in libraries]
-            requirements = "Requires macOS 11 or later. OpenSSL 3 is linked into Ni."
+            requirements = "Requires macOS 11 or later. OpenSSL 3 is linked into Niya."
             shutil.copyfile(args.openssl_license, work / "OpenSSL-LICENSE.txt")
         else:
             arch = "x86_64" if args.arch == "x64" else "aarch64"
@@ -62,19 +63,19 @@ def main():
             wrapper.chmod(0o700)
             command += ["--os:linux", f"--clang.exe:{wrapper}", f"--clang.linkerexe:{wrapper}"]
             requirements = "Requires glibc 2.28 or later, OpenSSL 3 and system CA certificates."
-        subprocess.run([*command, "src/ni.nim"], cwd=ROOT, env=env, check=True)
+        subprocess.run([*command, "src/niya.nim"], cwd=ROOT, env=env, check=True)
         shutil.copyfile(ROOT / "LICENSE", work / "LICENSE")
         (work / "README.md").write_text(
-            "# Ni\n\n"
+            "# Niya\n\n"
             f"{requirements}\n\n"
-            "Run `./ni --version` and `./ni --help`. Use `./ni auth login <provider>` to "
-            "configure a provider. Ni uses the Pi configuration in `~/.pi/agent` by default.\n",
+            "Run `./niya --version` and `./niya --help`. Use `./niya auth login <provider>` to "
+            "configure a provider. Niya uses the Pi configuration in `~/.pi/agent` by default.\n",
             encoding="utf-8",
         )
-        members = ["ni", "LICENSE", "README.md"]
+        members = ["niya", "LICENSE", "README.md"]
         if args.target == "macos":
             members.append("OpenSSL-LICENSE.txt")
-        archive_name = f"ni-{args.target}-{args.arch}.tar.gz"
+        archive_name = f"niya-{args.target}-{args.arch}.tar.gz"
         with tarfile.open(work / archive_name, "w:gz") as archive:
             for name in sorted(members):
                 archive.add(work / name, arcname=name)

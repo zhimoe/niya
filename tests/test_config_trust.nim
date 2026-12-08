@@ -1,22 +1,22 @@
 # Unit tests for Pi configuration loading, value interpolation, project trust, and runtime security policy.
 
 import std/[json, options, os, osproc, strutils, tables, unittest]
-import ../src/ni/[types, config, trust, agent, sandbox]
+import ../src/niya/[types, config, trust, agent, sandbox]
 
 proc makeTempTestDir(prefix: string): string =
-  result = getTempDir() / ("ni_test_" & prefix & "_" & $nowUnixMs())
+  result = getTempDir() / ("niya_test_" & prefix & "_" & $nowUnixMs())
   createDir(result)
 
 suite "Config, Auth, Models, and Trust Security":
   test "resolveConfigValue handles literals, $ENV, ${ENV}, escapes, and !command":
-    putEnv("NI_TEST_TOKEN", "tok_abc123")
+    putEnv("NIYA_TEST_TOKEN", "tok_abc123")
     var cache = initTable[string, Option[string]]()
 
     check resolveConfigValue("plain-key", cache) == some("plain-key")
-    check resolveConfigValue("Bearer $NI_TEST_TOKEN", cache) == some("Bearer tok_abc123")
-    check resolveConfigValue("${NI_TEST_TOKEN}_suffix", cache) == some("tok_abc123_suffix")
+    check resolveConfigValue("Bearer $NIYA_TEST_TOKEN", cache) == some("Bearer tok_abc123")
+    check resolveConfigValue("${NIYA_TEST_TOKEN}_suffix", cache) == some("tok_abc123_suffix")
     check resolveConfigValue("$$price_$!bang", cache) == some("$price_!bang")
-    check resolveConfigValue("$NI_MISSING_ENV_XYZ", cache).isNone
+    check resolveConfigValue("$NIYA_MISSING_ENV_XYZ", cache).isNone
     let command = when defined(windows): "cmd.exe /d /c echo cmd_secret_42"
                   else: "printf 'cmd_secret_42\\n'"
     check resolveConfigValue("!" & command, cache) == some("cmd_secret_42")
@@ -237,7 +237,7 @@ suite "Config, Auth, Models, and Trust Security":
 
     # OS sandbox blocks reading arbitrary $HOME files outside workspace
     when defined(macosx):
-      let homeProbe = getHomeDir() / (".ni_sandbox_probe_" & $nowUnixMs())
+      let homeProbe = getHomeDir() / (".niya_sandbox_probe_" & $nowUnixMs())
       writeFile(homeProbe, "TOP_SECRET_HOME_PROBE")
       defer:
         if fileExists(homeProbe): removeFile(homeProbe)

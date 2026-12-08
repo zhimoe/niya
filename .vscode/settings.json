@@ -3,10 +3,10 @@
   // Map independent entry points so each file gets the right nimsuggest
   // project context. More specific patterns must come first.
   "nim.projectMapping": [
-    { "projectFile": "src/ni/sdk.nim", "fileRegex": "^src/ni/sdk\\.nim$" },
-    { "projectFile": "src/ni.nim", "fileRegex": "^src/ni/.*\\.nim$" },
+    { "projectFile": "src/niya/sdk.nim", "fileRegex": "^src/niya/sdk\\.nim$" },
+    { "projectFile": "src/niya.nim", "fileRegex": "^src/niya/.*\\.nim$" },
     { "projectFile": "tests/test_all.nim", "fileRegex": "^tests/.*\\.nim$" },
-    { "projectFile": "examples/embed_ni.nim", "fileRegex": "^examples/.*\\.nim$" }
+    { "projectFile": "examples/embed_niya.nim", "fileRegex": "^examples/.*\\.nim$" }
   ],
   "nim.notificationVerbosity": "warning",
 

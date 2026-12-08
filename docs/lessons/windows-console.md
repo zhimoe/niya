@@ -2,12 +2,12 @@
 
 ## CMD 中文输入与回退
 
-传统 CMD 可能没有 `TERM`。Ni 根据 `GetConsoleMode` 和启用虚拟终端输出的结果选择全屏。管道、文件和 `NUL` 走非交互入口。全屏帧提交后会把原生控制台光标移到实际的输入单元格，供 IME 放置候选窗口。退出时先刷新输出，再恢复原有代码页和输出模式。 [终端输入实现](../../src/ni/terminal_io.nim) · [TUI 约定](../../AGENTS.md)
+传统 CMD 可能没有 `TERM`。Niya 根据 `GetConsoleMode` 和启用虚拟终端输出的结果选择全屏。管道、文件和 `NUL` 走非交互入口。全屏帧提交后会把原生控制台光标移到实际的输入单元格，供 IME 放置候选窗口。退出时先刷新输出，再恢复原有代码页和输出模式。 [终端输入实现](../../src/niya/terminal_io.nim) · [TUI 约定](../../AGENTS.md)
 
-使用中文输入法时，先选字并确认编辑器显示汉字，再按 Enter 提交。宿主中的全屏输入仍异常时，可从运行包目录显式进入 Windows 原生行编辑，看到 `ni>` 即可输入。
+使用中文输入法时，先选字并确认编辑器显示汉字，再按 Enter 提交。宿主中的全屏输入仍异常时，可从运行包目录显式进入 Windows 原生行编辑，看到 `niya>` 即可输入。
 
 ```cmd
-cmd /d /c "set TERM=dumb&& ni.exe"
+cmd /d /c "set TERM=dumb&& niya.exe"
 ```
 
 ## 用发布包复测
@@ -15,11 +15,11 @@ cmd /d /c "set TERM=dumb&& ni.exe"
 使用当前系统架构的便携包，保留同目录的 OpenSSL DLL 和证书。以下命令以 x64 包为例，ARM64 使用对应目录。 [Windows 构建与打包](../../README.md#windows)
 
 ```powershell
-python tests/check_windows_console.py dist/windows/x64/ni.exe
-python tests/check_acp.py dist/windows/x64/ni.exe
-python tests/check_http.py dist/windows/x64/ni.exe
+python tests/check_windows_console.py dist/windows/x64/niya.exe
+python tests/check_acp.py dist/windows/x64/niya.exe
+python tests/check_http.py dist/windows/x64/niya.exe
 ```
 
 控制台脚本新开测试窗口，检查无 `TERM` 时启动、Unicode 和 emoji、原生行输入、拖选高亮、`NUL` 和退出后的控制台状态。自动化注入已转换的 Unicode 字符，实际候选窗口、选字与系统剪贴板要在传统 CMD 和 Windows Terminal 中手动核对。ACP 和 HTTP 脚本使用本地模拟模型，覆盖 stdio、loopback、SSE 和权限对话框。 [ACP 验收](acp-acceptance.md)
 
-Windows 目前没有受限子进程后端。用合法的 `--sandbox read-only` 和 `--sandbox workspace-write` 分别验证报错和退出行为。 [沙箱实现](../../src/ni/sandbox.nim) · [当前验证范围](../../TODO.md)
+Windows 目前没有受限子进程后端。用合法的 `--sandbox read-only` 和 `--sandbox workspace-write` 分别验证报错和退出行为。 [沙箱实现](../../src/niya/sandbox.nim) · [当前验证范围](../../TODO.md)

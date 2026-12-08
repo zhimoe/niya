@@ -1,7 +1,7 @@
 """Exercise ACP v1 and v2 over stdio against a local mock provider.
 
 Usage:
-    python3 tests/check_acp.py ./ni
+    python3 tests/check_acp.py ./niya
 """
 
 import http.server
@@ -149,7 +149,7 @@ def stop_client(process):
 
 def main():
     binary = str(Path(sys.argv[1]).resolve())
-    with tempfile.TemporaryDirectory(prefix="ni-acp-") as tmp, \
+    with tempfile.TemporaryDirectory(prefix="niya-acp-") as tmp, \
             Server(("127.0.0.1", 0), Provider) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         root = Path(tmp)
