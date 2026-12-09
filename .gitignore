@@ -11,3 +11,4 @@ tests/test_*
 nimble.develop
 nimble.paths
 nimbledeps
+__pycache__/
