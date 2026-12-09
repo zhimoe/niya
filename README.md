@@ -1,5 +1,9 @@
 # Niya
 
+<p align="center">
+  <img src="brand/web/logo-transparent-512.png" alt="Niya fox logo" width="112" height="112" />
+</p>
+
 **A fast, single-binary coding agent written in Nim — with zero external Nimble dependencies, OS-level sandboxing, crash-safe file rewind, and support for [Pi](https://github.com/earendil-works/pi) settings and v3 JSONL sessions.**
 
 [![Nim](https://img.shields.io/badge/Nim-2.4%2B%20(--mm%3Ayrc)-FFE953?logo=nim&logoColor=111)](https://nim-lang.org/)
