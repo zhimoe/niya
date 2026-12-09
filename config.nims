@@ -9,3 +9,7 @@ when defined(windows) and not defined(sslVersion):
     switch("define", "sslVersion=3-x64")
   else:
     switch("define", "sslVersion=3")
+# begin Nimble config (version 2)
+when withDir(thisDir(), system.fileExists("nimble.paths")):
+  include "nimble.paths"
+# end Nimble config

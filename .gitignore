@@ -8,3 +8,6 @@ tests/test_*
 *.dSYM/
 .DS_Store
 .idea/
+nimble.develop
+nimble.paths
+nimbledeps
