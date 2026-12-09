@@ -60,4 +60,4 @@ shasum -a 256 -c SHA256SUMS
 4. 用实际待发布的 Windows x64 和 ARM64 运行包分别测试原生控制台、ACP、HTTP 和打包依赖。记录 CMD 与 Windows Terminal 的 IME 候选窗口、系统剪贴板、管道和退出恢复。 [Windows 兼容性复测](windows-console.md)
 5. 改到会话、权限或适配器时，用实际客户端复测对应入口。会话覆盖恢复、分支和回退预览。ACP 覆盖编辑器取消和权限卡。HTTP 覆盖事件重连和对话框响应。 [ACP 编辑器实测](acp-acceptance.md)
 
-当期覆盖和待补验证见 [main 状态与能力缺口](../../TODO.md)。
+读源码 CI 时，按提交和 job 记录第一个失败步骤，区分已执行和跳过的后续测试。0.8.0 的本地与远端结果见 [main 状态与能力缺口](../../TODO.md)。

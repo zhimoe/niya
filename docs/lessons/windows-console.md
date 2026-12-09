@@ -12,7 +12,7 @@ cmd /d /c "set TERM=dumb&& niya.exe"
 
 ## 用发布包复测
 
-使用当前系统架构的便携包，保留同目录的 OpenSSL DLL 和证书。以下命令以 x64 包为例，ARM64 使用对应目录。 [Windows 构建与打包](../../README.md#windows)
+使用当前系统架构的便携包，保留同目录的 OpenSSL DLL 和证书。以下命令以 x64 包为例，ARM64 使用对应目录。 [Windows 构建与打包](../../README.md#binary-packages)
 
 ```powershell
 python tests/check_windows_console.py dist/windows/x64/niya.exe

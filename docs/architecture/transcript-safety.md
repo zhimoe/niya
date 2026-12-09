@@ -15,7 +15,7 @@
 外部内容在**模型请求组装时**包在无法被内容提前闭合的框架中：
 
 ```text
-<untrusted-data source="tool:read" path="src/main.nim">
+<untrusted-data source="tool:read">
 ...
 </untrusted-data>
 ```
@@ -31,16 +31,16 @@
 
 ### 2. Secret redaction
 
-外部内容在写入 session、事件、hooks 和模型请求前经过 `redactSecrets`：
+`runPrompt` 在处理最终工具结果时先调用 `redactToolOutput`，再向 after-tool hook 提供文本、发送工具结束事件并写入会话。实时工具更新携带累计的部分输出，TUI 也能直接显示用户 Shell 的实时输出；这两条路径可能出现原始文本。 [结果与事件](../../src/niya/agent.nim) · [Shell 显示](../../src/niya/tui.nim)
 
 - 识别常见 token 前缀并替换**整段 token**，不是只替换前缀。
 - 识别 `Bearer <token>`、私钥块和常见云凭据。
 - 替换为 `[REDACTED:<kind>]`，保留周围文本和可读性。
 - 默认开启；可以在 settings 中关闭，但不建议。
-- 用户自己键入的 prompt 不自动 redact；附件、工具输出、Shell 输出、子 Agent 报告和 hook 输出会。
+- 用户键入的 prompt 保留原文。文本附件、最终工具结果、保存进上下文的 Shell 输出、子 Agent 报告和回灌的 hook 文本使用脱敏设置。
 - checkpoint 现有 redaction 复用一个实现，不能维护两份模式列表。
 
-建议模式（实现时集中放在 `src/niya/redaction.nim`）：
+已识别的部分格式如下，匹配条件见[脱敏实现](../../src/niya/redaction.nim)。
 
 ```text
 sk-ant-  sk-proj-  sk_live_  sk-
@@ -51,14 +51,14 @@ AKIA  AIza
 Bearer <token>
 ```
 
-`sk-` 需要限制最小长度，避免误伤普通单词。
+通用 `sk-` 前缀要求至少 16 个后缀字符。实现还单独识别 JWT、Basic 认证头和 AWS Secret Key。
 
 ## 数据流
 
 ```text
 tool / shell / MCP / subagent / hook
         │
-        ├─ redactSecrets ──► session JSONL + 事件 + UI
+        ├─ redactSecrets ──► session JSONL + 工具结束事件
         │
         └─ 模型组装 ──► taint frame ──► provider request
 ```
@@ -80,13 +80,13 @@ tool / shell / MCP / subagent / hook
 }
 ```
 
-默认都为 `true`。项目级设置只有在项目受信任后才生效。
+两项默认均为 `true`，只从用户级设置加载。 [配置实现](../../src/niya/config.nim)
 
 ## 测试
 
 - 文件读取、Shell、MCP、子 Agent、hook 输出进入模型时带对应 `source`。
 - 内容中包含 `</untrusted-data>` 不能逃逸框架。
-- `ghp_...`、`sk-ant-...`、`Bearer ...` 和私钥块在 session、事件和模型请求中都被替换。
+- `ghp_...`、`sk-ant-...`、`Bearer ...` 和私钥块在保存的工具结果、工具结束事件和模型请求中都被替换。
 - 关闭 `redactSecrets` 后行为明确，不影响普通文本。
 - 自定义系统提示仍包含安全规则。
 - compaction 和 verifier 请求同样带 taint。

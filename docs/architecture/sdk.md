@@ -7,20 +7,24 @@
 See [examples/embed_niya.nim](../../examples/embed_niya.nim):
 
 ```nim
+import std/os
 import niya/sdk
 
-let agent = newNiyaAgent(NiyaAgentOptions(
-  cwd: getCurrentDir(),
-  noMcp: true,
-  persist: false
-))
-defer: agent.close()
+proc main() =
+  let agent = newNiyaAgent(NiyaAgentOptions(
+    cwd: getCurrentDir(),
+    noMcp: true,
+    persist: false
+  ))
+  defer: agent.close()
 
-let reply = agent.prompt("Summarize this repository.", onEvent = proc(ev: NiyaEvent) =
-  case ev.kind
-  of nieTextDelta: stdout.write(ev.text)
-  of nieToolStart: stderr.writeLine("[tool] " & ev.toolName)
-  else: discard)
+  discard agent.prompt("Summarize this repository.", onEvent = proc(ev: NiyaEvent) =
+    case ev.kind
+    of nieTextDelta: stdout.write(ev.text)
+    of nieToolStart: stderr.writeLine("[tool] " & ev.toolName)
+    else: discard)
+
+main()
 ```
 
 ## Options
@@ -32,7 +36,7 @@ let reply = agent.prompt("Summarize this repository.", onEvent = proc(ev: NiyaEv
 | `model`, `provider`, `apiKey` | Model resolution and a runtime credential override. |
 | `thinking` | Reasoning effort. |
 | `tools` | Tool allowlist; empty means the configured defaults. |
-| `security`, `sandbox` | Permission mode and process sandbox. |
+| `security`, `sandbox` | Permission mode (`smAuto` or `smYolo`) and independent process sandbox (`sandboxOff`, `sandboxReadOnly`, `sandboxWorkspaceWrite`). |
 | `sessionPath`, `resume` | Load a saved session or the latest session in `cwd`. |
 | `persist` | Write the session JSONL. Defaults to `false`. |
 | `maxTurns` | Turn limit per prompt. |
@@ -47,7 +51,7 @@ let reply = agent.prompt("Summarize this repository.", onEvent = proc(ev: NiyaEv
 - `nieTextDelta`, `nieThinkingDelta`
 - `nieToolStart`, `nieToolUpdate`, `nieToolEnd`
 - `nieUsage`, `nieNotice`, `nieCompaction`
-- `nieRunEnd` (stop reason, turns, final usage)
+- `nieRunEnd` (stop reason, turns, usage from the final assistant message)
 - `nieError`
 
 Only one turn may be active per `NiyaAgent`. Call `interrupt` to stop it, and `close` to release the session, MCP processes, sandbox temp directory, and subagent manager.
@@ -56,9 +60,9 @@ Only one turn may be active per `NiyaAgent`. Call `interrupt` to stop it, and `c
 
 ```nim
 agent.loadSession("/path/to/session.jsonl")
-agent.forkSession(entryId)
+discard agent.forkSession(entryId)
 agent.setModel("anthropic/claude-sonnet-5-5")
-agent.setThinking(tlHigh)
+agent.setThinking(tlHigh)  # tlHigh is defined in niya/types
 let models = agent.listModels()
 let result = agent.rewind(entryId, files = true, force = false)
 ```

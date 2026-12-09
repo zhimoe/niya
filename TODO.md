@@ -1,6 +1,6 @@
 # main 状态与能力缺口
 
-2026-12-04（`v0.7.0` 发布准备）。覆盖 macOS、Linux、Windows 三平台源码 CI 矩阵及发行包构建。 [发布验收](docs/lessons/release-checks.md) · [构建与校验记录](docs/lessons/package-validation.md)
+当前基线为 Niya 0.8.0，2026-12-09 检视提交 `8a43fce`。使用方法见 [README](README.md)，缺陷复现和四款 CLI 的对照见[工程评估](docs/research/niya-0.8-review.md)。
 
 ## 已可用
 
@@ -10,9 +10,34 @@
 | 终端与模型运行 | 全屏和普通终端模式、`Ctrl+R`、实时 `!` 输出、拖选和命令复制。支持轮数上限、错误分类与重试、循环检测、空回复恢复、缓存身份、用量回执。 |
 | 长任务与扩展 | 持久 Goal 与零工具 verifier、Shell hooks、工具输出 taint 与已知凭据脱敏。子 Agent 支持 profiles、后台、续跑、有限嵌套、worktree 与结构化报告。 |
 | 集成 | Pi 风格 JSONL/RPC、Nim 嵌入 SDK、ACP v1/v2、带权限对话框及有界事件重放的 HTTP/SSE、MCP stdio/HTTP/OAuth。 |
-| 平台 | CI 定义 macOS ARM64、Linux x64、Windows x64 矩阵。打包脚本生成三种平台的 x64 和 ARM64 发行包。 |
+| 平台 | CI 定义 macOS ARM64、Linux x64、Windows x64 矩阵。默认打包 x64，ARM64 通过单独脚本构建。 |
+| 编程与自动化 | 只读 Plan Mode、TUI 评审、单文件多块修改、编辑后 LSP 诊断、工具输出折叠与图片粘贴。Headless 支持预算、时限、Schema 子集和结果文件。 |
+| 权限与诊断 | 默认 `auto`，可通过 `/mode` 切换 `yolo`。进程沙箱单独选择。`/status` 显示运行状态，`niya doctor`、Shell 补全可用。 |
 
-## 本次修复（v0.7.0）
+## 验证范围
+
+| 环境 | 对应版本与证据 |
+| --- | --- |
+| 本机 macOS ARM64 | `8a43fce`、Nim 2.4.2，`nimble test` 137 项通过。另有三项独立复现，长日志内存增长来自源码检查。 [工程评估](docs/research/niya-0.8-review.md) |
+| GitHub Actions | 同一提交的 macOS ARM64、Linux x64、Windows x64 均在 Nim 套件失败。三者都未通过终端颜色断言，Windows 另有会话修复与回退属性用例失败。 [本次 CI](https://github.com/zhimoe/niya/actions/runs/48240648734) · [用例](tests/test_properties.nim) |
+| 历史包与编辑器 | 0.6.0 构建、校验值、Wine 和 Linux 容器验证见[构建记录](docs/lessons/package-validation.md)。Zed 1.30.2 的对话、流式和审批实测对应 `e8e7f83`。当前发行包的原生 Windows IME、剪贴板以及真实编辑器的取消、恢复仍需复测。 [ACP 验收](docs/lessons/acp-acceptance.md) |
+
+## 发布与正确性
+
+- 修复当前 CI 的终端颜色断言和 Windows 会话用例，重跑同一源码矩阵，再记录后续 ACP、HTTP、PTY 和 Windows 控制台步骤。 [发布验收](docs/lessons/release-checks.md)
+- 分别覆盖模型工具、用户 `!`、RPC、附件、MCP、hooks 的权限和取消路径。补充损坏父链与外部 Pi 条目的跨协议对照，以及只读卷、权限错误下 rewind journal 的中断恢复。
+- 在原生 Windows、Zed 和 Neovim 用待发布版本验证终端恢复、关闭、权限响应与会话续接。 [Windows](docs/lessons/windows-console.md) · [编辑器](docs/lessons/acp-acceptance.md)
+
+## 编程与自动化待办
+
+1. 修复评审结果被批准为计划、子进程关闭输出后的超时、Schema 静默接受不支持的约束。对照步骤和预期结果见[缺陷与验收](docs/research/niya-0.8-review.md#缺陷与验收)。
+2. 支持跨文件补丁预览、冲突预检和恢复；提供可在 CI 选择基线或 commit 的结构化评审。验证 worktree 的修改能被父会话审查和整合。
+3. 支持会话内后台 Shell，运行中流式保存长日志，验证查看、取消、退出码及峰值内存。
+4. 按真实任务评估多目录工作区、可锁版本的团队资源包。计划草案的持久化、批准版本与阶段交接仍待实现。
+5. 固定 Pi 版本测试 RPC 内容块、取消后的队列、压缩与扩展事件；补充预算、截断、取消和失败输出文件的组合测试。
+6. 按需求推进 MCP 延迟连接、动态工具列表、资源模板与结构化结果；评估 Windows 进程沙箱、模型目录刷新与原生登录、跨工作区会话搜索与归档、交互式 Shell PTY、键盘选区复制、格式化，以及浏览器 Skill/MCP。其他候选项包括独立侧问、跨进程后台任务、逐请求用量归因、配置来源展示和通用键位定制。 [集成调研](docs/research/agent-integrations.md)
+
+## v0.7.0 开发记录（历史）
 
 - 内存模型迁移至 Nim 2.4+ `--mm:yrc`，消除全部应用层 `CycleCreated` 警告，并释放工作线程级 OpenSSL `SSL_CTX` 与 `asyncdispatch` 选择器；修复 Windows `sdk.nim` 重复 `close()` 导致的 `CRITICAL_SECTION` 崩溃。
 - 收紧 OS 沙箱与安全边界：macOS Seatbelt 与 Linux `bwrap`（严格 `--unshare-user`）默认遮罩 `$HOME` 并按白名单挂载工具链目录；`smStrict` 下补齐敏感文件读拦截；危险命令检测做引号/空白/拆参归一化；子 Agent worktree 迁出 `agentDir` 解决与 `--sandbox` 互斥；`auth.json`/`trust.json` 改为先 `0600` 临时文件再原子替换；新增 JWT、`Basic` 认证头与 AWS Secret Key 脱敏。
@@ -31,41 +56,4 @@
 - 进阶子 Agent 回归改为按 JSON 事件类型读取。Linux 沙箱回归分别验证工作区内的 Shell 退出码与宿主文件在越界写入后保持原样。CI 显式安装 bubblewrap。
 - Windows 包说明已从旧文档路径解耦。macOS 包静态链接 OpenSSL 3，Linux 包将 glibc 2.28 作为构建目标。
 
-## 验证范围
-
-| 环境 | 结果 |
-| --- | --- |
-| macOS ARM64 · Nim 2.4.2 | `nimble test` 通过 111 个用例，七组独立回归（HTTP/SSE、PTY 滚动、PTY 回退、ACP、子 Agent、进阶子 Agent、Goal/hooks）通过。ARM64 与 x64 发行版启动、ACP 与 HTTP/SSE 通过，x64 通过 Rosetta 运行。 |
-| Ubuntu 24.04 ARM64 容器 · Nim 2.4.2 | 使用真实 bubblewrap 的 `nimble test` 通过 98 个用例，SDK 示例通过。Linux ARM64 和 x64 发行二进制均通过 PTY、rewind、进阶子 Agent、ACP、HTTP/SSE、Goal/hooks 回归。 |
-| Windows x64 / ARM64 | 两包的 PE 位宽、机器类型、OpenSSL DLL 与证书包已检查。x64 在 Wine 11.0 下通过启动、帮助、无效沙箱参数拒绝及本地模拟模型往返。Windows ARM64 运行和两种架构的原生控制台仍待复测。 |
-| GitHub Actions · `f0ea2c2` | Linux x64 与 Windows x64 的 Nim 套件失败。 [失败详情](docs/lessons/package-validation.md#推送后的源码-ci) · [CI 记录](https://github.com/zhimoe/niya/actions/runs/46821380413) |
-| 真实编辑器 · `e8e7f83` | 已有 Zed 1.30.2 对话、流式更新、权限批准实测。Neovim 与真实编辑器中的取消、恢复需要补测。 [ACP 验收](docs/lessons/acp-acceptance.md) |
-
-## P0 · 正确性与发布门槛
-
-| 待补 | 证据与验收 |
-| --- | --- |
-| 会话异常恢复 | 不完整工具事务已自动补齐并可在下一轮落盘修复；继续补充损坏父链与扩展条目跨协议对照用例。 [会话存储](src/niya/session.nim) |
-| 回退中断与部分失败恢复 | 单文件失败已阻止游标撕裂、记录 `partial_failure` journal，并已补齐 CLI/TUI/RPC/HTTP 一键 `resume`/`rollback`/`clear` 恢复闭环；仍待在跨平台文件权限/只读卷场景补充崩溃注入验收。 [回退执行](src/niya/rewind.nim) |
-| 权限边界覆盖 | 进一步覆盖网络、凭据及模型工具、TUI `!`、RPC Bash、附件、配置命令、MCP 和 hooks 的权限路径。验证强制停止子 Agent 时沙箱临时目录的回收。 [沙箱](src/niya/sandbox.nim) |
-| 远端 CI 回归 | 补采 Linux x64 上 bubblewrap 的 stderr，确认工作区可写测试失败原因。复核 Windows x64 的长路径快照、子 Agent 输出与 hook stderr，随后跑完整源码矩阵。 [失败详情](docs/lessons/package-validation.md#推送后的源码-ci) |
-| Windows 原生验收 | 用待发布包核对受限模式的错误、ACP 管道、HTTP 端口发现、SSE 和权限卡，并记录原生 CMD/Windows Terminal 的 IME、剪贴板与退出恢复。 [发布验收](docs/lessons/release-checks.md) |
-
-## P1 · 编程与自动化
-
-| 待补 | 验收重点 |
-| --- | --- |
-| Pi 协议精确对照 | 固定 Pi 版本和客户端验证内容块边界、abort 后的队列、重试、压缩和扩展事件。保留已公开字段。 |
-| Headless 结果与预算 | 提供最终 JSON、Schema、输出文件、总时限及用量预算。验证普通回复、截断、取消和超过预算的退出与输出。 |
-| Git 评审和跨文件修改 | 增加只读 review、基线选择与带文件行号的结构化 findings。补多文件补丁预览及部分失败处理。 |
-| 计划与阶段交接 | 只读 Plan Mode 通过工具策略约束。计划和清单可恢复，批准后再切换到执行。评估附带未完成项的模型主动 handoff。 |
-| HTTP 与编辑器生命周期 | HTTP 会话操作已串行化，SSE 队列溢出与旧游标截断已显式推送 `resync_required`；仍待在真实编辑器（Neovim 与 Zed）中复测取消、恢复、关闭及权限响应。 [SSE 实现](src/niya/serve.nim) · [ACP 验收](docs/lessons/acp-acceptance.md) |
-| 诊断与发布 | 加入 `doctor`、配置来源、Shell 补全，验证可复用的打包与安装路径。统一披露 Linux 沙箱依赖和 Windows 平台能力。 |
-
-## P2 · 按使用需求推进
-
-- **权限、模型与扩展**。细粒度 allow/ask/deny 规则、Windows 进程沙箱、模型目录刷新与原生登录、跨请求用量归因、可复用命令及资源包锁定。
-- **MCP**。延迟连接、动态工具列表、资源模板、结构化结果保真和能力协商。保留已有 OAuth 和 deferred 工具覆盖。
-- **会话与并行**。跨工作区搜索、归档、独立侧问、主会话多根目录、跨进程后台任务、交互式 Shell PTY、子 Agent worktree 结果整合。
-- **交互与语义工具**。键盘选区复制、工具日志折叠、主题与通用快捷键、剪贴板图片、LSP 与格式化。
-- **浏览器与桌面**。先实测 Niya 的可选 Skill/MCP 接入，再评估结构化浏览器和桌面操作。 [集成调研](docs/research/agent-integrations.md)
+当时的本地 macOS ARM64 记录为 111 项 Nim 用例及七组独立回归通过，另有两种 macOS 包的启动、ACP 和 HTTP/SSE 验证（x64 使用 Rosetta）。

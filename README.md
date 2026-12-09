@@ -1,6 +1,6 @@
 # Niya
 
-**A fast, single-binary coding agent written in Nim — with zero external Nimble dependencies, OS-level sandboxing, crash-safe file rewind, and full [Pi](https://github.com/earendil-works/pi) configuration & session compatibility.**
+**A fast, single-binary coding agent written in Nim — with zero external Nimble dependencies, OS-level sandboxing, crash-safe file rewind, and support for [Pi](https://github.com/earendil-works/pi) settings and v3 JSONL sessions.**
 
 [![Nim](https://img.shields.io/badge/Nim-2.4%2B%20(--mm%3Ayrc)-FFE953?logo=nim&logoColor=111)](https://nim-lang.org/)
 [![Dependencies](https://img.shields.io/badge/Nimble%20deps-zero-2ea44f)](#build-from-source)
@@ -66,7 +66,7 @@ Niya reads configuration from `~/.pi/agent` by default (`%USERPROFILE%\.pi\agent
 
 ### Binary Packages
 
-Prebuilt archives are emitted to `dist/<platform>/<arch>` (`arm64` or `x64`):
+Packaging writes archives to `dist/<platform>/` and unpacked files to `dist/<platform>/<arch>/`.
 
 | Platform | Archive | Runtime Requirements |
 | --- | --- | --- |
@@ -97,6 +97,7 @@ Verify an extracted package with `./niya --version` (`.\niya.exe --version` in P
 - **Rich Multiline Editor:** History search (`Ctrl+R`), slash-command & symlink-safe `@file` completion, `$VISUAL`/`$EDITOR` editing (`Ctrl+G`) via `0600` temporary files, bracketed paste collapsing, live steering (`Enter`), follow-up queueing (`Alt+Enter` / `Ctrl+Q` on Windows, configurable via `app.message.followUp` in `~/.pi/agent/keybindings.json`), and interrupt-without-losing-draft (`Esc`).
 - **Plan Mode, Review, Collapsible Logs & Clipboard Images:** Use `/plan [task|approve|off]` to lock read-only tools while drafting and approving a plan before execution; `/review [base-ref]` for read-only diff review; `Ctrl+O` / `/expand` to toggle truncated tool outputs; and `Ctrl+V` / `/paste` to attach PNG screenshots from the OS clipboard.
 - **Optional Post-Edit LSP Diagnostics:** Enable `"lsp": {"enabled": true}` in `~/.pi/agent/settings.json` to lazily start configured/detected stdio language servers (`nimlangserver`, `typescript-language-server`, `pyright-langserver`, `gopls`, `rust-analyzer`) and feed post-edit compiler/type diagnostics back to the model.
+- **Runtime status.** `/status` shows the session directory, context usage, token counts and process memory.
 - **Local Commands & Copy:** `!cmd` runs a shell command and attaches its output to context; `!!cmd` runs locally only. Use `/diff`, `/search [query]`, `/copy`, or fullscreen mouse drag-to-copy.
 - **Program Status Protocol (OSC 7501):** Niya reports work, approvals, questions, and results via OSC 7501 so compatible terminals can surface pane status. Auto-enabled in direct Rex panes; set `NIYA_PROGRAM_STATUS=1` to enable in other compatible terminals or `NIYA_PROGRAM_STATUS=0` to disable it. [Protocol notes and integration test](docs/research/program-status.md)
 - **Herdr Integration:** Automatically registers live agent status (idle, working, waiting for decision) in [Herdr](https://herdr.dev/tui/docs/configuration/#custom-command-keybindings). Optional launch keybinding in `~/.config/herdr/config.toml`:
@@ -111,14 +112,14 @@ command = "niya"
 
 ### 3. Security Boundaries, OS Sandboxing & Transcript Safety
 
-- **Default `balanced` mode:** The file tools can create new files and edit clean tracked files in the current Git workspace or an isolated subagent worktree. They can also create files under system temp directories and keep editing files this session wrote while their versions match. Existing files with outside changes or in non-Git directories require confirmation. In the TUI, ACP and HTTP API, approvals can cover further edits to the same version chain or creation of new files in one output directory for the active session.
-- **Shell in `balanced` mode:** Model-run Shell commands use a read-only workspace and write build artifacts and logs to `NIYA_SCRATCH_DIR` and the redirected temp directory. Niya cleans up scratch when the session closes or switches. Commands requesting broader access require approval, as do commands on systems where the scratch sandbox is unavailable. Headless runs block requests that require approval.
-- **Tool & Security Modes:** Limit tools via `--tools read,grep,find,ls` or `--no-tools`. Under `--security strict`, sensitive file reads (e.g., `auth.json`, `.env`, `~/.ssh/id_rsa`) require explicit approval even when OS sandboxing is off, and command risk classification normalizes quotes, escapes, and split flags. User-scoped `"permissions": {"allow": [...], "ask": [...], "deny": [...]}` rules support glob matching (`bash(git status*)`, `write(docs/**)`, `read(**/*.secret)`) with `deny > ask > allow` precedence.
+- **Permission mode.** `--security auto` is the default. Ordinary workspace edits can proceed even on uncommitted or non-Git files. New files in system temp directories are also allowed. Outside-workspace writes generally require approval. Protected credential, Git and agent metadata writes require a separate decision. In headless mode, a required approval blocks the operation.
+- **Model shell.** In auto mode, ordinary commands run directly. Commands classified as dangerous or matching an ask rule require approval. Select `--sandbox read-only` or `--sandbox workspace-write` for OS process isolation. The default is `off`. Restricted subprocess execution is implemented on macOS and Linux.
+- **Changing permissions.** Use `/mode status`, `/mode auto`, `/mode yolo`, or Shift+Tab in the interactive editor. `--yolo` selects `--security yolo` at startup. YOLO skips ordinary file and Shell approval prompts. Explicit deny rules, protected file writes and an explicitly enabled sandbox still apply. Limit available tools with `--tools read,grep,find,ls` or `--no-tools`. User-scoped `permissions.allow`, `ask` and `deny` lists match tool/target patterns such as `write(docs/**)`. [Permission implementation](src/niya/trust.nim)
 - **OS Process Sandbox (`--sandbox read-only` | `--sandbox workspace-write`):**
   - **macOS (Seatbelt):** Denies `$HOME` reads broadly and denies all network access; selectively permits the workspace, private scratch directory, and read-only toolchain paths while explicitly blocking `agentDir`, `.ssh`, `.aws`, `.kube`, `.gnupg`, `.netrc`, and `.git/hooks`/`config` writes.
   - **Linux (`bubblewrap`):** Fails closed with strict `--unshare-user --unshare-ipc --unshare-pid --unshare-net`, masks `$HOME` behind a read-only tmpfs, and selectively binds only the workspace, scratch, and toolchain directories.
 - **Atomic Credential Storage:** `auth.json` is written to a `0600` temporary file before writing secret bytes and atomically moved into place.
-- **Transcript Safety:** External outputs (tools, files, shell, MCP, subagents, hooks) are framed in `<untrusted-data source="...">` tags with escape hardening, and secrets (provider API keys, `Bearer`/`Basic` auth headers, JWTs, `AWS_SECRET_ACCESS_KEY`, PEM private keys) are redacted before persistence, events, hooks, or checkpoint export. User-scoped settings prevent untrusted project configs from weakening safety controls. See [Transcript safety](docs/architecture/transcript-safety.md).
+- **Transcript safety.** By default Niya redacts recognized credential patterns from final tool-result text and diffs before recording the result. It frames external tool-result text when building model requests. Live Shell output and incremental tool events can contain original text. The user-level `safety` settings control redaction and framing. [Transcript safety](docs/architecture/transcript-safety.md)
 
 ```json
 {
@@ -133,7 +134,7 @@ command = "niya"
 
 - **Pi v3 JSONL + Single-Writer Lock:** Resumes, branches, compacts, and exports (HTML/Markdown/JSONL) Pi v3 sessions. OS-backed file locks guarantee one writer per session and release cleanly on exit or crash; malformed lines are reported and preserved without corrupting subsequent writes.
 - **Persistent Usage Accounting:** Tracks and restores token/cost usage across assistant turns, context compaction, Goal verifier checks, and subagents across session reloads.
-- **Rewind & Recovery:** Every `write`/`edit` mutation records before/after snapshots beside the session (`<session>.jsonl.files/`). Interrupted multi-file rewinds preserve a recovery journal instead of half-moving the conversation branch.
+- **Rewind & Recovery:** Eligible `write`/`edit` mutations record before/after snapshots beside a persisted session (`<session>.jsonl.files/`). The per-file snapshot limit is 8 MiB for each version. Interrupted multi-file rewinds preserve a recovery journal instead of half-moving the conversation branch.
 
 ```sh
 niya log                                  # inspect the session tree
@@ -141,7 +142,7 @@ niya rewind <entry-id>                    # restore branch + tracked files
 niya rewind <entry-id> --dry-run          # preview restored/deleted files
 niya rewind <entry-id> --no-files         # move conversation branch only
 niya rewind <entry-id> --force            # overwrite user-modified files too
-niya rewind recover status|resume|rollback
+niya rewind recover status                # inspect a pending recovery journal
 niya checkpoint export <session> <dir>    # portable session + redacted snapshots
 niya checkpoint import <dir>              # resume in another workspace/machine
 ```
@@ -192,7 +193,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 ### 7. Headless Exit Codes
 
-Print (`-p`) and JSONL (`--mode json`) runs return deterministic exit codes (also reported in `agent_end`):
+Print (`-p`) and JSONL (`--mode json`) runs use the process exit codes below. In JSONL mode, final output validation happens after `agent_end`. A validation failure adds a `schema_error` event and sets exit code 6. The validator implements a Schema subset. In 0.8.0, use `enum` for fixed values because `const` is ignored. [Validator](src/niya/jsonschema.nim) · [Known limitations](docs/research/niya-0.8-review.md)
 
 | Code | Meaning |
 | --- | --- |
@@ -210,7 +211,7 @@ Print (`-p`) and JSONL (`--mode json`) runs return deterministic exit codes (als
 ## Testing & Verification
 
 ```sh
-# Build release binary and run full Nim unit & integration test suite (125 tests)
+# Build release binary and run full Nim unit & integration test suite
 nimble test
 
 # Type-check the embedding SDK example
@@ -235,7 +236,7 @@ python3 tests/check_goal_hooks.py "$PWD/niya"
 - [Embedding SDK](docs/architecture/sdk.md) — driving Niya from Nim code
 - [Transcript safety](docs/architecture/transcript-safety.md) · [Hooks](docs/architecture/hooks.md) · [Goal mode](docs/architecture/goal-mode.md)
 - [TUI rendering conventions](docs/lessons/tui-rendering.md) · [ACP acceptance](docs/lessons/acp-acceptance.md) · [Release checks](docs/lessons/release-checks.md)
-- [Roadmap & remaining work](TODO.md)
+- [0.8.0 engineering review and CLI comparison](docs/research/niya-0.8-review.md) · [Roadmap & remaining work](TODO.md)
 
 ## License
 

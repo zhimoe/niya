@@ -38,7 +38,7 @@ Goal Mode 把一个“完成条件”绑定到会话，并在每轮结束时用�
 - `armed`：目标有效，每轮结束检查。
 - `satisfied`：verifier 判定完成，目标退役。
 - `cancelled`：用户取消。
-- `paused`：用户中断或显式暂停；不自动继续，下次 prompt 后可继续检查。
+- `paused`：显式暂停；执行 `/goal resume` 后恢复检查。
 
 检查记录最多保留 50 条。
 
@@ -102,10 +102,10 @@ Verifier 是一个**无工具、单次调用**的模型请求：
 ## 客户端接口
 
 - TUI：`/goal <text>`、`/goal`、`/goal cancel`、`/goal pause`、`/goal resume`。
-- RPC：`set_goal`、`get_goal`、`cancel_goal`。
-- HTTP：`GET/POST /v1/sessions/{id}/goal`、`POST .../goal/cancel`。
-- SDK：`setGoal`、`goal`、`cancelGoal`。
-- ACP：作为 `_niya/goal` 扩展或 `session/set_config_option` 的 Niya 扩展；不改变 ACP 标准方法。
+- RPC：`set_goal`、`get_goal`、`pause_goal`、`resume_goal`、`cancel_goal`。
+- HTTP：`GET/POST /v1/sessions/{id}/goal`。生命周期操作使用 `POST .../goal/pause`、`.../resume` 或 `.../cancel`。
+- SDK：`setGoal`、`goal`、`pauseGoal`、`resumeGoal`、`cancelGoal`。
+- ACP：调用 `_niya/goal`，通过 `action` 选择 `get`、`set`（或 `arm`）、`pause`、`resume`、`cancel`。 [ACP 分派](../../src/niya/acp.nim)
 
 ## 安全
 

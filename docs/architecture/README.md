@@ -4,7 +4,7 @@
 
 The CLI loads user settings, resolves project trust, and loads the permitted workspace configuration. It opens a session and selects the TUI, print mode, JSONL stream, or stdio RPC. ACP, HTTP and the Nim SDK build the same agent runtime through `runtime_factory.nim`, without loading the TUI.
 
-The agent expands file references, skills, and prompt templates. It combines the active session branch with instructions and tool schemas, repairing any incomplete tool transactions left by a prior crash, then sends the request to the selected provider. Provider adapters translate requests and responses into shared message and stream event types. Consecutive built-in read-only tool calls (`read`, `ls`, `find`, `grep`) execute concurrently in bounded worker threads and commit their results in deterministic call order; mutating and interactive tools run sequentially. Interactive frontends (TUI, RPC, ACP) run each turn on a background `turn_runner.nim` thread so UI input, scrolling, cancellation, and modal dialogs stay decoupled from blocking provider and tool I/O without monkey-patching provider idle callbacks.
+The agent expands file references, skills, and prompt templates. It combines the active session branch with instructions and tool schemas, repairing any incomplete tool transactions left by a prior crash, then sends the request to the selected provider. Provider adapters translate requests and responses into shared message and stream event types. Consecutive built-in read-only tool calls (`read`, `ls`, `find`, `grep`) execute concurrently in bounded worker threads and commit their results in deterministic call order; mutating and interactive tools run sequentially. The fullscreen TUI, RPC and ACP frontends run each turn on a background `turn_runner.nim` thread so UI input, scrolling, cancellation, and modal dialogs stay decoupled from blocking provider and tool I/O without monkey-patching provider idle callbacks.
 
 The terminal interface renders stream events above the editor. Fullscreen mode keeps a bounded transcript (`DefaultMaxTranscriptLines = 20_000`) above a fixed input dock, pruning oldest rows while keeping segment indices and sticky headers consistent. Resuming a session or selecting a branch rebuilds the transcript from the active entries. Niya records the branch cursor beside the Pi-compatible JSONL and ignores it once that log changes. Active-branch context reconstruction is cached by session revision, and session listing streams JSONL headers/metadata with an `(mtime, size)` cache.
 
@@ -16,7 +16,7 @@ The CLI owns argument validation for the terminal, RPC, ACP and HTTP entry point
 
 Each runtime owns its active session, provider registry, tools, MCP connections and sandbox resources. `runtime_factory.nim` builds a bundle for ACP, HTTP and the SDK. Closing a bundle releases the session writer lock, MCP connections, sandbox scratch and child processes. The HTTP adapter gives each session its own worker thread and bounds concurrent sessions and event history.
 
-The file tools use the workspace policy directly. Shell commands, stdio MCP and hooks use the process sandbox when enabled. Model requests and configured HTTP MCP use Niya's HTTP client. Keep approval, OS process isolation, transport authorization and transcript redaction distinct when reviewing a new entry point.
+The runtime defaults to `auto` permissions and an `off` process sandbox. The TUI can switch the active permission mode between `auto` and `yolo`. File tools apply path checks and permission rules directly. Shell commands, stdio MCP and hooks use the process sandbox when enabled. Model requests and configured HTTP MCP use Niya's HTTP client. Keep approval, OS process isolation, transport authorization and transcript redaction distinct when reviewing a new entry point.
 
 ## Sessions and file rewind
 
@@ -25,19 +25,19 @@ An unknown Pi entry with an ID and type stays in the tree and in forks with its 
 
 `write` and `edit` produce before/after mutations. The runtime stores file bytes by SHA-256 in `<session>.jsonl.files/blobs/` and associates them with the tool-result entry in `index.jsonl`. Rewind finds the common ancestor of the source and target. It undoes tracked changes along the source path, reapplies changes along the target path and then moves the session cursor. A content check before each file operation protects subsequent user edits by default. The rewind journal records the intended file operations; if any file restore or deletion fails, Niya leaves the session branch cursor unchanged, records per-file outcomes (`partial_failure`) in the journal, and exposes one-click journal resume, rollback, inspection, and clearing through `session_ops.nim` across CLI (`niya rewind recover`), TUI (`/rewind resume|rollback|clear`), RPC (`recover_rewind_journal`), and HTTP (`POST /rewind/journal`).
 
-Checkpoint export bundles the session and its snapshots, redacts known credential patterns in session text, and omits snapshot blobs that match those patterns. Shell commands, MCP tools and editors have their own write paths outside the file snapshot mechanism. See the [rewind commands](../../README.md#rewind-and-checkpoints).
+Checkpoint export bundles the session and its snapshots, redacts known credential patterns in session text, and omits snapshot blobs that match those patterns. Shell commands, MCP tools and editors have their own write paths outside the file snapshot mechanism. See the [rewind commands](../../README.md#4-session-trees-crash-safe-rewind--checkpoints).
 
 ## Child processes
 
 The subagent manager launches a worker through a private JSONL pipe. Profiles narrow the inherited tool list and permissions. A worker starts from a task or a forked context, can persist a linked session, and can accept follow-ups on the same workspace. Nested spawning is opt-in per profile and depth is capped. Background jobs report to the owning runtime, which closes its worker processes on shutdown.
 
-Git worktree isolation starts from the parent's committed `HEAD`. Niya removes unchanged worktrees and reports changed ones with their branch and diff summary for review. Structured reports are validated against the profile's JSON Schema subset. See the [subagent commands and profiles](../../README.md#subagents).
+Git worktree isolation starts from the parent's committed `HEAD`. Niya removes unchanged worktrees and reports changed ones with their branch and diff summary for review. Structured reports are validated against the profile's JSON Schema subset. See the [subagent commands and profiles](../../README.md#5-subagents-goal-mode-hooks--mcp).
 
 ## Clients and extension points
 
 - The [Nim SDK](sdk.md) exposes `NiyaAgent`, options, events and turn controls.
 - ACP negotiates v1 or v2 on stdio and routes client permission requests through the runtime. See the [Zed acceptance record](../lessons/acp-acceptance.md).
-- The loopback HTTP server gives each session a worker thread that exclusively owns `AgentRuntime` access; all session operations (`prompt`, `compact`, `model`, `thinking`, `messages`, `tree`, `stats`, `fork`, `goal`, `rewind`) are serialized on that worker and return `409` while a turn or mutating op is active. Closing a session awaits worker exit and active SSE/RPC callers asynchronously without blocking the event loop, then explicitly destroys the session's channel and locks. Permission dialogs and agent events flow over SSE; reconnect uses `Last-Event-ID` over a bounded 512-event history, and either a stale cursor (`history_truncated`) or a slow-client queue overflow (`queue_overflow`) emits an explicit `resync_required` event. See the [HTTP entry points](../../README.md#editors-and-http).
+- The loopback HTTP server gives each session a worker thread that exclusively owns `AgentRuntime` access; the worker serializes runtime access. Operations that require an idle session return `409` while busy. Selected reads, including goal status, can use cached metadata. Closing a session awaits worker exit and active SSE/RPC callers asynchronously without blocking the event loop, then explicitly destroys the session's channel and locks. Permission dialogs and agent events flow over SSE; reconnect uses `Last-Event-ID` over a bounded 512-event history, and either a stale cursor (`history_truncated`) or a slow-client queue overflow (`queue_overflow`) emits an explicit `resync_required` event. See the [HTTP entry points](../../README.md#6-local-http--sse-server--editor-acp).
 - [Transcript safety](transcript-safety.md) documents tool-result framing and credential redaction. [Hooks](hooks.md) and [Goal mode](goal-mode.md) document the lifecycle events, verifier and configuration contracts.
 
 ## Modules
@@ -66,7 +66,7 @@ Git worktree isolation starts from the parent's committed `HEAD`. Niya removes u
 | `src/niya/subagent_profiles.nim` | Discover and validate Markdown agent profiles; narrow parent tools and permissions. |
 | `src/niya/subagents.nim` | Supervisor for foreground/background workers, follow-up tasks, nested workers, worktrees, reports, and the spawn/send/list/wait/cancel tools. |
 | `src/niya/subagent_worker.nim` | Private child entry point: profile tools, optional persisted session, sandbox, context fork, structured report validation, and follow-up frames. |
-| `src/niya/jsonschema.nim` | Validate structured sub-agent reports against a JSON Schema subset. |
+| `src/niya/jsonschema.nim` | Validate headless output and structured sub-agent reports against a JSON Schema subset. |
 | `src/niya/worktree.nim` | Create, summarize, keep, and remove isolated Git worktrees. |
 | `src/niya/redaction.nim` | Detect known token formats and redact complete credentials from external text and structured reports. |
 | `src/niya/taint.nim` | Frame external tool output for provider requests without changing stored session text. |
@@ -79,11 +79,14 @@ Git worktree isolation starts from the parent's committed `HEAD`. Niya removes u
 | `src/niya/storage_paths.nim` | Use extended Windows paths for session, snapshot and checkpoint I/O while keeping paths in stored data and CLI output portable. |
 | `src/niya/agent.nim` | Run model and tool turns, manage queued messages, and compact history. |
 | `src/niya/loopguard.nim` | Detect repeated identical tool calls and emit warnings or stop runaway loops. |
-| `src/niya/workspace_diff.nim` | Capture staged, unstaged, and untracked Git workspace changes for `/diff` and goal verification. |
+| `src/niya/workspace_diff.nim` | Capture staged, unstaged, and untracked Git workspace changes for `/diff`, `/review` and goal verification, including base-ref comparison for review. |
 | `src/niya/amber_theme.nim` | Amber dark and light 256-color / truecolor terminal palettes and theme selection. |
 | `src/niya/brand.nim` | Brand mark, spinner frames, and wordmark constants. |
 | `src/niya/herdr.nim` | Report interactive agent state (idle, working, blocked) to Herdr panes. |
 | `src/niya/utf8.nim` | UTF-8 validation, safe truncation boundaries, and JSON UTF-8 encoding. |
+| `src/niya/program_status.nim` | Publish OSC 7501 state updates for compatible interactive terminals. |
+| `src/niya/doctor.nim` | Check local runtime prerequisites and generate shell completions. |
+| `src/niya/lsp.nim` | Obtain post-edit diagnostics from configured or detected language servers. |
 | `src/niya/release_info.nim` | Build version metadata constant (`NiyaVersion`). |
 | `src/niya/terminal_io.nim` | Decode POSIX and Windows console input, measure terminal width, and handle clipboard output. |
 | `src/niya/keybindings.nim` | Load the follow-up shortcut from Pi's keybinding configuration. |
@@ -92,7 +95,7 @@ Git worktree isolation starts from the parent's committed `HEAD`. Niya removes u
 | `src/niya/tui.nim` | Render the transcript and editor, dispatch slash commands, and handle interactive input during replies. |
 | `src/niya/viewport.nim` | Compose fullscreen frames, manage the scroll position, and compute terminal row differences. |
 | `src/niya/rpc.nim` | Receive JSONL commands and send responses, agent events, and dialog requests. |
-| `src/niya/sandbox.nim` | Configure restricted process execution and define the reserved CodeMode engine interface. |
+| `src/niya/sandbox.nim` | Configure Seatbelt or bubblewrap and clean up private scratch directories. |
 | `src/niya/mcp_oauth.nim` | Discover HTTP authorization servers, run PKCE login, and manage OAuth credentials. |
 
 ## Integration points

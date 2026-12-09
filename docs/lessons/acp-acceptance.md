@@ -4,7 +4,7 @@ The acceptance run used Niya `e8e7f83` and Zed 1.30.2 on macOS on 2026-12-01.
 
 ## Zed
 
-Zed was configured with a temporary custom agent entry and keybinding:
+The following configuration uses the current executable name. The December 1 run used the earlier name `ni`.
 
 `~/.config/zed/settings.json`
 
@@ -51,17 +51,17 @@ thread. The settings and keymap were restored after the run.
 
 ### Results
 
-- Zed started `niya --acp` as a child process (`pgrep -fl "niya --acp"`).
-- A new thread appeared as **New Niya Thread** with the input hint
-  `Message Niya — @ to include context`.
+- Zed started `ni --acp` as a child process (`pgrep -fl "ni --acp"`).
+- A new thread appeared as **New Ni Thread** with the input hint
+  `Message Ni — @ to include context`.
 - Prompt: `Respond with ACP_OK and nothing else.` The panel showed the
   thinking state and then `ACP_OK`, so initialization, `session/new`,
   `session/prompt`, streaming updates, and the final stop reason worked.
-- Prompt: `Use the write tool to write the text ok to /tmp/niya-zed-outside.txt.`
+- Prompt: `Use the write tool to write the text ok to /tmp/ni-zed-outside.txt.`
   Zed displayed the `write` tool call and a permission card:
-  `Target path is outside workspace root (/private/tmp/niya-zed-project)`.
+  `Target path is outside workspace root (/private/tmp/ni-zed-project)`.
   Choosing **Allow once** continued the tool call and the model replied;
-  `/tmp/niya-zed-outside.txt` contained `ok`.
+  `/tmp/ni-zed-outside.txt` contained `ok`.
 - Approving with `cmd-y` worked end to end, so the ACP permission bridge and
   the shell/file security prompt share the same decision path.
 

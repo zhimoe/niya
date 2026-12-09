@@ -60,8 +60,9 @@ Hook 通过 stdin 收到 JSON：
   "toolCallId": "call_1",
   "toolArgs": {"path": "src/main.nim"},
   "toolOutput": "...",
-  "toolIsError": false,
-  "entryId": "..."
+  "file": "src/main.nim",
+  "prompt": "",
+  "lastReply": ""
 }
 ```
 
@@ -76,7 +77,7 @@ NIYA_FILE
 NIYA_MESSAGE
 ```
 
-Hook 的 stdout 用于回答，stderr 在退出码 2 时作为反馈。输出上限 256 KiB。
+Hook 的 stdout 用于回答，stderr 在退出码 2 时作为反馈。回传文本按 256 KiB 截断。
 
 退出码：
 
@@ -106,10 +107,10 @@ Hook 的 stdout 用于回答，stderr 在退出码 2 时作为反馈。输出上
 
 - Hook 命令由 POSIX shell 执行，Windows 上使用 Git Bash。找不到可用的 POSIX shell 时记录诊断。
 - stderr 单独捕获。Windows 路径按 Git Bash 的语法引用。启用进程沙箱时，捕获文件放在沙箱可写的临时目录。
-- 不继承 API key、OAuth token、MCP 凭据等敏感环境变量。只保留 `PATH`、`HOME`、`USER`、`SHELL`、`TERM`、`LANG`、`TZ`、`LC_*`、临时目录和 `NI_*`。
+- 不继承 API key、OAuth token、MCP 凭据等敏感环境变量。只保留 `PATH`、`HOME`、`USER`、`SHELL`、`TERM`、`LANG`、`TZ`、`LC_*`、临时目录以及 Windows 所需的系统路径。Niya 显式设置上文列出的调用信息。
 - 设置 `NIYA_HOOK=1`；hook 内部再次启动 Niya 时不会递归执行 hooks。
 - 若当前 sandbox 不为 `off`，使用 `SecurityPolicy.wrapProcess` 把 hook 放进同一文件/网络边界。
-- 受当前 `AbortFlag` 控制；Esc 或取消会终止 hook 进程树。
+- 进程捕获循环轮询当前 `AbortFlag` 并检查时限。输出管道提前关闭时的等待限制见[Shell 超时复现](../research/niya-0.8-review.md#缺陷与验收)。
 - Hook 输出在回灌模型前经过 `redactSecrets` 和 `untrusted-data` 包装。
 
 ## 集成点
@@ -124,7 +125,7 @@ Hook 的 stdout 用于回答，stderr 在退出码 2 时作为反馈。输出上
 
 - 用户级 hooks 视为用户自己的配置。
 - 项目级 hooks 默认忽略；开启 `hooks.allowProject` 后才在受信任项目上执行。
-- Hook 超时、崩溃、无效 JSON 不改变工具结果；只记录 notice。
+- Hook 执行异常或返回 0、2 以外的退出码时记录 notice。退出码为 0 且 stdout 是普通文本时，`user_prompt` 会将其加入上下文，`after_tool` 会将其追加到工具结果。
 - Hook 的拒绝优先于工具执行；`after_tool` 不能把错误结果改成成功结果。
 - hook 输出不能绕过 secret redaction 和 taint。
 
