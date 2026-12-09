@@ -387,7 +387,7 @@ proc defaultSettings*(): NiyaSettings =
     skills: @[],
     prompts: @[],
     enableSkillCommands: true,
-    securityMode: smBalanced
+    securityMode: smAuto
   )
 
 proc readJsonFileSafe*(path: string, diagnostics: var seq[string]): Option[JsonNode] =
@@ -598,9 +598,8 @@ proc mergeSettingsNode*(s: var NiyaSettings, node: JsonNode, baseDir: string, is
 
   if isUserScope and node.hasKey("securityMode") and node["securityMode"].kind == JString:
     case node["securityMode"].getStr().toLowerAscii()
-    of "strict": s.securityMode = smStrict
-    of "permissive": s.securityMode = smPermissive
-    else: s.securityMode = smBalanced
+    of "yolo": s.securityMode = smYolo
+    else: s.securityMode = smAuto
 
 # auth.json loading and saving
 

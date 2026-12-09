@@ -13,9 +13,8 @@ type
   ProfileMode* = enum
     pmInherit = "inherit"
     pmReadOnly = "read-only"
-    pmStrict = "strict"
-    pmBalanced = "balanced"
-    pmPermissive = "permissive"
+    pmAuto = "auto"
+    pmYolo = "yolo"
 
   SubagentContext* = enum
     scFresh = "fresh"
@@ -65,9 +64,8 @@ proc parseProfileMode(raw: string): Option[ProfileMode] =
   case raw.strip().toLowerAscii()
   of "", "inherit": some(pmInherit)
   of "read-only", "readonly", "read_only": some(pmReadOnly)
-  of "strict", "ask": some(pmStrict)
-  of "balanced", "auto": some(pmBalanced)
-  of "permissive", "yolo": some(pmPermissive)
+  of "auto": some(pmAuto)
+  of "yolo": some(pmYolo)
   else: none(ProfileMode)
 
 proc parseContextMode*(raw: string): Option[SubagentContext] =
@@ -283,9 +281,8 @@ proc effectiveTools*(profile: AgentProfile, parentTools: HashSet[string]): seq[s
 
 proc modeRank(mode: SecurityMode): int =
   case mode
-  of smStrict: 3
-  of smBalanced: 2
-  of smPermissive: 1
+  of smAuto: 2
+  of smYolo: 1
 
 proc stricterMode*(a, b: SecurityMode): SecurityMode =
   if modeRank(a) >= modeRank(b): a else: b
@@ -293,13 +290,12 @@ proc stricterMode*(a, b: SecurityMode): SecurityMode =
 proc effectiveSecurityMode*(profile: AgentProfile, parent: SecurityMode): SecurityMode =
   case profile.mode
   of pmInherit: parent
-  of pmReadOnly, pmStrict: stricterMode(parent, smStrict)
-  of pmBalanced: stricterMode(parent, smBalanced)
-  of pmPermissive: stricterMode(parent, smPermissive)
+  of pmReadOnly, pmAuto: stricterMode(parent, smAuto)
+  of pmYolo: stricterMode(parent, smYolo)
 
 proc effectiveReadOnly*(profile: AgentProfile, parent: SecurityMode): bool =
-  ## The worker has no interactive approval bridge, so strict ceilings are read-only.
-  profile.mode == pmReadOnly or effectiveSecurityMode(profile, parent) == smStrict
+  ## Read-only profiles restrict the worker to read-only workspace tools and sandbox.
+  profile.mode == pmReadOnly
 
 proc effectiveMaxTurns*(profile: AgentProfile, parentRemaining: int): int =
   let wanted = if profile.maxTurns > 0: profile.maxTurns else: SubagentDefaultMaxTurns

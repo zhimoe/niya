@@ -199,9 +199,9 @@ def main(niya, rex_binary):
             "api": "openai-completions", "apiKey": "local-test",
             "baseUrl": f"http://127.0.0.1:{model_server.server_port}/v1", "models": [{"id": "test"}],
         }}}), encoding="utf-8")
-        (agent_dir / "settings.json").write_text('{"shellPath":"/bin/sh"}', encoding="utf-8")
+        (agent_dir / "settings.json").write_text('{"shellPath":"/bin/sh","permissions":{"ask":["write(*)"]}}', encoding="utf-8")
         command = [str(niya), "--agent-dir", str(agent_dir), "--model", "mock/test", "--no-mcp",
-                   "--no-session", "--security", "strict", "--tools", "write,ask_question"]
+                   "--no-session", "--security", "auto", "--tools", "write,ask_question"]
 
         socket = Path(tmp) / "rex.sock"
         endpoint = "unix://" + str(socket)

@@ -232,7 +232,7 @@ _ni_completions() {
       COMPREPLY=( $(compgen -W "text json rpc" -- "$cur") )
       return 0 ;;
     --security)
-      COMPREPLY=( $(compgen -W "balanced strict permissive" -- "$cur") )
+      COMPREPLY=( $(compgen -W "auto yolo" -- "$cur") )
       return 0 ;;
     --sandbox)
       COMPREPLY=( $(compgen -W "off read-only workspace-write" -- "$cur") )
@@ -299,7 +299,7 @@ _niya() {
     '--model[Select model]:model:' \
     '--provider[Select provider]:provider:(openai anthropic google deepseek kimi-coding openrouter)' \
     '--thinking[Set reasoning effort]:level:(off minimal low medium high xhigh max)' \
-    '--security[Security policy]:mode:(balanced strict permissive)' \
+    '--security[Security policy]:mode:(auto yolo)' \
     '--sandbox[Process sandbox]:mode:(off read-only workspace-write)' \
     '--subagents[Enable parallel subagents]' \
     '--acp[Run ACP v1/v2 over stdio]' \
@@ -345,7 +345,7 @@ complete -c niya -n "__fish_seen_subcommand_from doctor" -l check-mcp -d "Test l
 
 complete -c niya -s p -l print -d "Run once and print reply"
 complete -c niya -l mode -x -a "text json rpc" -d "Output mode"
-complete -c niya -l security -x -a "balanced strict permissive" -d "Security policy"
+complete -c niya -l security -x -a "auto yolo" -d "Security policy"
 complete -c niya -l sandbox -x -a "off read-only workspace-write" -d "Process sandbox"
 complete -c niya -l thinking -x -a "off minimal low medium high xhigh max" -d "Thinking level"
 complete -c niya -l max-turns -x -d "Maximum agent turns"

@@ -18,10 +18,9 @@ proc optionValue*(args: openArray[string], index: var int): string =
 
 proc securityOption*(value: string): SecurityMode =
   case value.toLowerAscii()
-  of "strict": smStrict
-  of "balanced": smBalanced
-  of "permissive": smPermissive
-  else: raise newException(CliArgumentError, "--security expects strict, balanced, or permissive")
+  of "auto": smAuto
+  of "yolo": smYolo
+  else: raise newException(CliArgumentError, "--security expects auto or yolo")
 
 proc sandboxOption*(value: string): SandboxMode =
   case value.toLowerAscii()

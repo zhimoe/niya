@@ -10,7 +10,7 @@ proc runScript(command: string, event = heBeforeTool, toolName = "bash",
   defer: removeDir(root)
   var settings = defaultSettings()
   settings.hooks.enabled = true
-  let policy = newSecurityPolicy(root, root / "agent", smPermissive)
+  let policy = newSecurityPolicy(root, root / "agent", smYolo)
   let spec = HookSpec(matcher: "*", command: command, timeoutMs: timeoutMs)
   let inv = HookInvocation(event: event, settings: settings, policy: policy,
     cwd: root, sessionId: "test-session", toolName: toolName,
@@ -46,7 +46,7 @@ suite "Hooks":
     let root = getTempDir() / ("niya_hooks_match_" & $nowUnixMs())
     createDir(root)
     defer: removeDir(root)
-    let policy = newSecurityPolicy(root, root / "agent", smPermissive)
+    let policy = newSecurityPolicy(root, root / "agent", smYolo)
     let spec = HookSpec(matcher: "write,edit*", command: """echo '{"deny":"bad"}'""", timeoutMs: 5000)
     let read = HookInvocation(event: heBeforeTool, settings: settings, policy: policy,
       cwd: root, sessionId: "s", toolName: "read", toolArgs: %*{}, abort: newAbortFlag())

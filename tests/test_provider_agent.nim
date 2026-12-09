@@ -57,7 +57,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     let mcpMgr = McpManager(servers: initOrderedTable[string, McpServerSession](), diagnostics: @[], workspaceRoot: ws)
     let sess = newSessionManager(ws, tmp / "sessions", persist = true, sessionName = "Test Run")
     defer: sess.close()
-    let sec = newSecurityPolicy(ws, agentDir, smBalanced)
+    let sec = newSecurityPolicy(ws, agentDir, smAuto)
     let (dsReasoner, _) = provReg.resolveModel(cfg, "deepseek/deepseek-reasoner")
 
     var askInvoked = false
@@ -455,7 +455,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     let mcpMgr = McpManager(servers: initOrderedTable[string, McpServerSession](), diagnostics: @[], workspaceRoot: ws)
     let sess = newSessionManager(ws, tmp / "sessions", persist = true)
     defer: sess.close()
-    let sec = newSecurityPolicy(ws, agentDir, smBalanced)
+    let sec = newSecurityPolicy(ws, agentDir, smAuto)
     let (model, _) = provReg.resolveModel(cfg, "deepseek/deepseek-reasoner")
     let rt = newAgentRuntime(cfg = cfg, providerRegistry = provReg, toolRegistry = toolReg,
       mcpManager = mcpMgr, skills = @[], security = sec, session = sess,
@@ -505,7 +505,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     let toolReg = newToolRegistry(cfg.settings.defaultTools)
     let mcpMgr = McpManager(servers: initOrderedTable[string, McpServerSession](), diagnostics: @[], workspaceRoot: ws)
     let sess = newSessionManager(ws, tmp / "sessions", persist = false)
-    let sec = newSecurityPolicy(ws, agentDir, smBalanced)
+    let sec = newSecurityPolicy(ws, agentDir, smAuto)
     let (model, _) = provReg.resolveModel(cfg, "deepseek/deepseek-reasoner")
     let rt = newAgentRuntime(cfg = cfg, providerRegistry = provReg, toolRegistry = toolReg,
       mcpManager = mcpMgr, skills = @[], security = sec, session = sess,
@@ -600,7 +600,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     let reg = newProviderRegistry(cfg, mockTransport)
     let (model, _) = reg.resolveModel(cfg, "local/m", "", "")
     let rt = newAgentRuntime(cfg, reg, newToolRegistry(["read"]), nil, @[],
-      newSecurityPolicy(tmp, agentDir, smPermissive), reloaded, model, tlOff)
+      newSecurityPolicy(tmp, agentDir, smYolo), reloaded, model, tlOff)
 
     var notices: seq[string] = @[]
     let reply = rt.runPrompt("continue", onEvent = proc(ev: AgentEvent) =
@@ -659,7 +659,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     let sess = newSessionManager(tmp, tmp / "sessions", persist = false)
     defer: sess.close()
     let rt = newAgentRuntime(cfg, reg, newToolRegistry(["read", "ls", "find", "grep"]), nil, @[],
-      newSecurityPolicy(tmp, agentDir, smPermissive), sess, model, tlOff)
+      newSecurityPolicy(tmp, agentDir, smYolo), sess, model, tlOff)
 
     var endedIds: seq[string] = @[]
     var endedTexts: seq[string] = @[]
@@ -923,7 +923,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     let mcpMgr = McpManager(servers: initOrderedTable[string, McpServerSession](), diagnostics: @[], workspaceRoot: ws)
     let sess = newSessionManager(ws, tmp / "sessions", persist = false)
     defer: sess.close()
-    let sec = newSecurityPolicy(ws, agentDir, smBalanced)
+    let sec = newSecurityPolicy(ws, agentDir, smAuto)
     var (model, _) = provReg.resolveModel(cfg, "deepseek/deepseek-chat")
     model.cost = ModelPricing(input: 1000.0, output: 1000.0) # $0.001 per token for deterministic budget test
 

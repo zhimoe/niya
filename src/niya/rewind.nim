@@ -109,7 +109,7 @@ proc isRewindPathAllowed(cwd, path: string): tuple[ok: bool, reason: string] =
     return (false, "outside the session workspace")
   if isGitInternalPath(path):
     return (false, "inside .git")
-  let sec = newSecurityPolicy(cwd, "", smBalanced)
+  let sec = newSecurityPolicy(cwd, "", smAuto)
   let (sensitive, reason) = sec.isSensitivePath(path)
   if sensitive:
     return (false, reason)

@@ -132,18 +132,3 @@ proc closeSandbox*(policy: SecurityPolicy) =
     try: removeDir(policy.sandboxTempDir)
     except OSError: discard
     policy.sandboxTempDir = ""
-
-proc ensureScratchShell*(policy: SecurityPolicy) =
-  if policy.scratchDir.len == 0:
-    let dir = createTempDir("niya-session-", "")
-    try:
-      when defined(posix):
-        setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec})
-      policy.scratchDir = expandFilename(dir)
-    except CatchableError:
-      removeDir(dir)
-      raise
-  if policy.scratchShell.isNil:
-    let isolated = newSecurityPolicy(policy.cwd, policy.agentDir)
-    isolated.configureSandbox(sandboxReadOnly, policy.scratchDir)
-    policy.scratchShell = isolated.sandboxWrap

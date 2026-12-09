@@ -179,7 +179,7 @@ proc isSafeSessionId(id: string): bool =
   true
 
 proc validateAndRewriteIndex(sourceIndex, destIndex, targetCwd: string) =
-  let sec = newSecurityPolicy(targetCwd, "", smBalanced)
+  let sec = newSecurityPolicy(targetCwd, "", smAuto)
   var cleanedLines: seq[string] = @[]
   for rawLine in readFile(sourceIndex).splitLines():
     let line = rawLine.strip()

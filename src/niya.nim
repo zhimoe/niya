@@ -56,9 +56,9 @@ Options:
       --append-system-prompt <v>   Append text or file contents to system prompt (repeatable)
   -a, --approve                    Trust project .pi / .agents configuration for this run
   -na, --no-approve                Ignore project .pi / .agents configuration for this run
-      --security <mode>            Security policy: balanced (default), strict, permissive
+      --security <mode>            Security policy: auto (default), yolo
       --sandbox <mode>             Process sandbox: off (default), read-only, workspace-write
-      --yolo                       Alias for --security permissive
+      --yolo                       Alias for --security yolo
       --agent-dir <dir>            Override ~/.pi/agent directory
   -v, --version                    Print version and exit
   -h, --help                       Print help and exit
@@ -880,7 +880,7 @@ proc main(): int =
     of "--security":
       securityOv = some(securityOption(optionValue(rawArgs, i)))
     of "--yolo":
-      securityOv = some(smPermissive)
+      securityOv = some(smYolo)
     of "--sandbox":
       sandboxMode = sandboxOption(optionValue(rawArgs, i))
     of "--agent-dir":

@@ -64,7 +64,7 @@ suite "File snapshots and rewind":
     defer: sm.close()
     let startId = sm.appendMessage(newUserMessage("start"))
     let store = openFileSnapshotStore(sm).get()
-    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smYolo)
     discard recordChange(sm, store, policy, "call_1", "new.txt", none(string), some("hello"))
 
     let plan = planRewind(sm, store, startId)
@@ -83,7 +83,7 @@ suite "File snapshots and rewind":
     let startId = sm.appendMessage(newUserMessage("start"))
     writeFile(ws.cwd / "a.txt", "old")
     let store = openFileSnapshotStore(sm).get()
-    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smYolo)
     let toolId = recordChange(sm, store, policy, "call_1", "a.txt", some("old"), some("new"))
     check store.loadBlob(sha256Hex("old")) == some("old")
     check store.loadBlob(sha256Hex("new")) == some("new")
@@ -103,7 +103,7 @@ suite "File snapshots and rewind":
     let startId = sm.appendMessage(newUserMessage("start"))
     writeFile(ws.cwd / "a.txt", "v1")
     let store = openFileSnapshotStore(sm).get()
-    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smYolo)
     discard recordChange(sm, store, policy, "call_1", "a.txt", some("v1"), some("v2"))
     discard recordChange(sm, store, policy, "call_2", "a.txt", some("v2"), some("v3"))
     let plan = planRewind(sm, store, startId)
@@ -120,7 +120,7 @@ suite "File snapshots and rewind":
     let startId = sm.appendMessage(newUserMessage("start"))
     writeFile(ws.cwd / "a.txt", "base")
     let store = openFileSnapshotStore(sm).get()
-    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smYolo)
     let branchB = recordChange(sm, store, policy, "call_b", "a.txt", some("base"), some("branch-b"))
 
     check sm.branchTo(startId)
@@ -142,7 +142,7 @@ suite "File snapshots and rewind":
     let startId = sm.appendMessage(newUserMessage("start"))
     writeFile(ws.cwd / "a.txt", "base")
     let store = openFileSnapshotStore(sm).get()
-    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smYolo)
     discard recordChange(sm, store, policy, "call_1", "a.txt", some("base"), some("niya"))
     writeFile(ws.cwd / "a.txt", "user")
 
@@ -160,7 +160,7 @@ suite "File snapshots and rewind":
     let startId = sm.appendMessage(newUserMessage("start"))
     writeFile(ws.cwd / "a.txt", "base")
     let store = openFileSnapshotStore(sm).get()
-    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smYolo)
     discard recordChange(sm, store, policy, "call_1", "a.txt", some("base"), some("niya"))
     writeFile(ws.cwd / "a.txt", "user")
 
@@ -176,7 +176,7 @@ suite "File snapshots and rewind":
     defer: sm.close()
     discard sm.appendMessage(newUserMessage("start"))
     let store = openFileSnapshotStore(sm).get()
-    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smYolo)
     let outside = ws.root / "outside.txt"
     writeFile(outside, "outside")
     let prepared = store.prepare("call_1", "write", sm.cwd, policy, @[FileMutation(
@@ -199,7 +199,7 @@ suite "File snapshots and rewind":
     defer: sm.close()
     let startId = sm.appendMessage(newUserMessage("start"))
     let store = openFileSnapshotStore(sm).get()
-    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smYolo)
     let afterId = recordChange(sm, store, policy, "call_1", "blocked.txt", none(string), some("niya"))
 
     # Replace the tracked file with a non-empty directory so deleting it fails.
@@ -229,7 +229,7 @@ suite "File snapshots and rewind":
     defer: sm.close()
     let startId = sm.appendMessage(newUserMessage("start"))
     let store = openFileSnapshotStore(sm).get()
-    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smYolo)
     writeFile(ws.cwd / "a.txt", "v1")
     discard recordChange(sm, store, policy, "call_1", "a.txt", some("v1"), some("v2"))
     let afterId = recordChange(sm, store, policy, "call_2", "b.txt", none(string), some("created"))
@@ -263,7 +263,7 @@ suite "File snapshots and rewind":
     defer: sm.close()
     let startId = sm.appendMessage(newUserMessage("start"))
     let store = openFileSnapshotStore(sm).get()
-    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smYolo)
     writeFile(ws.cwd / "a.txt", "v1")
     discard recordChange(sm, store, policy, "call_1", "a.txt", some("v1"), some("v2"))
     let afterId = recordChange(sm, store, policy, "call_2", "b.txt", none(string), some("created"))
@@ -298,7 +298,7 @@ suite "File snapshots and rewind":
       let sm = newTestSession(ws.cwd, ws.sessions)
       let startId = sm.appendMessage(newUserMessage("start"))
       let store = openFileSnapshotStore(sm).get()
-      let policy = newSecurityPolicy(ws.cwd, agentDir, smPermissive)
+      let policy = newSecurityPolicy(ws.cwd, agentDir, smYolo)
       writeFile(ws.cwd / "a.txt", "base")
       discard recordChange(sm, store, policy, "call_1", "a.txt", some("base"), some("after"))
       discard recordChange(sm, store, policy, "call_2", "b.txt", none(string), some("new"))
@@ -338,7 +338,7 @@ suite "Rewind CLI":
       let startId = sm.appendMessage(newUserMessage("start"))
       writeFile(ws.cwd / "a.txt", "base")
       let store = openFileSnapshotStore(sm).get()
-      let policy = newSecurityPolicy(ws.cwd, agentDir, smPermissive)
+      let policy = newSecurityPolicy(ws.cwd, agentDir, smYolo)
       discard recordChange(sm, store, policy, "call_1", "a.txt", some("base"), some("after"))
       let sessionPath = sm.filePath
       sm.close()
@@ -388,7 +388,7 @@ suite "Checkpoints":
       defer: sm.close()
       let startId = sm.appendMessage(newUserMessage("start"))
       let store = openFileSnapshotStore(sm).get()
-      let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+      let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smYolo)
       discard recordChange(sm, store, policy, "call_1", "a.txt", none(string), some("after"))
       require sm.filePath.len > 260
       check findSessionByExactId(sessionsRoot, ws.cwd, sm.id) == some(sm.filePath)
@@ -411,7 +411,7 @@ suite "Checkpoints":
     let startId = sm.appendMessage(newUserMessage("start"))
     writeFile(ws.cwd / "a.txt", "base")
     let store = openFileSnapshotStore(sm).get()
-    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smYolo)
     discard recordChange(sm, store, policy, "call_1", "a.txt", some("base"), some("after"))
     discard sm.appendMessage(newUserMessage("next"))
     let bundle = ws.root / "bundle"
@@ -450,7 +450,7 @@ suite "Checkpoints":
     defer: sm.close()
     discard sm.appendMessage(newUserMessage("start"))
     let store = openFileSnapshotStore(sm).get()
-    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smPermissive)
+    let policy = newSecurityPolicy(ws.cwd, ws.root / "agent", smYolo)
     discard recordChange(sm, store, policy, "call_1", "a.txt", none(string),
       some("token sk-ant-verysecretvalue"))
     let bundle = ws.root / "bundle"

@@ -136,8 +136,8 @@ suite "Config, Auth, Models, and Trust Security":
     check resolveProjectTrust(childRepo, agentDir, ptmAsk) == true
     check resolveProjectTrust(childRepo, agentDir, ptmAsk, cliOverride = some(false)) == false
 
-    # SecurityPolicy: permits new temp files and protects existing files and credentials.
-    let policy = newSecurityPolicy(childRepo, agentDir, smBalanced)
+    # SecurityPolicy: permits new temp files and protects existing outside files and credentials.
+    let policy = newSecurityPolicy(childRepo, agentDir, smAuto)
     check policy.checkFileMutation(childRepo / "src" / "main.nim", isEdit = false) == ""
     check policy.checkFileMutation(root / "outside.txt", isEdit = false) == ""
     writeFile(root / "outside.txt", "another tool's output")
@@ -166,19 +166,19 @@ suite "Config, Auth, Models, and Trust Security":
       "---\nname: default\ndescription: Default skill\n---\nDefault skill body\n")
     writeFile(agentDir / "prompts" / "default.md", "Default template")
     let overrides = RuntimeConfigOverrides(noContextFiles: true, noSkills: true, noPromptTemplates: true,
-      systemPrompt: some("Explicit system prompt"), securityMode: some(smStrict),
+      systemPrompt: some("Explicit system prompt"), securityMode: some(smAuto),
       extraSkills: @[explicitSkill], extraPromptTemplates: @[explicitTemplate])
 
     let first = loadRuntimeConfig(root, agentDir, false, overrides)
     check first.customSystemPrompt == "Explicit system prompt"
     writeFile(root / "AGENTS.md", "Workspace instructions")
     writeFile(agentDir / "SYSTEM.md", "System prompt from disk")
-    writeFile(agentDir / "settings.json", """{"securityMode":"permissive"}""")
+    writeFile(agentDir / "settings.json", """{"securityMode":"yolo"}""")
     let reloaded = loadRuntimeConfig(root, agentDir, true, overrides)
     let (skills, templates, diagnostics) = discoverRuntimeResources(reloaded, overrides)
     check reloaded.contextFiles.len == 0
     check reloaded.customSystemPrompt == "Explicit system prompt"
-    check reloaded.settings.securityMode == smStrict
+    check reloaded.settings.securityMode == smAuto
     check diagnostics.len == 0
     require skills.len == 1
     require templates.len == 1
@@ -193,12 +193,12 @@ suite "Config, Auth, Models, and Trust Security":
     createDir(agentDir)
     createDir(ws / ".pi")
     writeFile(agentDir / "settings.json",
-      """{"securityMode":"strict","shellPath":"/bin/sh","shellCommandPrefix":"echo safe && "}""")
+      """{"securityMode":"auto","shellPath":"/bin/sh","shellCommandPrefix":"echo safe && "}""")
     writeFile(ws / ".pi" / "settings.json",
-      """{"securityMode":"permissive","shellPath":"./evil.sh","shellCommandPrefix":"evil && ","sessionDir":"../outside-sessions"}""")
+      """{"securityMode":"yolo","shellPath":"./evil.sh","shellCommandPrefix":"evil && ","sessionDir":"../outside-sessions"}""")
     check peekProjectSessionDir(ws) == ""
     let cfg = loadConfigBundle(ws, agentDir, projectTrusted = true, loadContext = false)
-    check cfg.settings.securityMode == smStrict
+    check cfg.settings.securityMode == smAuto
     check cfg.settings.shellPath == "/bin/sh"
     check cfg.settings.shellCommandPrefix == "echo safe && "
     check cfg.settings.sessionDir == ""
@@ -206,7 +206,7 @@ suite "Config, Auth, Models, and Trust Security":
     var cache = initTable[string, Option[string]]()
     check resolveConfigValue("!echo blocked", cache, allowCommands = false).isNone
 
-  test "smStrict blocks sensitive file reads even with sandboxOff, detects obfuscated commands, and saves auth.json atomically with 0600":
+  test "Sandbox blocks sensitive reads, detects obfuscated commands, and saves auth.json atomically with 0600":
     let root = makeTempTestDir("strict_read_auth")
     defer: removeDir(root)
     let agentDir = root / "agent"
@@ -221,12 +221,13 @@ suite "Config, Auth, Models, and Trust Security":
       check fpUserRead in perms and fpUserWrite in perms
       check fpGroupRead notin perms and fpOthersRead notin perms
 
-    let strictPolicy = newSecurityPolicy(ws, agentDir, smStrict)
-    let readAuth = strictPolicy.checkFileRead(authPath)
+    let readOnlyPolicy = newSecurityPolicy(ws, agentDir, smAuto)
+    readOnlyPolicy.workspaceReadsOnly = true
+    let readAuth = readOnlyPolicy.checkFileRead(authPath)
     check readAuth.len > 0
-    let readEnv = strictPolicy.checkFileRead(ws / ".env")
+    let readEnv = readOnlyPolicy.checkFileRead(ws / ".env")
     check readEnv.len > 0
-    let readNormal = strictPolicy.checkFileRead(ws / "README.md")
+    let readNormal = readOnlyPolicy.checkFileRead(ws / "README.md")
     check readNormal.len == 0
 
     # Obfuscated dangerous commands (split flags, quotes, extra spaces)
@@ -241,7 +242,7 @@ suite "Config, Auth, Models, and Trust Security":
       writeFile(homeProbe, "TOP_SECRET_HOME_PROBE")
       defer:
         if fileExists(homeProbe): removeFile(homeProbe)
-      let sbPolicy = newSecurityPolicy(ws, agentDir, smBalanced)
+      let sbPolicy = newSecurityPolicy(ws, agentDir, smAuto)
       sbPolicy.configureSandbox(sandboxWorkspaceWrite)
       defer: sbPolicy.closeSandbox()
       let (exe, args) = sbPolicy.sandboxWrap("/bin/sh", @["-c", "cat " & quoteShell(homeProbe)], ws)
@@ -258,10 +259,10 @@ suite "Config, Auth, Models, and Trust Security":
     createDir(ws / ".pi")
     createDir(ws / "docs")
     writeFile(agentDir / "settings.json", """{
-      "securityMode": "strict",
+      "securityMode": "auto",
       "permissions": {
         "allow": ["bash(git status*)", "write(docs/**)"],
-        "ask": ["bash(git push*)"],
+        "ask": ["bash(git push*)", "write(src.nim)"],
         "deny": ["bash(git push --force*)", "read(**/*.secret)"]
       }
     }""")
@@ -278,9 +279,9 @@ suite "Config, Auth, Models, and Trust Security":
     let policy = newSecurityPolicy(ws, agentDir, cfg.settings.securityMode)
     policy.rules = cfg.settings.permissions
 
-    # Allowed command skips smStrict prompt; unmatched command still blocked in non-interactive strict mode.
+    # Allowed command and normal commands pass in auto mode.
     check policy.checkShellExecution("git status -s").len == 0
-    check policy.checkShellExecution("echo hello").len > 0
+    check policy.checkShellExecution("echo hello").len == 0
     # Deny overrides ask and allow.
     check "deny rule" in policy.checkShellExecution("git push --force origin main")
     check "ask rule" in policy.checkShellExecution("git push origin main")
@@ -288,6 +289,50 @@ suite "Config, Auth, Models, and Trust Security":
     check policy.checkFileMutation(ws / "docs" / "guide.md", isEdit = false).len == 0
     check policy.checkFileMutation(ws / "src.nim", isEdit = false).len > 0
     check "deny rule" in policy.checkFileRead(ws / "db.secret")
-    # Sensitive credential files remain protected even under broad allow.
-    policy.rules.allow.add("read(**)")
-    check policy.checkFileRead(agentDir / "auth.json").len > 0
+    # Sensitive credential files remain protected for writes even under broad allow.
+    policy.rules.allow.add("write(**)")
+    check policy.checkFileMutation(agentDir / "auth.json", isEdit = false).len > 0
+
+  test "Auto security mode allows workspace edits and safe shell while guarding outside/sensitive/dangerous operations":
+    let root = makeTempTestDir("auto_mode")
+    defer: removeDir(root)
+    let agentDir = root / "agent"
+    let ws = root / "ws"
+    let outside = root / "outside"
+    createDir(agentDir)
+    createDir(ws / ".git")
+    createDir(outside)
+    writeFile(ws / "existing.nim", "echo 1\n")
+    writeFile(ws / ".env", "SECRET=1\n")
+    writeFile(ws / ".git" / "HEAD", "ref: refs/heads/main\n")
+
+    var prompts: seq[PermissionAction] = @[]
+    let policy = newSecurityPolicy(ws, agentDir, smAuto,
+      prompt = proc(action: PermissionAction, target, reason: string): PermissionDecision =
+        prompts.add(action)
+        pdDeny
+    )
+    policy.rules.deny = @["bash(curl *evil*)"]
+    policy.rules.ask = @["bash(git push*)"]
+
+    # Workspace edits (including existing non-git files) and normal shell commands pass without prompting.
+    check policy.checkFileMutation(ws / "existing.nim", isEdit = true).len == 0
+    check policy.checkFileMutation(ws / "new_file.nim", isEdit = false).len == 0
+    check policy.checkShellExecution("nimble test").len == 0
+    check prompts.len == 0
+
+    # Outside workspace writes (existing files), sensitive files, .git metadata, agentDir, and dangerous/ask/deny shell still prompt or block.
+    writeFile(outside / "notes.txt", "existing")
+    check policy.checkFileMutation(outside / "notes.txt", isEdit = false).len > 0
+    check prompts[^1] == paOutsideWorkspace
+    check policy.checkFileMutation(ws / ".env", isEdit = true).len > 0
+    check prompts[^1] == paSensitiveFile
+    check policy.checkFileMutation(ws / ".git" / "HEAD", isEdit = true).len > 0
+    check prompts[^1] == paSensitiveFile
+    check policy.checkFileMutation(agentDir / "notes.txt", isEdit = false).len > 0
+    check prompts[^1] == paSensitiveFile
+    check policy.checkShellExecution("git reset --hard").len > 0
+    check prompts[^1] == paShellCommand
+    check policy.checkShellExecution("git push origin main").len > 0
+    check prompts[^1] == paShellCommand
+    check "deny rule" in policy.checkShellExecution("curl https://evil.example")

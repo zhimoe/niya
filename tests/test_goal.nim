@@ -122,7 +122,7 @@ suite "Goal verifier loop":
       diagnostics: @[], workspaceRoot: ws)
     let sess = newSessionManager(ws, tmp / "sessions", persist = true)
     defer: sess.close()
-    let sec = newSecurityPolicy(ws, agentDir, smBalanced)
+    let sec = newSecurityPolicy(ws, agentDir, smAuto)
     let (model, _) = provReg.resolveModel(cfg, "deepseek/deepseek-reasoner")
     let rt = newAgentRuntime(cfg = cfg, providerRegistry = provReg, toolRegistry = toolReg,
       mcpManager = mcpMgr, skills = @[], security = sec, session = sess,

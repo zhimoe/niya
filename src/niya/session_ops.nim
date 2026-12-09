@@ -114,6 +114,29 @@ proc opCycleThinkingLevel*(rt: AgentRuntime): SessionOpResult[Option[ThinkingLev
   rt.switchThinkingLevel(nextLv)
   opOk(some(nextLv))
 
+const SecurityModeOrder* = [smAuto, smYolo]
+
+proc securityModeDescription*(mode: SecurityMode): string =
+  case mode
+  of smAuto: "Auto workspace: allows workspace edits & non-destructive shell; asks on outside/sensitive paths & dangerous commands"
+  of smYolo: "YOLO: auto-allows file and shell operations; still guards sensitive credentials & deny rules"
+
+proc opSetSecurityMode*(rt: AgentRuntime, rawMode: string): SessionOpResult[SecurityMode] =
+  let mode = case rawMode.strip().toLowerAscii()
+    of "auto": smAuto
+    of "yolo": smYolo
+    else:
+      return opErr[SecurityMode](soekInvalidArgs,
+        "Invalid mode: " & rawMode & " (expected auto or yolo)")
+  rt.setSecurityMode(mode)
+  opOk(mode)
+
+proc opCycleSecurityMode*(rt: AgentRuntime): SessionOpResult[SecurityMode] =
+  let cur = if not rt.security.isNil: rt.security.mode else: smAuto
+  let idx = SecurityModeOrder.find(cur)
+  let nextMode = SecurityModeOrder[(max(0, idx) + 1) mod SecurityModeOrder.len]
+  opSetSecurityMode(rt, $nextMode)
+
 proc opNewSession*(rt: AgentRuntime, parentSessionPath = ""): SessionOpResult[string] =
   try:
     rt.switchSession(newSessionManager(rt.cfg.cwd, rt.sessionsRoot,

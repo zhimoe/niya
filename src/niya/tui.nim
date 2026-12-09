@@ -122,6 +122,7 @@ proc buildSlashCommandDefs*(rt: AgentRuntime): seq[SlashCommandDef] =
   ## Assemble built-in slash commands, `/skill:<name>` skills, and `/<template>` prompt templates for autocomplete.
   result = @[
     SlashCommandDef(name: "model", argumentHint: "[provider/model]", description: "Search & switch model (configured providers)", source: "builtin"),
+    SlashCommandDef(name: "mode", argumentHint: "[auto|yolo]", description: "Switch permission mode in conversation (or press Shift+Tab)", source: "builtin"),
     SlashCommandDef(name: "thinking", argumentHint: "[level]", description: "Set reasoning level (off, low, medium, high, xhigh, max)", source: "builtin"),
     SlashCommandDef(name: "copy", argumentHint: "[last|code|diff|<N>]", description: "Copy last reply, fenced code block, or edit diff", source: "builtin"),
     SlashCommandDef(name: "diff", description: "Show staged, unstaged, and untracked workspace changes", source: "builtin"),
@@ -198,6 +199,8 @@ proc buildEditorStatus*(rt: AgentRuntime, gitBranch: string, workingStatus = "",
   var badges: seq[string] = @[]
   if snap.planMode:
     badges.add("[PLAN]")
+  if snap.securityMode == smYolo:
+    badges.add("[YOLO]")
   if pendingImageCount > 0:
     badges.add("[+" & $pendingImageCount & " img]")
   if snap.sessionName.len > 0:
@@ -410,6 +413,10 @@ proc pollDockKey(vp: DockViewport, timeoutMs: int): Option[KeyEvent] =
     result = pollRawKeyNonBlocking(timeoutMs)
 
 proc handleDockKey(vp: DockViewport, ev: KeyEvent): Option[EditorOutcome] =
+  if ev.kind == kkShiftTab and vp.isDockedActive() and not vp.ed.searchingHistory() and vp.ed.acKind == ackNone:
+    if not vp.rt.isNil:
+      discard opCycleSecurityMode(vp.rt)
+    return none(EditorOutcome)
   if ev.kind == kkCtrlO and vp.isDockedActive() and not vp.ed.searchingHistory():
     discard vp.transcript.toggleCollapsibleBlock()
     return none(EditorOutcome)
@@ -1489,6 +1496,7 @@ const helpSections: seq[HelpSection] = @[
     ("/login · /logout", "Manage provider credentials in auth.json"),
   ]),
   ("Work", @[
+    ("/mode [auto|yolo]", "Switch permission mode (Shift+Tab toggles)"),
     ("/plan [task|approve|off]", "Read-only plan mode. Approve before it runs"),
     ("/review [base-ref]", "Read-only review of the workspace diff"),
     ("/goal · /agents", "Run a verified goal or manage subagents"),
@@ -1518,7 +1526,7 @@ const hotkeySections: seq[HelpSection] = @[
     ("Ctrl+D", "Exit on an empty prompt"),
   ]),
   ("Edit", @[
-    ("Tab · Shift+Tab", "Complete /commands, models, and @files"),
+    ("Tab · Shift+Tab", "Complete /commands, models, and @files; Shift+Tab cycles permission mode"),
     ("Ctrl+A · Ctrl+E", "Jump to the start or end of the line"),
     ("Alt+B · Alt+F", "Jump by word"),
     ("Ctrl+U · Ctrl+K · Ctrl+W", "Kill line or word into the kill ring"),
@@ -2605,6 +2613,45 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         finally:
           if vp.fullScreen: enterRawTerminalMode()
         vp.redrawDock()
+      of "/mode":
+        let lowArg = arg.toLowerAscii()
+        if lowArg == "status":
+          let curMode = if not rt.security.isNil: rt.security.mode else: smAuto
+          vp.printAboveDock("  " & styleBrand("Permission mode: ") & styleBold($curMode) &
+            styleMuted(" — " & securityModeDescription(curMode)))
+        elif lowArg.len > 0:
+          let res = opSetSecurityMode(rt, lowArg)
+          if res.ok:
+            vp.printAboveDock("  " & styleSuccess("✓ Permission mode: ") & styleBold($res.value) &
+              styleMuted(" — " & securityModeDescription(res.value)))
+            vp.redrawDock()
+          else:
+            vp.printAboveDock("  " & styleError(res.error))
+        else:
+          suspendEditor()
+          let curMode = if not rt.security.isNil: rt.security.mode else: smAuto
+          var opts: seq[QuestionOption] = @[]
+          for m in SecurityModeOrder:
+            let curTag = if m == curMode: " [current]" else: ""
+            opts.add(QuestionOption(label: $m & curTag, description: securityModeDescription(m)))
+          let ans = try:
+              promptQuestionWidget(AskQuestionItem(
+                id: "security_mode",
+                header: "Permission Mode",
+                question: "Choose permission mode for this conversation (Shift+Tab toggles):",
+                options: opts,
+                multiSelect: false,
+                allowOther: false
+              ))
+            finally:
+              resumeEditor()
+          if not ans.cancelled and ans.selected.len > 0:
+            let rawMode = ans.selected[0].split(' ')[0]
+            let res = opSetSecurityMode(rt, rawMode)
+            if res.ok:
+              vp.printAboveDock("  " & styleSuccess("✓ Permission mode: ") & styleBold($res.value) &
+                styleMuted(" — " & securityModeDescription(res.value)))
+              vp.redrawDock()
       of "/thinking":
         let availLevels = opAvailableThinkingLevels(rt)
         if arg.len > 0:

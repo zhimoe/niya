@@ -20,7 +20,7 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
         createSymlink(root / "missing.txt", workspace / "dangling.txt")
         let registry = newToolRegistry(DefaultBuiltInTools)
         for mode in [sandboxReadOnly, sandboxWorkspaceWrite]:
-          let policy = newSecurityPolicy(workspace, root / "agent", smPermissive)
+          let policy = newSecurityPolicy(workspace, root / "agent", smYolo)
           policy.configureSandbox(mode)
           defer: policy.closeSandbox()
           let ctx = ToolContext(cwd: workspace, settings: defaultSettings(), security: policy, abort: newAbortFlag())
@@ -56,7 +56,7 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
     defer: removeDir(ws)
 
     let reg = newToolRegistry(DefaultBuiltInTools)
-    let sec = newSecurityPolicy(ws, ws / ".agent", smPermissive)
+    let sec = newSecurityPolicy(ws, ws / ".agent", smYolo)
     let ctx = ToolContext(cwd: ws, settings: defaultSettings(), security: sec, abort: newAbortFlag())
 
     # Write & Read with offset/limit
@@ -115,204 +115,63 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
     check bTimeout.isError
     check "timed out" in collectText(bTimeout.content).toLowerAscii()
 
-  test "Balanced file tools reuse session permissions and recheck the approved version":
-    let root = createTempDir("niya-balanced-", "")
+  test "Auto and YOLO file and shell policies enforce boundaries and reuse outside directory grants":
+    let root = createTempDir("niya-auto-policy-", "")
     defer: removeDir(root)
     let ws = root / "workspace"
+    let outside = root / "outside-project" / "exports"
     createDir(ws)
+    createDir(outside)
+    writeFile(ws / "existing.txt", "dirty local file")
     let reg = newToolRegistry(DefaultBuiltInTools)
     var decisions: seq[PermissionAction]
     var answer = pdDeny
-    var changeDuringPrompt = false
-    let policy = newSecurityPolicy(ws, ws / ".agent", smBalanced,
+    let policy = newSecurityPolicy(ws, ws / ".agent", smAuto,
       proc(action: PermissionAction, target, reason: string): PermissionDecision =
         decisions.add(action)
-        if changeDuringPrompt:
-          writeFile(target, "changed during confirmation")
         answer)
-    let ctx = ToolContext(cwd: ws, settings: defaultSettings(), security: policy)
+    let ctx = ToolContext(cwd: ws, settings: defaultSettings(), security: policy, abort: newAbortFlag())
     proc writeWithTool(path, value: string): ToolOutput =
       reg.invokeTool("write", %*{"path": path, "content": value}, ctx)
 
-    let temp = root / "diagnostic.txt"
-    check not writeWithTool(temp, "first").isError
-    for line in ["second", "third", "fourth"]:
-      check not writeWithTool(temp, line).isError
+    # Workspace edits (existing and new) and non-destructive shell commands require zero prompts in auto mode.
+    check not writeWithTool("existing.txt", "updated in auto mode").isError
+    check not writeWithTool("new.txt", "created in auto mode").isError
+    check not reg.invokeTool("bash", %*{"command": "printf ok > shell_out.txt"}, ctx).isError
     check decisions.len == 0
 
-    writeFile(temp, "someone else's edit")
-    check writeWithTool(temp, "overwrite").isError
-    check decisions == @[paEditExistingFile]
-    check readFile(temp) == "someone else's edit"
+    # Outside existing files require approval; deny blocks the write.
+    writeFile(outside / "existing.txt", "keep")
+    check writeWithTool(outside / "existing.txt", "replace").isError
+    check decisions == @[paOutsideWorkspace]
+    check readFile(outside / "existing.txt") == "keep"
+
+    # Dangerous shell commands still prompt in auto mode.
+    check reg.invokeTool("bash", %*{"command": "git reset --hard"}, ctx).isError
+    check decisions[^1] == paShellCommand
+
+    # Session directory grant avoids repeated prompts for new files in the same outside directory.
+    let nonTempParent = getHomeDir() / (".niya-test-outside-" & $nowUnixMs())
+    createDir(nonTempParent)
+    defer:
+      if dirExists(nonTempParent): removeDir(nonTempParent)
     answer = pdAllowSession
-    changeDuringPrompt = true
-    check writeWithTool(temp, "stale approval").isError
-    check readFile(temp) == "changed during confirmation"
-    changeDuringPrompt = false
-    check not writeWithTool(temp, "approved edit").isError
-    check not reg.invokeTool("edit", %*{"path": temp, "edits": [
-      {"oldText": "approved edit", "newText": "second edit"}
-    ]}, ctx).isError
-    check decisions.len == 3
-    policy.rules.deny = @["write(**/diagnostic.txt)"]
-    check writeWithTool(temp, "denied by rule").isError
-    check readFile(temp) == "second edit"
-    policy.rules.deny = @[]
-
-    let outputs = root / "other-project" / "exports"
-    # A separate Git boundary inside the system temp directory requires approval.
-    createDir(root / "other-project" / ".git")
-    createDir(outputs)
-    check not writeWithTool(outputs / "a.txt", "first report").isError
+    check not writeWithTool(nonTempParent / "a.txt", "first").isError
     check decisions[^1] == paCreateOutsideFile
-    check not writeWithTool(outputs / "b.txt", "second report").isError
-    check decisions.len == 4
-    writeFile(outputs / "existing.txt", "user file")
-    answer = pdDeny
-    check writeWithTool(outputs / "existing.txt", "replace").isError
-    check decisions[^1] == paEditExistingFile
+    let countAfterGrant = decisions.len
+    check not writeWithTool(nonTempParent / "b.txt", "second").isError
+    check decisions.len == countAfterGrant
     policy.resetSessionPermissions()
-    check writeWithTool(outputs / "c.txt", "expired approval").isError
+    answer = pdDeny
+    check writeWithTool(nonTempParent / "c.txt", "expired").isError
     check decisions[^1] == paCreateOutsideFile
 
-  test "Balanced edits protect staged, unstaged and untracked Git files by path":
-    if findExe("git").len == 0:
-      skip()
-    else:
-      let root = createTempDir("niya-balanced-git-", "")
-      defer: removeDir(root)
-      proc gitFixture(args: varargs[string]) =
-        let (output, code) = execCmdEx(quoteShellCommand(@["git", "-C", root] & @args))
-        checkpoint(output)
-        require code == 0
-      gitFixture("init")
-      for name in ["clean", "staged", "unstaged", "deleted"]:
-        writeFile(root / name, "initial")
-      writeFile(root / ".gitattributes", "windows.txt text eol=crlf\n")
-      writeFile(root / "windows.txt", "initial\r\n")
-      gitFixture("add", ".")
-      gitFixture("-c", "user.name=Niya Test", "-c", "user.email=niya@example.test",
-        "-c", "commit.gpgsign=false", "commit", "-m", "Baseline")
-      writeFile(root / "staged", "staged")
-      gitFixture("add", "staged")
-      writeFile(root / "unstaged", "user edit")
-      writeFile(root / "untracked", "user file")
-      removeFile(root / "deleted")
-
-      var targets: seq[string]
-      let policy = newSecurityPolicy(root, root / ".agent", smBalanced,
-        proc(action: PermissionAction, target, reason: string): PermissionDecision =
-          targets.add(extractFilename(target))
-          pdDeny)
-      let ctx = ToolContext(cwd: root, settings: defaultSettings(), security: policy)
-      let reg = newToolRegistry(DefaultBuiltInTools)
-      for name in ["clean", "new", "clean", "new", "windows.txt"]:
-        check not reg.invokeTool("write", %*{"path": name, "content": name & " by Niya"}, ctx).isError
-      check targets.len == 0
-      for name in ["staged", "unstaged", "untracked", "deleted"]:
-        check reg.invokeTool("write", %*{"path": name, "content": "overwrite"}, ctx).isError
-      check targets == @["staged", "unstaged", "untracked", "deleted"]
-      check not fileExists(root / "deleted")
-      writeFile(root / "clean", "outside edit")
-      check reg.invokeTool("write", %*{"path": "clean", "content": "overwrite"}, ctx).isError
-      check readFile(root / "clean") == "outside edit"
-
-  when defined(macosx) or defined(linux):
-    test "Balanced model Shell writes and cleans its own scratch before requesting broader access":
-      if defined(linux) and findExe("bwrap").len == 0:
-        skip()
-      else:
-        let ws = createTempDir("niya-balanced-shell-", "")
-        defer: removeDir(ws)
-        writeFile(ws / "user.txt", "keep me")
-        var prompts = 0
-        let policy = newSecurityPolicy(ws, ws / ".agent", smBalanced,
-          proc(action: PermissionAction, target, reason: string): PermissionDecision =
-            inc prompts
-            pdDeny)
-        defer: policy.resetSessionPermissions()
-        let ctx = ToolContext(cwd: ws, settings: defaultSettings(), security: policy, abort: newAbortFlag())
-        let reg = newToolRegistry(DefaultBuiltInTools)
-        let scoped = reg.invokeTool("bash", %*{"command":
-          """printf build > "$NIYA_SCRATCH_DIR/obj" && rm "$NIYA_SCRATCH_DIR/obj" && printf log > "$TMPDIR/log""""}, ctx)
-        checkpoint(collectText(scoped.content))
-        require not scoped.isError
-        let scratch = policy.scratchDir
-        check readFile(scratch / "log") == "log"
-        check reg.invokeTool("bash", %*{"command": "rm user.txt"}, ctx).isError
-        check prompts == 0
-        check reg.invokeTool("bash", %*{"command": "rm user.txt", "requestWriteAccess": true}, ctx).isError
-        check prompts == 1
-        check readFile(ws / "user.txt") == "keep me"
-        policy.resetSessionPermissions()
-        check not dirExists(scratch)
-
-    test "Balanced Shell runs git log/status without prompts and supports session shell approval":
-      if (defined(linux) and findExe("bwrap").len == 0) or findExe("git").len == 0:
-        skip()
-      else:
-        let ws = createTempDir("niya-balanced-git-shell-", "")
-        defer: removeDir(ws)
-        proc gitFixture(args: varargs[string]) =
-          let (output, code) = execCmdEx(quoteShellCommand(@["git", "-C", ws] & @args))
-          checkpoint(output)
-          require code == 0
-        gitFixture("init")
-        writeFile(ws / "hello.txt", "initial\n")
-        gitFixture("add", ".")
-        gitFixture("-c", "user.name=Niya Test", "-c", "user.email=niya@example.test",
-          "-c", "commit.gpgsign=false", "commit", "-m", "Baseline commit")
-
-        var actions: seq[PermissionAction]
-        var nextDecision = pdDeny
-        let policy = newSecurityPolicy(ws, ws / ".agent", smBalanced,
-          proc(action: PermissionAction, target, reason: string): PermissionDecision =
-            actions.add(action)
-            nextDecision)
-        defer: policy.resetSessionPermissions()
-        let ctx = ToolContext(cwd: ws, settings: defaultSettings(), security: policy, abort: newAbortFlag())
-        let reg = newToolRegistry(DefaultBuiltInTools)
-
-        # Read-only git commands succeed in scratch shell with zero prompts and no gitconfig warnings.
-        let logRes = reg.invokeTool("bash", %*{"command": "git log -n 1 --oneline"}, ctx)
-        checkpoint(collectText(logRes.content))
-        require not logRes.isError
-        check "Baseline commit" in collectText(logRes.content)
-        check "Operation not permitted" notin collectText(logRes.content)
-        let statusRes = reg.invokeTool("bash", %*{"command": "git status --short"}, ctx)
-        checkpoint(collectText(statusRes.content))
-        require not statusRes.isError
-        check "Operation not permitted" notin collectText(statusRes.content)
-        check actions.len == 0
-
-        # Explicit allow rule permits requestWriteAccess without prompting.
-        policy.rules.allow = @["bash(printf allowed*)"]
-        let ruled = reg.invokeTool("bash", %*{"command": "printf allowed > ruled.txt", "requestWriteAccess": true}, ctx)
-        checkpoint(collectText(ruled.content))
-        require not ruled.isError
-        check actions.len == 0
-        policy.rules.allow = @[]
-
-        # Approving paShellAccess for the session avoids repeated prompts for non-destructive commands.
-        nextDecision = pdAllowSession
-        let firstWrite = reg.invokeTool("bash", %*{"command": "printf one > one.txt", "requestWriteAccess": true}, ctx)
-        require not firstWrite.isError
-        check actions == @[paShellAccess]
-        nextDecision = pdDeny
-        let secondWrite = reg.invokeTool("bash", %*{"command": "printf two > two.txt", "requestWriteAccess": true}, ctx)
-        require not secondWrite.isError
-        check actions == @[paShellAccess]
-
-        # Dangerous commands still require one-time approval even after session shell access is granted.
-        let dangerous = reg.invokeTool("bash", %*{"command": "git reset --hard", "requestWriteAccess": true}, ctx)
-        check dangerous.isError
-        check actions == @[paShellAccess, paShellCommand]
-
-        # Resetting session permissions revokes session shell access.
-        policy.resetSessionPermissions()
-        let afterReset = reg.invokeTool("bash", %*{"command": "printf three > three.txt", "requestWriteAccess": true}, ctx)
-        check afterReset.isError
-        check actions == @[paShellAccess, paShellCommand, paShellAccess]
+    # YOLO mode allows outside writes and non-sensitive commands, while still protecting sensitive files.
+    policy.mode = smYolo
+    check not writeWithTool(outside / "existing.txt", "yolo-overwrite").isError
+    check readFile(outside / "existing.txt") == "yolo-overwrite"
+    check writeWithTool(".env", "SECRET=1").isError
+    check decisions[^1] == paSensitiveFile
 
   test "Tool output byte limits preserve UTF-8 characters at both edges":
     check truncateHead("ab中😀", maxBytes = 4).content == "ab"

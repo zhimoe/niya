@@ -135,9 +135,8 @@ type
   AskQuestionCallback* = proc(questions: seq[AskQuestionItem]): seq[AskQuestionAnswer] {.closure.}
 
   SecurityMode* = enum
-    smBalanced = "balanced"
-    smStrict = "strict"
-    smPermissive = "permissive"
+    smAuto = "auto"
+    smYolo = "yolo"
 
   PermissionAction* = enum
     paFileWrite = "file_write"

@@ -716,7 +716,7 @@ All args: $@""")
     writeFile(fuzzyPath, "\xEF\xBB\xBFkeep_top = 1\r\nmsg = “hello — world”   \r\nkeep_bottom = 2\r\n")
     let reg = newToolRegistry(DefaultBuiltInTools)
     let ctx = ToolContext(cwd: ws, settings: defaultSettings(),
-      security: newSecurityPolicy(ws, agentDir, smPermissive), abort: newAbortFlag())
+      security: newSecurityPolicy(ws, agentDir, smYolo), abort: newAbortFlag())
     let editRes = reg.invokeTool("edit", %*{
       "path": "fuzzy.txt",
       "edits": [{ "oldText": "msg = \"hello - world\"", "newText": "msg = \"updated cleanly\"" }]
@@ -1156,7 +1156,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     }))
     let cfg = loadConfigBundle(root, agentDir, projectTrusted = true, loadContext = false)
     let reg = newProviderRegistry(cfg)
-    let sec = newSecurityPolicy(root, agentDir, smPermissive)
+    let sec = newSecurityPolicy(root, agentDir, smYolo)
     let sm = newSessionManager(root, root / "sessions", persist = true)
     defer: sm.close()
     let (model, _) = reg.resolveModel(cfg, "p1/m1", "", "")
@@ -1175,6 +1175,19 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     let thRes = opSetThinkingLevel(rt, "high", strict = true)
     check thRes.ok and thRes.value == tlHigh
     check not opSetThinkingLevel(rt, "bogus", strict = true).ok
+
+    let modeYolo = opSetSecurityMode(rt, "yolo")
+    check modeYolo.ok and modeYolo.value == smYolo
+    check rt.security.mode == smYolo
+    check rt.statusSnapshot().securityMode == smYolo
+    check "[YOLO]" in buildEditorStatus(rt, "main").sessionName
+    check not opSetSecurityMode(rt, "bogus").ok
+
+    check opCycleSecurityMode(rt).value == smAuto
+    check "[YOLO]" notin buildEditorStatus(rt, "main").sessionName
+    check opCycleSecurityMode(rt).value == smYolo
+    check "[YOLO]" in buildEditorStatus(rt, "main").sessionName
+    check opSetSecurityMode(rt, "auto").ok
 
     let u1 = rt.session.appendMessage(newUserMessage("first"))
     discard rt.session.appendMessage(newUserMessage("second"))
@@ -1282,7 +1295,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     check ctr.lines.len == 1 + 3 + 1
 
     # readReviewDiff rejects option-injection base refs starting with '-'
-    let revPolicy = newSecurityPolicy(getTempDir(), getTempDir(), smBalanced)
+    let revPolicy = newSecurityPolicy(getTempDir(), getTempDir(), smAuto)
     expect ValueError:
       discard readReviewDiff(getTempDir(), revPolicy, "--output=/tmp/evil")
 

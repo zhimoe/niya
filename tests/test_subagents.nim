@@ -93,18 +93,18 @@ suite "Sub-agent profiles":
     check "spawn_agent" notin effectiveTools(profile, parent)
     check toolAllowedByProfile(profile, "anything")
 
-  test "effective mode only narrows and strict ceilings are read-only":
-    let permissive = AgentProfile(name: "p", mode: pmPermissive)
-    check effectiveSecurityMode(permissive, smBalanced) == smBalanced
-    check not effectiveReadOnly(permissive, smBalanced)
-    let balanced = AgentProfile(name: "b", mode: pmBalanced)
-    check effectiveSecurityMode(balanced, smPermissive) == smBalanced
+  test "effective mode only narrows and read-only profiles stay read-only":
+    let yolo = AgentProfile(name: "y", mode: pmYolo)
+    check effectiveSecurityMode(yolo, smAuto) == smAuto
+    check not effectiveReadOnly(yolo, smAuto)
+    let autoP = AgentProfile(name: "a", mode: pmAuto)
+    check effectiveSecurityMode(autoP, smYolo) == smAuto
     let readOnly = AgentProfile(name: "r", mode: pmReadOnly)
-    check effectiveSecurityMode(readOnly, smPermissive) == smStrict
-    check effectiveReadOnly(readOnly, smPermissive)
+    check effectiveSecurityMode(readOnly, smYolo) == smAuto
+    check effectiveReadOnly(readOnly, smYolo)
     let inherit = AgentProfile(name: "i", mode: pmInherit)
-    check effectiveSecurityMode(inherit, smStrict) == smStrict
-    check effectiveReadOnly(inherit, smStrict)
+    check effectiveSecurityMode(inherit, smAuto) == smAuto
+    check not effectiveReadOnly(inherit, smAuto)
 
   test "max turns are bounded by the parent and the hard cap":
     let profile = AgentProfile(name: "p", maxTurns: 40)
@@ -215,7 +215,7 @@ suite "Worktree isolation":
       defer: discard finalizeWorktree(repo, sandboxedWt, keepIfChanged = false)
       check not isPathWithinDir(agentDir, sandboxedWt.path)
       when defined(macosx):
-        let sbPolicy = newSecurityPolicy(sandboxedWt.path, agentDir, smBalanced)
+        let sbPolicy = newSecurityPolicy(sandboxedWt.path, agentDir, smAuto)
         sbPolicy.configureSandbox(sandboxWorkspaceWrite)
         defer: sbPolicy.closeSandbox()
         check sbPolicy.sandboxMode == sandboxWorkspaceWrite

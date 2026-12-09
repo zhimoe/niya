@@ -102,6 +102,7 @@ type
     autoCompactionEnabled*: bool
     oauthBacked*: bool
     planMode*: bool
+    securityMode*: SecurityMode
     model*: ModelConfig
     thinkingLevel*: ThinkingLevel
 
@@ -737,6 +738,7 @@ proc refreshStatusSnapshot*(rt: AgentRuntime) =
     autoCompactionEnabled: (not rt.cfg.isNil and rt.cfg.settings.compaction.enabled),
     oauthBacked: oauthBacked,
     planMode: rt.planMode,
+    securityMode: (if not rt.security.isNil: rt.security.mode else: smAuto),
     model: rt.currentModel,
     thinkingLevel: rt.thinkingLevel
   )
@@ -749,6 +751,20 @@ proc statusSnapshot*(rt: AgentRuntime): RuntimeStatusSnapshot =
   acquire(rt.statusLock)
   result = rt.cachedStatus
   release(rt.statusLock)
+
+proc setSecurityMode*(rt: AgentRuntime, mode: SecurityMode) =
+  ## Update the active runtime security mode and cached status snapshot safely.
+  if rt.isNil:
+    return
+  if not rt.security.isNil:
+    rt.security.mode = mode
+  if not rt.cfg.isNil:
+    rt.cfg.settings.securityMode = mode
+  rt.configOverrides.securityMode = some(mode)
+  if not rt.locksClosed:
+    acquire(rt.statusLock)
+    rt.cachedStatus.securityMode = mode
+    release(rt.statusLock)
 
 proc enqueueSteering*(rt: AgentRuntime, prompt: QueuedPrompt) =
   acquire(rt.queueLock)

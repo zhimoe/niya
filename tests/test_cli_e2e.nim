@@ -224,7 +224,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       check versionOut.strip() == "niya " & NiyaVersion
       for (invalid, expected) in [
         (@["--mode", "invalid"], "--mode expects text, json, or rpc"),
-        (@["--security", "invalid"], "--security expects strict, balanced, or permissive"),
+        (@["--security", "invalid"], "--security expects auto or yolo"),
         (@["--mode"], "Missing value for --mode"),
         (@["--security", "--no-tools"], "Missing value for --security"),
         (@["--model"], "Missing value for --model"),

@@ -5,7 +5,7 @@ when defined(windows):
   import std/winlean
 else:
   import std/posix
-import ./[types, config, trust, provider, utf8, redaction, taint, sandbox]
+import ./[types, config, trust, provider, utf8, redaction, taint]
 
 const
   DefaultMaxLines* = 2000
@@ -714,8 +714,8 @@ proc resolvePowerShellExe*(): tuple[exe: string, baseArgs: seq[string]] =
       return (winPs, baseFlags)
   return ("", @[])
 
-proc buildChildEnv(ctx: ToolContext, scratchOnly = false): StringTableRef =
-  result = ctx.security.processEnvironment(scratchOnly)
+proc buildChildEnv(ctx: ToolContext): StringTableRef =
+  result = ctx.security.processEnvironment()
   result["NIYA_CWD"] = ctx.cwd
   result["PI_CWD"] = ctx.cwd
   if ctx.modelId.len > 0:
@@ -748,31 +748,12 @@ proc execShellCommon(shellKind: string, exe: string, baseArgs: seq[string], args
     return errorOutput("Working directory does not exist: " & ctx.cwd)
 
   try:
-    var scratchOnly = false
-    var extraReason = ""
-    if not ctx.security.isNil and ctx.security.mode == smBalanced:
-      if args{"requestWriteAccess"}.getBool(false):
-        if ctx.security.workspaceReadsOnly or ctx.security.sandboxMode == sandboxReadOnly:
-          return errorOutput("A read-only policy prohibits broader Shell writes.")
-        extraReason = if ctx.security.sandboxMode == sandboxWorkspaceWrite:
-            "Allow this command to write in the workspace sandbox"
-          else: "Allow this command to run with the user's filesystem and network access"
-      else:
-        try:
-          ctx.security.ensureScratchShell()
-          scratchOnly = true
-        except CatchableError as e:
-          if ctx.security.sandboxMode != sandboxReadOnly:
-            extraReason = "The scratch-only Shell sandbox is unavailable: " & e.msg &
-              "\nAllow this command with the configured process permissions"
-    let deny = ctx.security.checkShellExecution(rawCmd, extraReason)
+    let deny = ctx.security.checkShellExecution(rawCmd)
     if deny.len > 0:
       return errorOutput(deny)
     let argv = baseArgs & @[fullCmd]
-    let (spawnExe, spawnArgs) =
-      if scratchOnly: ctx.security.scratchShell(exe, argv, ctx.cwd)
-      else: ctx.security.wrapProcess(exe, argv, ctx.cwd)
-    let res = runProcessCapture(spawnExe, spawnArgs, ctx.cwd, buildChildEnv(ctx, scratchOnly), timeoutSec, ctx.abort,
+    let (spawnExe, spawnArgs) = ctx.security.wrapProcess(exe, argv, ctx.cwd)
+    let res = runProcessCapture(spawnExe, spawnArgs, ctx.cwd, buildChildEnv(ctx), timeoutSec, ctx.abort,
       onOutput = ctx.onOutput)
     if res.aborted:
       return errorOutput("Command aborted by user")
@@ -797,8 +778,6 @@ proc execShellCommon(shellKind: string, exe: string, baseArgs: seq[string], args
                    (if fullPath.len > 0: " Full output saved to " & fullPath else: "") & "]")
     if res.exitCode != 0:
       rendered.add("\n[Command exited with code " & $res.exitCode & "]")
-      if scratchOnly:
-        rendered.add("\n[Balanced Shell: use NIYA_SCRATCH_DIR for output. Request write access only if the command needs broader access.]")
       return ToolOutput(content: @[textBlock(rendered)], isError: true, fullOutputPath: fullPath)
     return okTextOutput(rendered, fullPath = fullPath)
   except CatchableError as e:
@@ -1337,8 +1316,7 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
     snippet: "Execute shell commands (git, build, test, etc.)",
     guidelines: @[
       "Do not use bash for routine file reading, searching, or listing (cat, sed, head, tail, grep, rg, find, ls); use the dedicated read/grep/find/ls tools instead.",
-      "Commands in bash already run in <cwd>; omit redundant 'cd <cwd> && ' prefixes.",
-      "In balanced mode, write build outputs, caches, and logs to `$NIYA_SCRATCH_DIR`. Use write/edit for project files."
+      "Commands in bash already run in <cwd>; omit redundant 'cd <cwd> && ' prefixes."
     ],
     exposure: teDirect,
     namespace: "builtin",
@@ -1346,8 +1324,7 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
       "type": "object",
       "properties": {
         "command": { "type": "string", "description": "Shell command line to execute" },
-        "timeout": { "type": "number", "description": "Optional timeout in seconds" },
-        "requestWriteAccess": { "type": "boolean", "description": "In balanced mode, ask before running this command with broader filesystem or network access" }
+        "timeout": { "type": "number", "description": "Optional timeout in seconds" }
       },
       "required": ["command"]
     },
@@ -1359,15 +1336,14 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
       name: "powershell",
       description: "Execute a PowerShell command (`pwsh` or Windows PowerShell) with -NoProfile -NonInteractive.",
       snippet: "Execute PowerShell commands (Windows native automation and cmdlets)",
-      guidelines: @["In balanced mode, write build outputs, caches, and logs to `$env:NIYA_SCRATCH_DIR`. Use write/edit for project files."],
+      guidelines: @[],
       exposure: teDirect,
       namespace: "builtin",
       parameters: %*{
         "type": "object",
         "properties": {
           "command": { "type": "string", "description": "PowerShell script/command to execute" },
-          "timeout": { "type": "number", "description": "Optional timeout in seconds" },
-          "requestWriteAccess": { "type": "boolean", "description": "In balanced mode, ask before running this command with broader filesystem or network access" }
+          "timeout": { "type": "number", "description": "Optional timeout in seconds" }
         },
         "required": ["command"]
       },
