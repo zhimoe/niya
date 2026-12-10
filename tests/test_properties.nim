@@ -1,8 +1,8 @@
 # Property-based tests encoding every historical bug class and implicit invariant.
 
 import std/[json, monotimes, options, os, random, sets, strutils, tempfiles, times, unicode, unittest]
-import niya/[types, utf8, terminal_io, viewport, markdown, trust, tools, redaction, taint,
-           session, rewind, file_snapshots, jsonschema, loopguard, runtime_factory, tui]
+import niya/[types, utf8, amber_theme, terminal_io, viewport, markdown, trust, tools, redaction, taint,
+           session, rewind, file_snapshots, storage_paths, jsonschema, loopguard, runtime_factory, tui]
 
 suite "Property-Based Invariants & Bug Regressions":
   test "UTF-8 validation idempotence, boundary clamping, and arbitrary chunking":
@@ -96,7 +96,9 @@ suite "Property-Based Invariants & Bug Regressions":
     setColorsEnabled(true)
     defer: setColorsEnabled(prevColors)
     let bar = userBarRow("\x1b[0;32mhi", 10)
-    check bar.count("\x1b[38;") >= 2
+    let base = "\x1b[" & fg(AmberToken.text) & ";" & bg(AmberToken.surface) & "m"
+    check bar.startsWith(base)
+    check "\x1b[0;32m" & base & "hi" in bar
 
   test "Viewport state machine invariants, collapsible blocks, and paintDiff idempotence":
     var rng = initRand(20261208)
@@ -330,7 +332,7 @@ suite "Property-Based Invariants & Bug Regressions":
     let sessDir = createTempDir("niya-prop-sess-", "")
     defer:
       removeDir(ws)
-      removeDir(sessDir)
+      removeDir(storagePath(sessDir))
     let sm = newSessionManager(ws, sessDir, persist = true)
     defer: sm.close()
     let store = openFileSnapshotStore(sm).get
