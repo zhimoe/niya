@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101114">
+  <meta name="description" content="Install Niya, configure a model, and use the terminal, CLI, and editor integrations.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Documentation · Niya">
+  <meta property="og:description" content="Install Niya, configure a model, and start your first session.">
+  <meta property="og:url" content="https://niya.zhi.moe/doc/">
+  <meta property="og:image" content="https://niya.zhi.moe/assets/niya-fox.png">
+  <title>Documentation · Niya</title>
+  <link rel="canonical" href="https://niya.zhi.moe/doc/">
+  <link rel="icon" href="../assets/favicon.png" type="image/png">
+  <link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+  <link rel="stylesheet" href="../assets/site.css">
+  <script src="../assets/docs.js" defer></script>
+</head>
+<body class="docs-page">
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="../" aria-label="Niya home">
+        <span class="brand-mark" aria-hidden="true">◈</span>
+        <span>niya</span>
+      </a>
+      <nav class="site-nav" aria-label="Main navigation">
+        <a href="../">Home</a>
+        <a href="./" aria-current="page">Docs</a>
+        <a class="nav-github" href="https://github.com/zhimoe/niya">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="shell docs-layout" id="main-content">
+    <aside class="docs-sidebar">
+      <nav aria-label="On this page" class="docs-nav">
+        <p class="docs-nav-title">On this page</p>
+        <a href="#install">Installation</a>
+        <a href="#first-run">First session</a>
+        <a href="#terminal">Terminal workflow</a>
+        <a href="#configuration">Configuration</a>
+        <a href="#integrations">Integrations</a>
+        <a href="#reference">Reference</a>
+      </nav>
+    </aside>
+
+    <article class="docs-content">
+      <header class="docs-intro">
+        <div class="docs-intro-art" aria-hidden="true">
+          <img src="../assets/niya-fox.png" width="512" height="512" alt="">
+        </div>
+        <div class="docs-intro-copy">
+          <p class="eyebrow">Niya documentation</p>
+          <h1>Getting <em>started.</em></h1>
+          <p>Install Niya, connect a model, and start your first coding session.</p>
+        </div>
+      </header>
+
+      <section class="doc-section" id="install">
+        <h2>Installation</h2>
+        <p>Build from source or use a prebuilt archive for your platform.</p>
+        <div class="platform-picker">
+          <div class="platform-tabs" role="tablist" aria-label="Installation platform" hidden>
+            <button type="button" role="tab" id="tab-macos" aria-selected="true" aria-controls="install-macos">macOS</button>
+            <button type="button" role="tab" id="tab-linux" aria-selected="false" aria-controls="install-linux" tabindex="-1">Linux</button>
+            <button type="button" role="tab" id="tab-windows" aria-selected="false" aria-controls="install-windows" tabindex="-1">Windows</button>
+          </div>
+          <div class="install-panel" id="install-macos">
+            <h3>Build on macOS</h3>
+            <p>Install <a href="https://nim-lang.org/install.html">Nim 2.4+</a> and OpenSSL 3. With Homebrew, OpenSSL is available via <code>brew install openssl@3</code>.</p>
+            <div class="code-block">
+              <div class="code-bar"><span>Shell</span><button type="button" class="copy-button" hidden>Copy</button></div>
+              <pre tabindex="0"><code>git clone https://github.com/zhimoe/niya.git
+cd niya
+nim c -d:release -o:niya src/niya.nim
+./niya --version</code></pre>
+            </div>
+          </div>
+          <div class="install-panel" id="install-linux">
+            <h3>Install on Linux</h3>
+            <p>Download the <a href="https://github.com/zhimoe/niya/releases/latest/download/niya-linux-x64.tar.gz">Linux x64 archive</a> on a system with glibc 2.28+, OpenSSL 3, and CA certificates. For other architectures, follow the <a href="https://github.com/zhimoe/niya#build-from-source">source build instructions</a>.</p>
+            <div class="code-block">
+              <div class="code-bar"><span>Shell</span><button type="button" class="copy-button" hidden>Copy</button></div>
+              <pre tabindex="0"><code>mkdir -p niya-linux
+tar -xzf niya-linux-x64.tar.gz -C niya-linux
+cd niya-linux
+./niya --version</code></pre>
+            </div>
+          </div>
+          <div class="install-panel" id="install-windows">
+            <h3>Install on Windows</h3>
+            <p>Download the <a href="https://github.com/zhimoe/niya/releases/latest/download/niya-windows-x64.zip">Windows x64 archive</a>. Keep the bundled DLLs and <code>cacert.pem</code> beside <code>niya.exe</code>. Install Git for Windows to use Bash shell tools.</p>
+            <div class="code-block">
+              <div class="code-bar"><span>PowerShell</span><button type="button" class="copy-button" hidden>Copy</button></div>
+              <pre tabindex="0"><code>Expand-Archive .\niya-windows-x64.zip -DestinationPath .\niya-windows
+Set-Location .\niya-windows
+.\niya.exe --version</code></pre>
+            </div>
+          </div>
+        </div>
+        <p>Run <code>./niya</code> from the extracted or built directory, or put the binary on your <code>PATH</code> to use <code>niya</code> from any project. In Windows PowerShell, use <code>.\niya.exe</code> when running it from its directory.</p>
+        <p><a href="https://github.com/zhimoe/niya/releases">Release notes and checksums</a></p>
+      </section>
+
+      <section class="doc-section" id="first-run">
+        <h2>First session</h2>
+        <p>Niya can reuse credentials from your Pi configuration. To add an API key, run <code>niya auth login</code> with a provider and enter the key when prompted.</p>
+        <div class="code-block">
+          <div class="code-bar"><span>Shell</span><button type="button" class="copy-button" hidden>Copy</button></div>
+          <pre tabindex="0"><code>niya auth login anthropic
+niya --list-models
+niya</code></pre>
+        </div>
+        <p>Run <code>niya</code> from the project you want to work on. Describe a task in the prompt, or type <code>@</code> to find a file and attach it to your message. Use <code>/model</code> to pick a configured model.</p>
+      </section>
+
+      <section class="doc-section" id="terminal">
+        <h2>Terminal workflow</h2>
+        <p>Niya streams Markdown and tool output directly in the terminal. Use these commands as you work.</p>
+        <dl class="command-list">
+          <div><dt><code>/plan</code></dt><dd>Draft a plan with read-only tools before approving edits.</dd></div>
+          <div><dt><code>/diff</code></dt><dd>Inspect the current workspace diff.</dd></div>
+          <div><dt><code>/review</code></dt><dd>Start a read-only review of the workspace diff.</dd></div>
+          <div><dt><code>/rewind</code></dt><dd>Pick an earlier session point and preview tracked file changes before restoring them.</dd></div>
+          <div><dt><code>/search</code></dt><dd>Find text in the session transcript.</dd></div>
+        </dl>
+        <p>Use <code>niya -c</code> to continue the last session for the current directory or <code>niya -r</code> to pick a saved session.</p>
+      </section>
+
+      <section class="doc-section" id="configuration">
+        <h2>Configuration</h2>
+        <p>Niya uses <code>~/.pi/agent</code> by default (<code>%USERPROFILE%\.pi\agent</code> on Windows). It reads Pi settings, credentials, custom model definitions, and skills. Pass <code>--agent-dir</code> to keep Niya’s configuration separate.</p>
+        <dl class="command-list">
+          <div><dt><code>settings.json</code></dt><dd>Defaults, permissions, and optional integrations.</dd></div>
+          <div><dt><code>models.json</code></dt><dd>Custom providers, endpoints, and model definitions.</dd></div>
+          <div><dt><code>auth.json</code></dt><dd>Provider credentials managed through <code>niya auth</code>.</dd></div>
+        </dl>
+        <p>For OS-level isolation of subprocesses on macOS and Linux, launch with <code>--sandbox workspace-write</code> or <code>--sandbox read-only</code>. Linux requires <code>bwrap</code>. Use <code>niya doctor</code> to check your environment.</p>
+      </section>
+
+      <section class="doc-section" id="integrations">
+        <h2>Integrations</h2>
+        <p>Use <code>-p</code> for a one-shot prompt or <code>--mode json</code> for a structured event stream.</p>
+        <div class="code-block">
+          <div class="code-bar"><span>Shell</span><button type="button" class="copy-button" hidden>Copy</button></div>
+          <pre tabindex="0"><code>niya -p "Summarize @README.md"
+niya --mode json "List the project entry points"</code></pre>
+        </div>
+        <p>Point an ACP-compatible editor at <code>niya --acp</code>, use <code>niya --mode rpc</code> for JSONL over stdio, or start a local HTTP and SSE API with <code>niya serve --port 4096</code>. Nim applications can use <code>import niya/sdk</code>.</p>
+      </section>
+
+      <section class="doc-section" id="reference">
+        <h2>Reference</h2>
+        <ul class="reference-list">
+          <li><a href="https://github.com/zhimoe/niya#core-capabilities">CLI and runtime capabilities</a></li>
+          <li><a href="https://github.com/zhimoe/niya/blob/main/docs/architecture/README.md">Runtime architecture</a></li>
+          <li><a href="https://github.com/zhimoe/niya/blob/main/docs/architecture/sdk.md">Nim SDK</a></li>
+          <li><a href="https://github.com/zhimoe/niya/blob/main/docs/architecture/hooks.md">Lifecycle hooks</a></li>
+        </ul>
+      </section>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-inner">
+      <a class="brand" href="../" aria-label="Niya home"><span class="brand-mark" aria-hidden="true">◈</span> niya</a>
+      <span>Written in Nim <span aria-hidden="true">·</span> <a href="https://github.com/zhimoe/niya/blob/main/LICENSE">MIT License</a></span>
+    </div>
+  </footer>
+</body>
+</html>

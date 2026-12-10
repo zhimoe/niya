@@ -236,6 +236,7 @@ python3 tests/check_goal_hooks.py "$PWD/niya"
 
 ## Documentation
 
+- [Website source](website/) — static home and documentation pages. Preview from the repository root with `python3 -m http.server 8765 --bind 127.0.0.1 --directory website`, or serve `website/` as the document root for `niya.zhi.moe`. Directory indexes serve `/doc/` from `doc/index.html`.
 - [Documentation index](docs/README.md) — architecture, lessons learned, and research
 - [Architecture overview](docs/architecture/README.md) — module boundaries and runtime lifecycle
 - [Embedding SDK](docs/architecture/sdk.md) — driving Niya from Nim code
