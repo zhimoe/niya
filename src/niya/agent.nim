@@ -5,7 +5,7 @@ import ./[types, config, trust, provider, tools, skills, mcp, session, prompt, s
           subagent_profiles, loopguard, file_snapshots, utf8, taint, hooks, goal,
           workspace_diff, jsonschema, redaction, lsp]
 
-const MaxAgentTurnsPerRun* = 64
+const MaxAgentTurnsPerRun* = 0 # No default turn limit for the primary agent.
 const EmptyReplyNudge* = "Continue the task. Your previous reply was empty; if the work is complete, briefly confirm what changed."
 const ParallelReadOnlyTools* = ["read", "ls", "find", "grep"]
 const PlanReadOnlyTools* = ["read", "grep", "find", "ls", "ask_question", "tool_search", "list_mcp_resources", "read_mcp_resource"]
@@ -126,7 +126,7 @@ type
     cliApiKey*: string
     cliAppendPrompts*: seq[string]
     askQuestion*: AskQuestionCallback
-    maxTurnsPerRun*: Positive
+    maxTurnsPerRun*: Natural
     maxCostUsd*: float
     timeoutSeconds*: int
     planMode*: bool
@@ -283,6 +283,34 @@ proc estimateContextTokens*(systemPrompt: string, messages: openArray[AgentMessa
   result = max(1, systemPrompt.len div 4)
   for m in messages:
     result += estimateMessageTokens(m)
+
+proc lastReportedContextTokens(rt: AgentRuntime): int =
+  ## Use the latest usable response on the active branch and estimate the messages after it.
+  let session = rt.session
+  var id = session.leafId
+  var trailingTokens = 0
+  for _ in 0 ..< session.entries.len:
+    let index = session.indexById.getOrDefault(id, -1)
+    if index < 0:
+      break
+    let entry = session.entries[index]
+    case entry.kind
+    of sekCompaction, sekModelChange, sekThinkingChange:
+      break
+    of sekMessage:
+      let msg = entry.message
+      if msg.role == mrAssistant:
+        if msg.provider != rt.currentModel.provider or msg.model != rt.currentModel.id:
+          break
+        let usage = msg.usage
+        let input = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens
+        if msg.stopReason in {srStop, srToolUse} and (input > 0 or usage.totalTokens > usage.outputTokens):
+          let total = if usage.totalTokens > 0: usage.totalTokens else: input + usage.outputTokens
+          return total + trailingTokens
+      if msg.role != mrSystem:
+        trailingTokens += estimateMessageTokens(msg)
+    else: discard
+    id = entry.parentId
 
 proc renderTranscriptForSummary(entries: openArray[SessionEntry],
                                  safety: SafetySettings): string =
@@ -500,8 +528,13 @@ proc compactSession*(rt: AgentRuntime, force = false, onEvent: AgentEventCallbac
   if activeMsgs.len < 2 or (not force and not rt.cfg.settings.compaction.enabled):
     return none(string)
 
-  let estTokens = estimateContextTokens(rt.runtimeSystemPrompt(), activeMsgs)
-  let threshold = max(8_000, rt.currentModel.contextWindow - rt.cfg.settings.compaction.reserveTokens)
+  let reportedTokens = rt.lastReportedContextTokens()
+  let estTokens = if reportedTokens > 0: reportedTokens
+    else: estimateContextTokens(rt.runtimeSystemPrompt(), activeMsgs)
+  let window = if rt.currentModel.contextWindow > 0: rt.currentModel.contextWindow else: 8_000
+  # Bound the reserve and retained history for models with small context windows.
+  let reserve = min(rt.cfg.settings.compaction.reserveTokens, window div 2)
+  let threshold = window - reserve
   if not force and not overflow and estTokens < threshold:
     return none(string)
 
@@ -533,7 +566,7 @@ proc compactSession*(rt: AgentRuntime, force = false, onEvent: AgentEventCallbac
     return none(string)
   let keepBudget = if force: min(4000, rt.cfg.settings.compaction.keepRecentTokens)
     elif overflow: min(rt.cfg.settings.compaction.keepRecentTokens, max(1, estTokens div 4))
-    else: rt.cfg.settings.compaction.keepRecentTokens
+    else: min(rt.cfg.settings.compaction.keepRecentTokens, threshold div 2)
   var splitIdx = starts[^1]
   var keptTokens = 0
   var boundary = entries.len
@@ -664,7 +697,7 @@ proc newAgentRuntime*(
   promptTemplates: seq[PromptTemplate] = @[],
   keepModel = false,
   keepThinking = false,
-  maxTurnsPerRun: Positive = MaxAgentTurnsPerRun
+  maxTurnsPerRun: Natural = MaxAgentTurnsPerRun
 ): AgentRuntime =
   ## Wire together all subsystems into a ready-to-run AgentRuntime.
   result = AgentRuntime(
@@ -896,7 +929,8 @@ proc prepareSubagent(rt: AgentRuntime, profile: AgentProfile,
   result.network = profile.network
   result.sandboxMode = rt.security.sandboxMode
   result.tools = effectiveTools(profile, rt.toolRegistry.activeNames)
-  result.maxTurns = effectiveMaxTurns(profile, rt.maxTurnsPerRun)
+  let parentLimit = if rt.maxTurnsPerRun > 0: int(rt.maxTurnsPerRun) else: SubagentHardMaxTurns
+  result.maxTurns = effectiveMaxTurns(profile, parentLimit)
   result.timeoutSeconds = SubagentRunSeconds
   result.sessionsRoot = if rt.session.persist: rt.sessionsRoot else: ""
   result.parentSessionPath = rt.session.filePath
@@ -1051,6 +1085,7 @@ proc runPrompt*(
   let snapshotStore = openFileSnapshotStore(rt.session)
 
   var turns = 0
+  template hasTurnBudget(): bool = rt.maxTurnsPerRun == 0 or turns < rt.maxTurnsPerRun
   var emptyReplyRetries = 0
   var stopHookContinues = 0
   var goalChecksThisRun = 0
@@ -1079,7 +1114,7 @@ proc runPrompt*(
       if not onEvent.isNil:
         onEvent(AgentEvent(kind: aekNotice, text: lastAssistant.errorMessage))
       break
-    if turns >= rt.maxTurnsPerRun:
+    if not hasTurnBudget():
       lastAssistant.stopReason = srTurnLimit
       break
 
@@ -1210,7 +1245,7 @@ proc runPrompt*(
         break
       if not rt.hasQueuedPrompts():
         break
-      if turns < rt.maxTurnsPerRun:
+      if hasTurnBudget():
         let appended = rt.appendQueuedPrompts(isSteering = true, onEvent) or
           rt.appendQueuedPrompts(isSteering = false, onEvent)
         if appended:
@@ -1533,7 +1568,7 @@ proc runPrompt*(
       lastAssistant.stopReason = srError
       lastAssistant.errorMessage = loopAbortReason
       break
-    if not turnAbort.aborted and turns < rt.maxTurnsPerRun:
+    if not turnAbort.aborted and hasTurnBudget():
       if rt.appendQueuedPrompts(isSteering = true, onEvent):
         loopGuard.reset()
         emptyReplyRetries = 0

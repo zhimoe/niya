@@ -198,9 +198,10 @@ def main():
             client.send({"jsonrpc": "2.0", "id": 4, "method": "session/prompt",
                          "params": {"sessionId": session_id,
                                     "prompt": [{"type": "text", "text": "permission"}]}})
-            response, notifications = wait_response(client, 4, permission_option="allow_session")
+            response, notifications = wait_response(client, 4)
             assert response["result"]["stopReason"] == "end_turn", response
-            assert any(frame.get("method") == "session/request_permission" for frame in notifications)
+            permission = next(frame for frame in notifications if frame.get("method") == "session/request_permission")
+            assert {option["optionId"] for option in permission["params"]["options"]} == {"allow", "reject"}, permission
             assert (root / "outside.txt").read_text() == "allowed\n"
 
             client.send({"jsonrpc": "2.0", "id": 7, "method": "session/prompt",
@@ -208,7 +209,7 @@ def main():
                                     "prompt": [{"type": "text", "text": "permission-continue"}]}})
             response, notifications = wait_response(client, 7)
             assert response["result"]["stopReason"] == "end_turn", response
-            assert all(frame.get("method") != "session/request_permission" for frame in notifications)
+            assert any(frame.get("method") == "session/request_permission" for frame in notifications)
             assert (root / "outside.txt").read_text() == "continued\n"
 
             client.send({"jsonrpc": "2.0", "id": 5, "method": "session/load",

@@ -64,7 +64,7 @@ Niya reads configuration from `~/.pi/agent` by default (`%USERPROFILE%\.pi\agent
 ./niya --mode json "List files in src/"
 ./niya --mode rpc
 
-# Cap agent turns per run (default: 64)
+# Set an optional cap on agent turns per run
 ./niya --max-turns 24 -p "Fix failing unit tests"
 ```
 
@@ -137,6 +137,7 @@ command = "niya"
 ### 4. Session Trees, Crash-Safe Rewind & Checkpoints
 
 - **Pi v3 JSONL + Single-Writer Lock:** Resumes, branches, compacts, and exports (HTML/Markdown/JSONL) Pi v3 sessions. OS-backed file locks guarantee one writer per session and release cleanly on exit or crash; malformed lines are reported and preserved without corrupting subsequent writes.
+- **Long runs:** The primary agent continues through tool calls and automatically compacts old context near the model's token threshold. Set `--max-turns`, `--max-cost`, or `--timeout` to cap a run. Repeated tool-call detection is enabled by default.
 - **Persistent Usage Accounting:** Tracks and restores token/cost usage across assistant turns, context compaction, Goal verifier checks, and subagents across session reloads.
 - **Rewind & Recovery:** Eligible `write`/`edit` mutations record before/after snapshots beside a persisted session (`<session>.jsonl.files/`). The per-file snapshot limit is 8 MiB for each version. Interrupted multi-file rewinds preserve a recovery journal instead of half-moving the conversation branch.
 

@@ -364,6 +364,23 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
     check t.toggleCollapsibleBlock()
     check stripAnsi(t.lines[4]) == "  ✓ Edit · a.nim +2 −1"
 
+  test "Long tool errors wrap and retain their retry hint":
+    let t = newTranscript()
+    let vp = DockViewport(transcript: t, fullScreen: true, suspended: true)
+    let emit = makeInteractiveEventPrinter(false, vp)
+    let cols = terminalSize().cols
+    let message = repeat("文件 contents differed. ", max(1, cols div 12)) & "Retry with a unique anchor."
+    emit(AgentEvent(kind: aekToolStart, toolCallId: "edit", toolName: "edit", toolArgs: %*{"path": "demo.txt"}))
+    emit(AgentEvent(kind: aekToolEnd, endToolCallId: "edit", endToolName: "edit",
+      toolOutput: ToolOutput(isError: true, content: @[textBlock(message)])))
+    discard t.toggleCollapsibleBlock()
+    require t.lines.len > 3
+    var details: seq[string]
+    for row in t.lines[2 .. ^1]:
+      check visibleWidth(row) < cols
+      details.add(stripAnsi(row).strip())
+    check "Retry with a unique anchor." in details.join(" ")
+
   test "Submitted user rows fill the current width and preserve literal prompt symbols":
     let prevColors = colorsActive()
     setColorsEnabled(true)

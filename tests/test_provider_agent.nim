@@ -1,6 +1,6 @@
 # Unit and integration tests for LLM providers (SSE streaming, DeepSeek reasoning_content, OpenAI Responses), sessions, and Agent loop.
 
-import std/[json, options, os, sets, strutils, tables, unittest]
+import std/[json, options, os, sets, strutils, tables, tempfiles, unittest]
 import ../src/niya/[types, config, trust, provider, tools, mcp, session, agent, loopguard, file_snapshots, rewind, sha256,
                  storage_paths, turn_runner, tui, event_json]
 
@@ -229,6 +229,43 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
           check requests[^1][index - 1]["tool_calls"].len == 2
         resultIds.add(message["tool_call_id"].getStr())
     check resultIds == @["first_call", "second_call"]
+
+  test "Automatic compaction includes tool output after the provider's last reported usage":
+    let tmp = createTempDir("niya-reported-context-", "")
+    defer: removeDir(tmp)
+    let cfg = loadConfigBundle(tmp, tmp / "agent")
+    cfg.settings.compaction.keepRecentTokens = 50
+    var summaryRequests = 0
+    let transport: HttpStreamTransport = proc(url, httpMethod: string, headers: Table[string, string],
+        body, proxyUrl: string, timeoutMs: int, abort: AbortFlag,
+        onLine: HttpLineChunkCallback): HttpStreamResponse =
+      inc summaryRequests
+      check "Earlier instructions" in body
+      onLine("""data: {"choices":[{"delta":{"content":"Checkpoint"},"finish_reason":"stop"}]}""")
+      HttpStreamResponse(statusCode: 200)
+    let registry = newProviderRegistry(cfg, transport)
+    var (model, _) = registry.resolveModel(cfg, "deepseek/deepseek-flash", cliApiKey = "test-key")
+    model.contextWindow = 8_000
+    let session = newSessionManager(tmp, tmp / "sessions", persist = false)
+    let runtime = newAgentRuntime(cfg, registry, newToolRegistry(@[]),
+      McpManager(servers: initOrderedTable[string, McpServerSession]()), @[], newSecurityPolicy(tmp, cfg.agentDir),
+      session, model, tlOff, cliApiKey = "test-key")
+    discard session.appendMessage(newUserMessage("Earlier instructions"))
+    discard session.appendMessage(AgentMessage(role: mrAssistant, stopReason: srToolUse,
+      provider: model.provider, model: model.id, usage: Usage(inputTokens: 3800, outputTokens: 100, totalTokens: 3900),
+      assistantBlocks: @[toolCallBlock("read_1", "read", %*{"path": "note.txt"})]))
+    check runtime.compactSession().isNone
+    discard session.appendMessage(newToolResultMessage("read_1", "read",
+      ToolOutput(content: @[textBlock(repeat("result data\n", 80))])))
+
+    check runtime.compactSession() == some("Checkpoint")
+    let (active, _, _) = session.buildActiveContext()
+    require active.len == 3
+    check active[1].role == mrAssistant
+    check active[2].role == mrToolResult
+    discard session.appendMessage(newUserMessage(repeat("Continue. ", 50)))
+    check runtime.compactSession().isNone
+    check summaryRequests == 1
 
   test "A selected session branch persists until another entry is appended":
     let tmp = getTempDir() / ("niya_leaf_" & $nowUnixMs())

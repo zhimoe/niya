@@ -595,8 +595,13 @@ proc checkFileMutation*(policy: SecurityPolicy, targetPath: string, isEdit: bool
   var permit = policy.beginFileMutation(targetPath, isEdit)
   policy.confirmFileMutation(permit)
 
-proc commitFileMutation*(policy: SecurityPolicy, permit: FileWritePermit, content: string) =
+proc commitFileMutation*(policy: SecurityPolicy, permit: FileWritePermit, content: string,
+                         expectedContent = none(string)) =
+  template checkExpectedContent(path: string) =
+    if expectedContent.isSome and (not fileExists(path) or readFile(path) != expectedContent.get):
+      raise newException(IOError, "File changed before write. Read the current file and retry: " & path)
   if policy.isNil:
+    checkExpectedContent(permit.path)
     writeFile(permit.path, content)
     return
   let path = permit.path
@@ -619,6 +624,7 @@ proc commitFileMutation*(policy: SecurityPolicy, permit: FileWritePermit, conten
   if symlinkExists(permit.original) or safeCanonicalPath(permit.original) != path or
       (permit.directoryGrant.len > 0 and getFileInfo(parent).id != permit.parentIdentity):
     raise newException(IOError, "Target changed before write. Review its current version: " & path)
+  checkExpectedContent(path)
   if permit.existed or fileExists(path):
     moveFile(temp, path)
   else:

@@ -447,27 +447,37 @@ proc execWriteTool(args: JsonNode, ctx: ToolContext): ToolOutput =
 
 # 3. `edit` tool (exact unique non-overlapping replacements, BOM + CRLF preservation, unified diff)
 
-proc normalizeEditArgs(args: JsonNode): seq[EditBlock] =
-  if args.isNil or args.kind != JObject:
-    return @[]
+proc normalizeEditArgs(args: JsonNode): tuple[edits: seq[EditBlock], error: string] =
   var editsNode = args{"edits"}
   if not editsNode.isNil and editsNode.kind == JString:
     try:
       editsNode = parseJson(editsNode.getStr())
     except CatchableError:
-      editsNode = nil
+      return (@[], "`edits` must contain a valid JSON array of replacements.")
 
+  var blocks: seq[JsonNode]
   if not editsNode.isNil:
-    if editsNode.kind == JArray:
-      for item in editsNode.items:
-        if item.kind == JObject and item.hasKey("oldText") and item.hasKey("newText"):
-          result.add(EditBlock(oldText: item["oldText"].getStr(), newText: item["newText"].getStr()))
-    elif editsNode.kind == JObject and editsNode.hasKey("oldText") and editsNode.hasKey("newText"):
-      result.add(EditBlock(oldText: editsNode["oldText"].getStr(), newText: editsNode["newText"].getStr()))
+    case editsNode.kind
+    of JArray: blocks = editsNode.elems
+    of JObject: blocks.add(editsNode)
+    else: return (@[], "`edits` must be an array of replacements.")
+  if args.hasKey("oldText") or args.hasKey("newText"):
+    blocks.add(args)
+  if blocks.len == 0:
+    return (@[], "Edit tool requires a non-empty `edits` array of {oldText, newText}.")
 
-  if args.hasKey("oldText") and args.hasKey("newText") and
-     args["oldText"].kind == JString and args["newText"].kind == JString:
-    result.add(EditBlock(oldText: args["oldText"].getStr(), newText: args["newText"].getStr()))
+  for idx, item in blocks.pairs:
+    let oldText = item{"oldText"}
+    let newText = item{"newText"}
+    let label = "edits[" & $idx & "]"
+    if oldText.isNil or oldText.kind != JString:
+      return (@[], label & ".oldText must be a string copied from the file.")
+    if oldText.getStr().len == 0:
+      return (@[], label & ".oldText must not be empty.\n" &
+        "To insert text, put a unique existing line in oldText and include that line plus the insertion in newText.")
+    if newText.isNil or newText.kind != JString:
+      return (@[], label & ".newText must be a string. Use an empty string to delete oldText.")
+    result.edits.add(EditBlock(oldText: oldText.getStr(), newText: newText.getStr()))
 
 proc buildSimpleUnifiedDiff*(displayPath, beforeText, afterText: string, contextLines: int): string =
   ## Produce a concise, readable unified diff around changed line ranges.
@@ -569,13 +579,45 @@ proc findFuzzyLineMatchSpan(normContent, needle: string): tuple[count: int, star
 
   (matchCount, matchedStart, matchedEnd, hadTrailingLf)
 
+proc applyEditSpans(original, normalized: string, spans: openArray[MatchedSpan]): string =
+  ## Match on normalized LF offsets and copy untouched bytes from the original file.
+  var crlfOffsets: seq[int]
+  var scan = original.find("\r\n")
+  while scan >= 0:
+    crlfOffsets.add(scan - crlfOffsets.len)
+    scan = original.find("\r\n", scan + 2)
+
+  result = newStringOfCap(original.len)
+  var cursor = 0
+  for span in spans:
+    let start = span.startIdx + crlfOffsets.lowerBound(span.startIdx)
+    let stop = span.endIdx + crlfOffsets.lowerBound(span.endIdx)
+    result.add(original[cursor ..< start])
+    if crlfOffsets.len == 0:
+      result.add(span.newText)
+    else:
+      var lineEnd = normalized.find('\n', span.startIdx)
+      let localEnd = if lineEnd >= 0: lineEnd else: normalized.rfind('\n')
+      let localCrlf = crlfOffsets.binarySearch(localEnd) >= 0
+      for ch in span.newText:
+        if ch == '\n':
+          if lineEnd >= 0 and lineEnd < span.endIdx:
+            if crlfOffsets.binarySearch(lineEnd) >= 0:
+              result.add('\r')
+            lineEnd = normalized.find('\n', lineEnd + 1)
+          elif localCrlf:
+            result.add('\r')
+        result.add(ch)
+    cursor = stop
+  result.add(original[cursor ..< original.len])
+
 proc execEditTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   let rawPath = args{"path"}.getStr("").strip()
   if rawPath.len == 0:
     return errorOutput("Missing required parameter: path")
-  let edits = normalizeEditArgs(args)
-  if edits.len == 0:
-    return errorOutput("Edit tool requires non-empty `edits` array of {oldText, newText}.")
+  let (edits, argError) = normalizeEditArgs(args)
+  if argError.len > 0:
+    return errorOutput(argError)
 
   let fullPath = resolvePathFrom(rawPath, ctx.cwd)
   if not fileExists(fullPath):
@@ -593,15 +635,12 @@ proc execEditTool(args: JsonNode, ctx: ToolContext): ToolOutput =
 
   let hasBom = rawFile.startsWith("\xEF\xBB\xBF")
   let withoutBom = if hasBom: rawFile[3 .. ^1] else: rawFile
-  let usesCrlf = "\r\n" in withoutBom
   let normContent = withoutBom.replace("\r\n", "\n")
 
   var spans: seq[MatchedSpan] = @[]
   for idx, ed in edits.pairs:
     let needle = ed.oldText.replace("\r\n", "\n")
     var replacement = ed.newText.replace("\r\n", "\n")
-    if needle.len == 0:
-      return errorOutput("edits[" & $idx & "].oldText must not be empty.")
     let firstPos = normContent.find(needle)
     if firstPos >= 0:
       let secondPos = normContent.find(needle, firstPos + 1)
@@ -613,7 +652,8 @@ proc execEditTool(args: JsonNode, ctx: ToolContext): ToolOutput =
       let fuzzy = findFuzzyLineMatchSpan(normContent, needle)
       if fuzzy.count == 0:
         return errorOutput("Could not find exact or fuzzy match for edits[" & $idx & "].oldText in " & rawPath &
-                           ". Read the file again and verify whitespace and surrounding lines.")
+          ".\nNo edits in this call were written. Read the target section again and retry with a short, " &
+          "unique excerpt copied from the current file as oldText.")
       if fuzzy.count > 1:
         return errorOutput("edits[" & $idx & "].oldText matched multiple locations (fuzzy) in " & rawPath &
                            ". Include more surrounding context lines to make it unique.")
@@ -627,19 +667,11 @@ proc execEditTool(args: JsonNode, ctx: ToolContext): ToolOutput =
     if spans[i].startIdx < spans[i - 1].endIdx:
       return errorOutput("Overlapping edits detected in " & rawPath & ". Merge nearby replacements into a single edit.")
 
-  var updatedNorm = newStringOfCap(normContent.len + 256)
-  var cursor = 0
-  for sp in spans:
-    if sp.startIdx > cursor:
-      updatedNorm.add(normContent[cursor ..< sp.startIdx])
-    updatedNorm.add(sp.newText)
-    cursor = sp.endIdx
-  if cursor < normContent.len:
-    updatedNorm.add(normContent[cursor .. ^1])
-
-  let diffText = buildSimpleUnifiedDiff(rawPath, normContent, updatedNorm)
-  let finalText = (if hasBom: "\xEF\xBB\xBF" else: "") &
-                  (if usesCrlf: updatedNorm.replace("\n", "\r\n") else: updatedNorm)
+  let updated = applyEditSpans(withoutBom, normContent, spans)
+  if updated == withoutBom:
+    return okTextOutput("No changes needed in " & rawPath & ". The content already matches the requested edits.")
+  let diffText = buildSimpleUnifiedDiff(rawPath, normContent, updated.replace("\r\n", "\n"))
+  let finalText = (if hasBom: "\xEF\xBB\xBF" else: "") & updated
 
   let preview = if permit.needsConfirmation():
       redactToolText(if diffText.len <= 3000 and '\0' notin diffText: diffText
@@ -650,7 +682,7 @@ proc execEditTool(args: JsonNode, ctx: ToolContext): ToolOutput =
     return errorOutput(denial)
 
   try:
-    ctx.security.commitFileMutation(permit, finalText)
+    ctx.security.commitFileMutation(permit, finalText, expectedContent = some(rawFile))
   except CatchableError as e:
     return errorOutput("Failed to write edited file " & rawPath & ": " & e.msg)
 
@@ -1280,11 +1312,12 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
 
   reg.tools["edit"] = AgentTool(
     name: "edit",
-    description: "Edit an existing file using exact, unique, non-overlapping text replacements. Preserves UTF-8 BOM and LF/CRLF line endings.",
+    description: "Edit an existing file using exact, unique, non-overlapping text replacements. Preserves UTF-8 BOM and untouched line endings, including mixed LF/CRLF files.",
     snippet: "Make precise file edits with exact text replacement, including multiple disjoint edits in one call",
     guidelines: @[
-      "Use edit for targeted changes. Batch changes to one file in a single call.",
-      "Each edits[].oldText must uniquely match the original file without overlapping other edits."
+      "Read the target section before editing. Copy a short, unique oldText from the current file without using placeholders or line numbers.",
+      "Batch disjoint changes to one file. Every oldText matches the original file in that call. Merge nearby changes if their matches would overlap.",
+      "To insert after an existing line, use oldText=\"anchor\\n\" and newText=\"anchor\\nadded\\n\", with the actual line in place of anchor. To delete oldText, use an empty newText."
     ],
     exposure: teDirect,
     namespace: "builtin",
@@ -1294,12 +1327,15 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
         "path": { "type": "string", "description": "Path to the file to edit (relative or absolute)" },
         "edits": {
           "type": "array",
+          "minItems": 1,
           "description": "List of non-overlapping {oldText, newText} replacements matched against the original file",
           "items": {
             "type": "object",
             "properties": {
-              "oldText": { "type": "string", "description": "Exact unique text in the file to replace" },
-              "newText": { "type": "string", "description": "Replacement text" }
+              "oldText": { "type": "string", "minLength": 1,
+                "description": "Non-empty, unique text copied exactly from the current file. For an insertion, use an existing line as the anchor." },
+              "newText": { "type": "string",
+                "description": "Replacement text. For an insertion, keep the anchor and put the insertion before or after it. Use an empty string for deletion." }
             },
             "required": ["oldText", "newText"]
           }

@@ -39,7 +39,7 @@ main()
 | `security`, `sandbox` | Permission mode (`smAuto` or `smYolo`) and independent process sandbox (`sandboxOff`, `sandboxReadOnly`, `sandboxWorkspaceWrite`). |
 | `sessionPath`, `resume` | Load a saved session or the latest session in `cwd`. |
 | `persist` | Write the session JSONL. Defaults to `false`. |
-| `maxTurns` | Turn limit per prompt. |
+| `maxTurns` | Optional turn limit per prompt. Zero leaves the run uncapped. |
 | `subagents` | Enable the subagent tools. |
 | `noMcp` | Skip MCP startup. |
 | `transport` | Injectable HTTP stream transport, useful for tests. |

@@ -40,6 +40,10 @@ suite "End-to-End CLI Binary + Live Local HTTP SSE Provider + Live Streamable HT
       defer: removeDir(root)
 
       writeFile(ws / "note.txt", "NIM_SECRET_NUMBER=777\n")
+      var longNotes: string
+      for line in 1 .. 80:
+        longNotes.add("line-" & $line & " " & repeat('x', 300) & "\n")
+      writeFile(ws / "long-notes.txt", longNotes)
       let portFile = root / "port.txt"
       let serverPy = root / "mock_http_servers.py"
       writeFile(serverPy, """
@@ -67,7 +71,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            if prompt in ("Record the seed", "Recall the seed", "Finish on turn 64", "Finish on turn 2",
+            if body.get("model") == "long-run-coder":
+                if any("You summarize coding agent transcripts" in m.get("content", "")
+                       for m in msgs if m.get("role") == "system"):
+                    choice = {"delta": {"content": "Keep reading long-notes.txt through line 80."}, "finish_reason": "stop"}
+                else:
+                    last_result = next((m for m in reversed(msgs) if m.get("role") == "tool"), None)
+                    completed = int(last_result["tool_call_id"].removeprefix("line_")) if last_result else 0
+                    if completed == 80:
+                        has_summary = any("Keep reading long-notes.txt through line 80." in content for content in user_msgs)
+                        text = "Finished reading all 80 lines" if has_summary and "line-80" in last_result["content"] else "Missing summary or line 80"
+                        choice = {"delta": {"content": text}, "finish_reason": "stop"}
+                    else:
+                        upcoming = completed + 1
+                        args = {"path": "long-notes.txt", "offset": upcoming, "limit": 1}
+                        call = {"index": 0, "id": f"line_{upcoming}", "type": "function",
+                                "function": {"name": "read", "arguments": json.dumps(args)}}
+                        choice = {"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}
+                self.wfile.write(("data: " + json.dumps({"choices": [choice]}) + "\n\n").encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                return
+            if prompt in ("Record the seed", "Recall the seed", "Finish on turn 2",
                           "Use tools forever", "Truncated tool call"):
                 result_count = sum(m.get("role") == "tool" for m in msgs)
                 call = {"index": 0, "id": f"call_{result_count}", "type": "function",
@@ -79,7 +103,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     choice = {"delta": {"content": answer}, "finish_reason": "stop"}
                 elif prompt == "Truncated tool call":
                     choice = {"delta": {"content": "Partial reply", "tool_calls": [call]}, "finish_reason": "length"}
-                elif (prompt, result_count) in (("Finish on turn 64", 63), ("Finish on turn 2", 1)):
+                elif prompt == "Finish on turn 2" and result_count == 1:
                     choice = {"delta": {"content": "Completed at the limit"}, "finish_reason": "stop"}
                 else:
                     choice = {"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}
@@ -156,14 +180,13 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
           "mocklocal": {
             "baseUrl": "http://127.0.0.1:""" & port & """/v1",
             "api": "openai-completions",
-            "models": [{ "id": "local-coder", "contextWindow": 128000 }]
+            "models": [
+              { "id": "local-coder", "contextWindow": 128000 },
+              { "id": "long-run-coder", "contextWindow": 8000 }
+            ]
           }
         }
       }""")
-      # This fixture's model deliberately repeats one call to exercise turn
-      # limits; loop detection would stop it first.
-      writeFile(agentDir / "settings.json", """{"loopDetection":{"enabled":false}}""")
-
       # 1. Test `niya auth login` & `niya auth check`
       let (_, loginCode) = execCmdEx(quoteShell(niyaBin) & " auth login mocklocal --api-key test-key-99 --agent-dir " & quoteShell(agentDir))
       check loginCode == 0
@@ -343,9 +366,6 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       check "\"stopReason\":\"length\",\"exitCode\":2" in lengthOut
       check "\"type\":\"tool_execution_start\"" notin lengthOut
 
-      let (limitOut, limitCode) = execInWorkspace(cli & " --mode json --no-session " & quoteShell("Use tools forever"))
-      check limitCode == 3
-      check "\"turns\":64,\"stopReason\":\"turnLimit\",\"exitCode\":3" in limitOut
       let (customOut, customCode) = execInWorkspace(cli & " --mode json --max-turns 2 --no-session " & quoteShell("Use tools forever"))
       check customCode == 3
       check "\"turns\":2,\"stopReason\":\"turnLimit\",\"exitCode\":3" in customOut
@@ -357,6 +377,9 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       let (customFinished, customFinishedCode) = execInWorkspace(cli & " -p --max-turns 2 --no-session " & quoteShell("Finish on turn 2"))
       check customFinishedCode == 0
       check customFinished.strip() == "Completed at the limit"
-      let (atLimitOut, atLimitCode) = execInWorkspace(cli & " -p --no-session " & quoteShell("Finish on turn 64"))
-      check atLimitCode == 0
-      check atLimitOut.strip() == "Completed at the limit"
+      let (longOut, longCode) = execInWorkspace(cli &
+        " --model mocklocal/long-run-coder --mode json --no-session --timeout 30 " & quoteShell("Read all 80 lines"))
+      check longCode == 0
+      check "Finished reading all 80 lines" in longOut
+      check "\"type\":\"compaction_end\",\"reason\":\"threshold\"" in longOut
+      check "\"turns\":81,\"stopReason\":\"stop\",\"exitCode\":0" in longOut

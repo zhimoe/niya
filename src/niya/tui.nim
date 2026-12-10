@@ -736,9 +736,22 @@ proc appendOutputLines(lines: var seq[string], output: string, cols: int, isErro
   let text = stripAnsi(output).strip(leading = false, chars = {'\r', '\n'})
   if text.len == 0: return
   let rows = text.splitLines()
+  if isError:
+    var remaining = MaxOutputLines
+    for i, row in rows.pairs:
+      let wrapped = wrapAnsiText(styleError(fitScreenRow(row, high(int))), max(5, cols - 1),
+        firstIndent = "    ", contIndent = "    ")
+      let count = min(remaining, wrapped.len)
+      lines.add(wrapped[0 ..< count])
+      remaining -= count
+      if remaining == 0:
+        if count < wrapped.len or i < rows.high:
+          lines.add("    " & styleMuted("… (more output)"))
+        break
+    return
   for i in 0 ..< min(rows.len, MaxOutputLines):
     let line = fitScreenRow(rows[i], max(2, cols - 5))
-    lines.add("    " & (if isError: styleError(line) else: styleMuted(line)))
+    lines.add("    " & styleMuted(line))
   if rows.len > MaxOutputLines:
     lines.add("    " & styleMuted("… (" & $(rows.len - MaxOutputLines) & " more lines)"))
 

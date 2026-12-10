@@ -115,6 +115,87 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
     check bTimeout.isError
     check "timed out" in collectText(bTimeout.content).toLowerAscii()
 
+  test "Edit rejects invalid batches and explains how to retry an insertion":
+    let ws = createTempDir("niya-edit-retry-", "")
+    defer: removeDir(ws)
+    let registry = newToolRegistry(DefaultBuiltInTools)
+    let policy = newSecurityPolicy(ws, ws / ".agent", smYolo)
+    let ctx = ToolContext(cwd: ws, settings: defaultSettings(), security: policy, abort: newAbortFlag())
+    let path = ws / "demo.txt"
+    let original = "header\nanchor\nfooter\n"
+    writeFile(path, original)
+
+    let unmatched = registry.invokeTool("edit", %*{"path": "demo.txt", "edits": [
+      {"oldText": "header", "newText": "changed"},
+      {"oldText": "PLACEHOLDER_REMOVE", "newText": "added"}]}, ctx)
+    check unmatched.isError
+    check "edits[1].oldText" in collectText(unmatched.content)
+    check "No edits in this call were written" in collectText(unmatched.content)
+    check readFile(path) == original
+
+    let emptyAnchor = registry.invokeTool("edit", %*{"path": "demo.txt", "edits": [
+      {"oldText": "", "newText": "added"}]}, ctx)
+    check emptyAnchor.isError
+    check "unique existing line" in collectText(emptyAnchor.content)
+    check readFile(path) == original
+
+    let malformed = registry.invokeTool("edit", %*{"path": "demo.txt", "edits": [
+      {"oldText": "header", "newText": "changed"}, {"oldText": "footer\n"}]}, ctx)
+    check malformed.isError
+    check "edits[1].newText must be a string" in collectText(malformed.content)
+    check readFile(path) == original
+
+    let retry = registry.invokeTool("edit", %*{"path": "demo.txt", "edits": [
+      {"oldText": "anchor", "newText": "anchor\nadded"}, {"oldText": "footer\n", "newText": ""}]}, ctx)
+    check not retry.isError
+    check readFile(path) == "header\nanchor\nadded\n"
+
+  test "Edit preserves mixed line endings and skips identical replacements":
+    let ws = createTempDir("niya-edit-line-endings-", "")
+    defer: removeDir(ws)
+    let registry = newToolRegistry(DefaultBuiltInTools)
+    let ctx = ToolContext(cwd: ws, settings: defaultSettings(),
+      security: newSecurityPolicy(ws, ws / ".agent", smYolo))
+    let path = ws / "mixed.txt"
+    let original = "\xEF\xBB\xBFhead\nanchor\r\nsecond\nlast\r\ntail"
+    writeFile(path, original)
+    let args = %*{"path": "mixed.txt", "edits": [
+      {"oldText": "anchor\nsecond\n", "newText": "anchor\nSECOND\nadded\n"},
+      {"oldText": "tail", "newText": "finish"}]}
+    let edited = registry.invokeTool("edit", args, ctx)
+    check not edited.isError
+    let updated = "\xEF\xBB\xBFhead\nanchor\r\nSECOND\nadded\r\nlast\r\nfinish"
+    check readFile(path) == updated
+    require edited.mutations.len == 1
+    check edited.mutations[0].before == some(original)
+    check edited.mutations[0].after == some(updated)
+
+    let noOp = registry.invokeTool("edit", %*{"path": "mixed.txt", "edits": [
+      {"oldText": "anchor\nSECOND\nadded\n", "newText": "anchor\nSECOND\nadded\n"}]}, ctx)
+    check not noOp.isError
+    check "No changes needed" in collectText(noOp.content)
+    check noOp.diff.len == 0
+    check noOp.mutations.len == 0
+    check readFile(path) == updated
+
+  test "Edit preserves changes made while the permission prompt is open":
+    let root = createTempDir("niya-edit-concurrent-", "")
+    defer: removeDir(root)
+    let ws = root / "workspace"
+    createDir(ws)
+    let outside = root / "outside.txt"
+    writeFile(outside, "original\n")
+    let policy = newSecurityPolicy(ws, ws / ".agent", smAuto,
+      proc(action: PermissionAction, target, reason: string): PermissionDecision =
+        writeFile(outside, "other editor changed it\n")
+        pdAllow)
+    let ctx = ToolContext(cwd: ws, settings: defaultSettings(), security: policy)
+    let output = newToolRegistry(DefaultBuiltInTools).invokeTool("edit", %*{"path": outside,
+      "edits": [{"oldText": "original", "newText": "replacement"}]}, ctx)
+    check output.isError
+    check "File changed before write" in collectText(output.content)
+    check readFile(outside) == "other editor changed it\n"
+
   test "Auto and YOLO file and shell policies enforce boundaries and reuse outside directory grants":
     let root = createTempDir("niya-auto-policy-", "")
     defer: removeDir(root)

@@ -24,7 +24,7 @@ Options:
   -p, --print                      Run prompt once, print final assistant text, and exit
       --mode <text|json|rpc>       Output interface (`text` default, `json` JSONL events, `rpc` headless JSONL RPC)
       --no-alt-screen              Use the terminal's regular scrollback in interactive mode
-      --max-turns <N>              Limit agent turns per run (default: 64)
+      --max-turns <N>              Limit agent turns per run (unlimited by default)
       --max-cost <USD>             Stop run when total run USD cost reaches this limit (exit code 4)
       --timeout <seconds>          Wall-clock run timeout in seconds (exit code 5)
       --output-schema <path|json>  Validate final headless output against a JSON Schema (exit code 6 on mismatch)
@@ -725,7 +725,7 @@ proc main(): int =
   var printMode = false
   var outputMode = "text"
   var noAltScreen = false
-  var maxTurns: Positive = MaxAgentTurnsPerRun
+  var maxTurns: Natural = MaxAgentTurnsPerRun
   var maxCostUsd = 0.0
   var timeoutSeconds = 0
   var outputSchemaRaw = ""

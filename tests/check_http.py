@@ -289,13 +289,13 @@ def main():
             replay = read_replay(port, "test-token", session_id, 0)
             assert any(event.get("type") == "agent_end" for event in replay), replay
 
-            # A session grant is offered over SSE and accepted over HTTP.
+            # An existing file outside the workspace requires approval on each write.
             permission_start = len(events)
             status, _ = request(port, "POST", f"/v1/sessions/{session_id}/prompt",
                                 token="test-token", body={"text": "permission"})
             assert status == 202, status
             dialog = wait_for_event(events, "dialog", permission_start)
-            assert dialog["sessionPermissionLabel"] == "Allow editing this file for the session", dialog
+            assert dialog["action"] == "outside_workspace" and dialog["sessionPermissionLabel"] == "", dialog
             status, pending = request(port, "GET", f"/v1/sessions/{session_id}/dialogs",
                                       token="test-token")
             assert status == 200 and any(d["dialogId"] == dialog["dialogId"]
@@ -303,6 +303,10 @@ def main():
             status, _ = request(port, "POST",
                                 f"/v1/sessions/{session_id}/dialogs/{dialog['dialogId']}",
                                 token="test-token", body={"decision": "allow_session"})
+            assert status == 400, status
+            status, _ = request(port, "POST",
+                                f"/v1/sessions/{session_id}/dialogs/{dialog['dialogId']}",
+                                token="test-token", body={"decision": "allow"})
             assert status == 202, status
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
@@ -318,8 +322,12 @@ def main():
             status, _ = request(port, "POST", f"/v1/sessions/{session_id}/prompt",
                                 token="test-token", body={"text": "permission-continue"})
             assert status == 202, status
+            dialog = wait_for_event(events, "dialog", continued_start)
+            status, _ = request(port, "POST",
+                                f"/v1/sessions/{session_id}/dialogs/{dialog['dialogId']}",
+                                token="test-token", body={"decision": "allow"})
+            assert status == 202, status
             wait_for_event(events, "agent_end", continued_start)
-            assert all(event.get("type") != "dialog" for event in events[continued_start:])
             assert (root / "outside-http.txt").read_text() == "continued\n"
 
             # Permission deny: an existing file keeps its original contents.
