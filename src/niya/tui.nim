@@ -38,6 +38,7 @@ type
     paintPending: bool
     nextPaint: MonoTime
     pendingKey: Option[KeyEvent]
+    programStatus*: ProgramStatusReporter
     suspended*: bool
     fullScreen*: bool
 
@@ -536,6 +537,7 @@ proc resumeDock*(vp: DockViewport) =
   vp.drawnFrame.setLen(0)
   vp.redrawDock()
   vp.flushPaint(immediate = true)
+  vp.programStatus.resend()
 
 proc applyScrollKey*(vp: DockViewport, ev: KeyEvent): bool =
   ## Handle transcript scrolling keys; returns true when the key was consumed.
@@ -2396,6 +2398,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
     modelItems = buildModelAutocompleteItems(rt)
   )
   let vp = newDockViewport(rt, ed, noAltScreen)
+  vp.programStatus = programStatus
   if not reporter.isNil or not programStatus.isNil:
     # Docked turns invoke these callbacks on the terminal thread through TurnRunner.
     if not ask.isNil or vp.fullScreen:
