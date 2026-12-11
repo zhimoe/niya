@@ -48,6 +48,7 @@ type
     contextMode*: string
     contextMessages*: JsonNode
     contextError*: string
+    forkSystemPrompt*: string
     proxy*: string
     httpTimeoutMs*: int
     retry*: RetrySettings

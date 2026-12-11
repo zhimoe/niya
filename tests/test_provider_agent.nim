@@ -258,7 +258,10 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     discard session.appendMessage(newToolResultMessage("read_1", "read",
       ToolOutput(content: @[textBlock(repeat("result data\n", 80))])))
 
-    check runtime.compactSession() == some("Checkpoint")
+    let compacted = runtime.compactSession()
+    require compacted.isSome
+    check compacted.get.startsWith("Checkpoint")
+    check "Earlier instructions" in compacted.get
     let (active, _, _) = session.buildActiveContext()
     require active.len == 3
     check active[1].role == mrAssistant
@@ -266,6 +269,71 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     discard session.appendMessage(newUserMessage(repeat("Continue. ", 50)))
     check runtime.compactSession().isNone
     check summaryRequests == 1
+
+  test "Compaction carries verbatim user messages and touched files, condenses huge history, and keeps truncated summaries":
+    let tmp = createTempDir("niya-compact-carry-", "")
+    defer: removeDir(tmp)
+    let cfg = loadConfigBundle(tmp, tmp / "agent")
+    cfg.settings.compaction.keepRecentTokens = 20
+    var capturedPrompt = ""
+    let transport: HttpStreamTransport = proc(url, httpMethod: string, headers: Table[string, string],
+        body, proxyUrl: string, timeoutMs: int, abort: AbortFlag,
+        onLine: HttpLineChunkCallback): HttpStreamResponse =
+      capturedPrompt = body
+      onLine("""data: {"choices":[{"delta":{"content":"Partial summary"},"finish_reason":"length"}]}""")
+      HttpStreamResponse(statusCode: 200)
+    let registry = newProviderRegistry(cfg, transport)
+    var (model, _) = registry.resolveModel(cfg, "deepseek/deepseek-flash", cliApiKey = "test-key")
+    model.contextWindow = 4_000
+    let session = newSessionManager(tmp, tmp / "sessions", persist = false)
+    let runtime = newAgentRuntime(cfg, registry, newToolRegistry(@[]),
+      McpManager(servers: initOrderedTable[string, McpServerSession]()), @[], newSecurityPolicy(tmp, cfg.agentDir),
+      session, model, tlOff, cliApiKey = "test-key")
+
+    for i in 1 .. 25:
+      discard session.appendMessage(newUserMessage("user-ask-" & $i & ": " & repeat("x", 400)))
+      discard session.appendMessage(AgentMessage(role: mrAssistant, stopReason: srToolUse,
+        provider: model.provider, model: model.id,
+        assistantBlocks: @[
+          toolCallBlock("r_" & $i, "read", %*{"path": tmp / "only_read.nim"}),
+          toolCallBlock("e_" & $i, "edit", %*{"path": tmp / "changed.nim"})
+        ]))
+      discard session.appendMessage(newToolResultMessage("r_" & $i, "read",
+        ToolOutput(content: @[textBlock("ok")])))
+      discard session.appendMessage(newToolResultMessage("e_" & $i, "edit",
+        ToolOutput(content: @[textBlock("ok")])))
+    discard session.appendMessage(newUserMessage("final-verbatim-constraint"))
+    discard session.appendMessage(AgentMessage(role: mrAssistant, stopReason: srStop,
+      provider: model.provider, model: model.id, assistantBlocks: @[textBlock("done")]))
+
+    let res = runtime.compactSession(force = true)
+    require res.isSome
+    check "Partial summary" in res.get
+    check "[Note: summary was truncated at the output limit]" in res.get
+    check "<earlier-user-messages>" in res.get
+    check "user-ask-25:" in res.get
+    check "<files-modified>" in res.get
+    check "changed.nim" in res.get
+    check "<files-read>" in res.get
+    check "only_read.nim" in res.get
+    check "earlier entries omitted to fit" in capturedPrompt
+
+  test "Forked subagent exactSystemPrompt matches parent runtimeSystemPrompt byte-for-byte":
+    let tmp = createTempDir("niya-fork-cache-", "")
+    defer: removeDir(tmp)
+    let cfg = loadConfigBundle(tmp, tmp / "agent")
+    let registry = newProviderRegistry(cfg)
+    var (model, _) = registry.resolveModel(cfg, "deepseek/deepseek-flash", cliApiKey = "test-key")
+    let session = newSessionManager(tmp, tmp / "sessions", persist = false)
+    let parent = newAgentRuntime(cfg, registry, newToolRegistry(@["read", "grep"]),
+      McpManager(servers: initOrderedTable[string, McpServerSession]()), @[], newSecurityPolicy(tmp, cfg.agentDir),
+      session, model, tlOff, cliApiKey = "test-key")
+    let child = newAgentRuntime(cfg, registry, newToolRegistry(@["read", "grep"]),
+      nil, @[], newSecurityPolicy(tmp, cfg.agentDir),
+      newSessionManager(tmp, tmp / "sessions", persist = false), model, tlOff, cliApiKey = "test-key")
+    child.exactSystemPrompt = parent.runtimeSystemPrompt()
+    check child.runtimeSystemPrompt() == parent.runtimeSystemPrompt()
+    check child.promptIdentityHash() == parent.promptIdentityHash()
 
   test "A selected session branch persists until another entry is appended":
     let tmp = getTempDir() / ("niya_leaf_" & $nowUnixMs())

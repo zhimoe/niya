@@ -125,6 +125,7 @@ type
     thinkingLevel*: ThinkingLevel
     cliApiKey*: string
     cliAppendPrompts*: seq[string]
+    exactSystemPrompt*: string
     askQuestion*: AskQuestionCallback
     maxTurnsPerRun*: Natural
     maxCostUsd*: float
@@ -313,35 +314,231 @@ proc lastReportedContextTokens(rt: AgentRuntime): int =
     else: discard
     id = entry.parentId
 
-proc renderTranscriptForSummary(entries: openArray[SessionEntry],
-                                 safety: SafetySettings): string =
-  var parts: seq[string] = @[]
+const
+  MaxCarryUserMessages = 8
+  CarryUserMessageBytes = 4000
+  MaxCarryFiles = 60
+
+type
+  CompactionCarry = object
+    userMessages: seq[string]
+    readFiles: seq[string]
+    modifiedFiles: seq[string]
+
+proc touchPath(list: var seq[string], path: string) =
+  if path.len == 0:
+    return
+  let idx = list.find(path)
+  if idx >= 0:
+    list.delete(idx)
+  list.add(path)
+
+proc keepTail(list: var seq[string], maxLen: int) =
+  if list.len > maxLen:
+    list = list[list.len - maxLen .. ^1]
+
+proc normalizeCarryPath(cwd, raw: string): string =
+  let p = raw.strip()
+  if p.len == 0:
+    return ""
+  if cwd.len > 0 and isAbsolute(p):
+    try:
+      let rel = relativePath(p, cwd)
+      if rel.len > 0 and not rel.startsWith(".."):
+        return rel
+    except CatchableError:
+      discard
+  p
+
+proc stripCarrySections(summary: string): string =
+  var cut = summary.len
+  for tag in ["\n\n<earlier-user-messages>", "\n\n<files-modified>", "\n\n<files-read>",
+              "<earlier-user-messages>", "<files-modified>", "<files-read>"]:
+    let pos = summary.find(tag)
+    if pos >= 0 and pos < cut:
+      cut = pos
+  summary[0 ..< cut].strip()
+
+proc parseCarryFromSummary(summary: string): CompactionCarry =
+  var pos = 0
+  let umStart = summary.find("<earlier-user-messages>")
+  let umEnd = if umStart >= 0: summary.find("</earlier-user-messages>", umStart) else: -1
+  if umStart >= 0 and umEnd > umStart:
+    pos = umStart
+    while true:
+      let mStart = summary.find("<message>\n", pos)
+      if mStart < 0 or mStart >= umEnd:
+        break
+      let contentStart = mStart + "<message>\n".len
+      let mEnd = summary.find("\n</message>", contentStart)
+      if mEnd < 0 or mEnd > umEnd:
+        break
+      let msg = summary[contentStart ..< mEnd]
+      if msg.len > 0:
+        result.userMessages.add(msg)
+      pos = mEnd + "\n</message>".len
+
+  for pair in [("files-modified", true), ("files-read", false)]:
+    let openTag = "<" & pair[0] & ">\n"
+    let closeTag = "\n</" & pair[0] & ">"
+    let s = summary.find(openTag)
+    let e = if s >= 0: summary.find(closeTag, s + openTag.len) else: -1
+    if s >= 0 and e > s:
+      for line in summary[s + openTag.len ..< e].splitLines():
+        let item = line.strip()
+        if item.len == 0 or item.endsWith(":"):
+          continue
+        if pair[1]:
+          touchPath(result.modifiedFiles, item)
+        else:
+          touchPath(result.readFiles, item)
+
+proc collectCompactionCarry(priorSummary: string, entries: openArray[SessionEntry],
+                            cwd: string): CompactionCarry =
+  result = parseCarryFromSummary(priorSummary)
   for e in entries:
     if e.kind != sekMessage:
       continue
     let m = e.message
     case m.role
     of mrUser:
-      parts.add("[User]\n" & collectText(m.userBlocks))
+      var txt = collectText(m.userBlocks).strip()
+      if txt.len == 0:
+        if m.userBlocks.len > 0:
+          txt = "[attachments only]"
+        else:
+          continue
+      if txt.len > CarryUserMessageBytes:
+        let cut = utf8BoundaryBefore(txt, CarryUserMessageBytes)
+        txt = txt[0 ..< cut] & "\n[… " & $(txt.len - cut) & " more bytes cut]"
+      result.userMessages.add(txt)
     of mrAssistant:
-      let txt = collectText(m.assistantBlocks)
-      let tcs = collectToolCalls(m.assistantBlocks)
-      var line = "[Assistant]"
-      if txt.len > 0: line.add("\n" & txt)
-      for tc in tcs:
-        line.add("\nTool call: " & tc.name & "(" & (if tc.arguments.isNil: "{}" else: $tc.arguments) & ")")
-      parts.add(line)
-    of mrToolResult:
-      var r = collectText(m.resultBlocks)
-      if r.len > 2000:
-        r = r[0 ..< utf8BoundaryBefore(r, 2000)] & "\n...[truncated for summary]"
-      r = redactToolText(r, safety)
-      let source = sourceForTool(m.toolName)
-      if safety.taintData and source.len > 0:
-        r = taintUntrusted(source, r)
-      parts.add("[ToolResult " & m.toolName & (if m.isError: " ERROR" else: "") & "]\n" & r)
-    of mrSystem:
+      for tc in collectToolCalls(m.assistantBlocks):
+        if tc.arguments.isNil or tc.arguments.kind != JObject:
+          continue
+        let p = normalizeCarryPath(cwd, tc.arguments{"path"}.getStr(""))
+        if p.len == 0:
+          continue
+        if tc.name == "read":
+          touchPath(result.readFiles, p)
+        elif tc.name in ["write", "edit"]:
+          touchPath(result.modifiedFiles, p)
+    else:
       discard
+
+  var filteredRead: seq[string] = @[]
+  for r in result.readFiles:
+    if r notin result.modifiedFiles:
+      filteredRead.add(r)
+  result.readFiles = filteredRead
+  keepTail(result.userMessages, MaxCarryUserMessages)
+  keepTail(result.readFiles, MaxCarryFiles)
+  keepTail(result.modifiedFiles, MaxCarryFiles)
+
+proc appendCarryToSummary(summary: string, carry: CompactionCarry): string =
+  result = summary
+  if carry.userMessages.len > 0:
+    result.add("\n\n<earlier-user-messages>\nThe user's messages from the compacted part, verbatim, oldest first:")
+    for msg in carry.userMessages:
+      result.add("\n<message>\n" & msg & "\n</message>")
+    result.add("\n</earlier-user-messages>")
+  if carry.modifiedFiles.len > 0:
+    result.add("\n\n<files-modified>\nFiles changed so far:")
+    for f in carry.modifiedFiles:
+      result.add("\n" & f)
+    result.add("\n</files-modified>")
+  if carry.readFiles.len > 0:
+    result.add("\n\n<files-read>\nFiles read:")
+    for f in carry.readFiles:
+      result.add("\n" & f)
+    result.add("\n</files-read>")
+
+proc clipForSummary(s: string, maxBytes: int): string =
+  let trimmed = s.strip()
+  if maxBytes <= 0 or trimmed.len <= maxBytes:
+    return trimmed
+  let cut = utf8BoundaryBefore(trimmed, maxBytes)
+  trimmed[0 ..< cut] & "\n...[truncated for summary]"
+
+proc formatEntryForSummary(e: SessionEntry, safety: SafetySettings, condensed: bool): string =
+  if e.kind != sekMessage:
+    return ""
+  let m = e.message
+  case m.role
+  of mrUser:
+    let txt = collectText(m.userBlocks)
+    let body = if condensed: clipForSummary(txt, 6000) else: txt
+    "[User]\n" & body
+  of mrAssistant:
+    let txt = collectText(m.assistantBlocks)
+    let tcs = collectToolCalls(m.assistantBlocks)
+    var line = "[Assistant]"
+    if txt.len > 0:
+      line.add("\n" & (if condensed: clipForSummary(txt, 4000) else: txt))
+    for tc in tcs:
+      let rawArgs = if tc.arguments.isNil: "{}" else: $tc.arguments
+      let argsStr = if condensed: clipForSummary(rawArgs, 600) else: rawArgs
+      line.add("\nTool call: " & tc.name & "(" & argsStr & ")")
+    line
+  of mrToolResult:
+    let limit = if condensed: 1500 else: 2000
+    var r = collectText(m.resultBlocks)
+    if r.len > limit:
+      r = r[0 ..< utf8BoundaryBefore(r, limit)] & "\n...[truncated for summary]"
+    r = redactToolText(r, safety)
+    let source = sourceForTool(m.toolName)
+    if safety.taintData and source.len > 0:
+      r = taintUntrusted(source, r)
+    "[ToolResult " & m.toolName & (if m.isError: " ERROR" else: "") & "]\n" & r
+  of mrSystem:
+    ""
+
+proc renderTranscriptForSummary(entries: openArray[SessionEntry],
+                                safety: SafetySettings,
+                                priorSummary = "",
+                                maxTokens = 0): string =
+  let condensed = maxTokens > 0
+  if not condensed:
+    var parts: seq[string] = @[]
+    if priorSummary.len > 0:
+      parts.add("[Earlier summary]\n" & priorSummary)
+    for e in entries:
+      let formatted = formatEntryForSummary(e, safety, condensed = false)
+      if formatted.len > 0:
+        parts.add(formatted)
+    return parts.join("\n\n")
+
+  let clippedPrior = if priorSummary.len > 0:
+    clipForSummary(priorSummary, min(40_000, max(1024, maxTokens * 2)))
+  else:
+    ""
+  var room = maxTokens - (clippedPrior.len div 4) - 64
+  var keptRev: seq[string] = @[]
+  var omitted = 0
+  var idx = entries.len
+  while idx > 0:
+    dec idx
+    let formatted = formatEntryForSummary(entries[idx], safety, condensed = true)
+    if formatted.len == 0:
+      continue
+    let cost = (formatted.len + 3) div 4 + 1
+    if keptRev.len > 0 and cost > room:
+      inc omitted
+      break
+    room -= cost
+    keptRev.add(formatted)
+  while idx > 0:
+    dec idx
+    if entries[idx].kind == sekMessage and entries[idx].message.role != mrSystem:
+      inc omitted
+
+  var parts: seq[string] = @[]
+  if clippedPrior.len > 0:
+    parts.add("[Earlier summary]\n" & clippedPrior)
+  if omitted > 0:
+    parts.add("[… " & $omitted & " earlier entries omitted to fit …]")
+  for i in countdown(keptRev.high, 0):
+    parts.add(keptRev[i])
   parts.join("\n\n")
 
 proc goalKickoffPrompt*(goalText: string): string =
@@ -467,6 +664,8 @@ proc runGoalCheck*(rt: AgentRuntime, onEvent: AgentEventCallback = nil,
       redactToolText(result.error, rt.cfg.settings.safety)))
 
 proc runtimeSystemPrompt*(rt: AgentRuntime): string =
+  if rt.exactSystemPrompt.len > 0:
+    return rt.exactSystemPrompt
   result = buildSystemPrompt(PromptBuildInput(
     cwd: rt.cfg.cwd,
     customSystemPrompt: rt.cfg.customSystemPrompt,
@@ -583,9 +782,10 @@ proc compactSession*(rt: AgentRuntime, force = false, onEvent: AgentEventCallbac
     boundary = start
   if splitIdx == 0:
     return none(string)
-  var transcript = renderTranscriptForSummary(entries[0 ..< splitIdx], rt.cfg.settings.safety)
-  if priorSummary.len > 0:
-    transcript = "[Earlier summary]\n" & priorSummary & "\n\n" & transcript
+  let priorProse = stripCarrySections(priorSummary)
+  let summaryBudgetTokens = max(1024, (window - reserve) - 1024)
+  let transcript = renderTranscriptForSummary(entries[0 ..< splitIdx], rt.cfg.settings.safety,
+    priorSummary = priorProse, maxTokens = summaryBudgetTokens)
   if transcript.strip().len == 0:
     return none(string)
 
@@ -606,14 +806,22 @@ proc compactSession*(rt: AgentRuntime, force = false, onEvent: AgentEventCallbac
     onEvent = nil,
     abort = abort
   )
-  let summaryText = collectText(resp.assistantBlocks).strip()
-  if resp.stopReason in {srError, srAborted, srLength} or summaryText.len == 0:
+  var summaryText = collectText(resp.assistantBlocks).strip()
+  if resp.stopReason in {srError, srAborted} or summaryText.len == 0:
     rt.session.recordAuxiliaryUsage(resp.usage)
     rt.refreshStatusSnapshot()
     if not onEvent.isNil:
       onEvent(AgentEvent(kind: aekCompaction, compactionReason: reason, compactionAborted: resp.stopReason == srAborted,
         compactionError: resp.errorMessage, compactionUsage: resp.usage))
     return none(string)
+  if resp.stopReason == srLength:
+    summaryText.add("\n\n[Note: summary was truncated at the output limit]")
+  let carry = collectCompactionCarry(priorSummary, entries[0 ..< splitIdx], rt.cfg.cwd)
+  var effectiveCarry = carry
+  if overflow:
+    # Avoid re-injecting oversized verbatim user messages during emergency overflow recovery.
+    effectiveCarry.userMessages.setLen(0)
+  summaryText = appendCarryToSummary(summaryText, effectiveCarry)
 
   let firstKeptId = entries[splitIdx].id
   discard rt.session.appendCompaction(summaryText, firstKeptId, estTokens, resp.usage)
@@ -952,6 +1160,7 @@ proc prepareSubagent(rt: AgentRuntime, profile: AgentProfile,
   result.httpTimeoutMs = rt.cfg.settings.httpIdleTimeoutMs
   result.retry = rt.cfg.settings.retry
   if contextMode == scFork:
+    result.forkSystemPrompt = rt.runtimeSystemPrompt()
     var arr = newJArray()
     for msg in rt.session.buildActiveContext().messages:
       arr.add(msg.toJson())

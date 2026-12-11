@@ -103,12 +103,15 @@ proc runSubagentWorker*(): int =
       sandboxError = e.msg
   defer: policy.closeSandbox()
 
-  var systemPrompt = "You are a sub-agent. Complete the assigned task within the current workspace. " &
+  var subagentPreamble = "You are a sub-agent. Complete the assigned task within the current workspace. " &
     "Return a concise report with file references and anything you could not verify."
   if request.readOnly:
-    systemPrompt.add(" You are read-only: do not modify files or run commands that write.")
+    subagentPreamble.add(" You are read-only: do not modify files or run commands that write.")
   if request.profileBody.len > 0:
-    systemPrompt.add("\n\n" & request.profileBody)
+    subagentPreamble.add("\n\n" & request.profileBody)
+
+  let useForkPromptCache = request.contextMode == $scFork and request.forkSystemPrompt.len > 0
+  let systemPrompt = if useForkPromptCache: "" else: subagentPreamble
 
   let settings = NiyaSettings(
     httpProxy: request.proxy,
@@ -164,6 +167,8 @@ proc runSubagentWorker*(): int =
   let rt = newAgentRuntime(cfg, registry, toolReg, nil, @[], policy, sm,
     model, request.thinking,
     maxTurnsPerRun = clamp(request.maxTurns, 1, SubagentHardMaxTurns))
+  if useForkPromptCache:
+    rt.exactSystemPrompt = request.forkSystemPrompt
   rt.agentDepth = request.depth
   rt.maxAgentDepth = if request.maxDepth > 0: request.maxDepth else: SubagentMaxDepth
   if request.sessionsRoot.len > 0:
@@ -180,6 +185,8 @@ proc runSubagentWorker*(): int =
   var schema = request.outputSchema
   while not parentClosed.load(moAcquire):
     var task = request.task
+    if firstRun and useForkPromptCache:
+      task = subagentPreamble & "\n\n<subagent_task>\n" & request.task & "\n</subagent_task>"
     if not firstRun:
       let nextLine = inputLines.recv()
       if nextLine == ParentEofSentinel or parentClosed.load(moAcquire): break
