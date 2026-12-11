@@ -10,6 +10,10 @@ import ./[types, config, trust, provider, utf8, redaction, taint]
 const
   DefaultMaxLines* = 2000
   DefaultMaxBytes* = 50 * 1024
+  ShellSpillHeadBytes* = 4 * 1024
+  ShellSpillTailBytes* = 12 * 1024
+  DefaultSpillHeadBytes* = 12 * 1024
+  DefaultSpillTailBytes* = 4 * 1024
   GrepMaxLineChars* = 500
 
 type
@@ -247,6 +251,53 @@ proc truncateHead*(text: string, maxLines = DefaultMaxLines, maxBytes = DefaultM
     usedBytes += addBytes
 
   (outLines.join("\n"), true, outLines.len, totalLines, totalBytes)
+
+proc countLogicalLines(s: string): int =
+  if s.len == 0:
+    return 0
+  result = s.count('\n')
+  if s[^1] != '\n':
+    inc result
+
+proc truncateHeadTail*(text: string, headBytes = ShellSpillHeadBytes,
+                       tailBytes = ShellSpillTailBytes): tuple[
+  content: string, truncated: bool, shownLines: int, totalLines: int,
+  omittedLines: int, omittedBytes: int, totalBytes: int
+] =
+  ## Keep the first headBytes and last tailBytes cut at UTF-8 and line boundaries,
+  ## inserting an omission marker in between.
+  let totalBytes = text.len
+  if totalBytes == 0:
+    return ("", false, 0, 0, 0, 0, 0)
+  let totalLines = countLogicalLines(text)
+  let budget = max(0, headBytes) + max(0, tailBytes)
+  if totalBytes <= budget:
+    return (text, false, totalLines, totalLines, 0, 0, totalBytes)
+
+  var h = if headBytes > 0: utf8BoundaryBefore(text, min(headBytes, totalBytes)) else: 0
+  if h > 0:
+    let lastNl = text.rfind('\n', last = h - 1)
+    if lastNl >= 0:
+      h = lastNl + 1
+
+  var t = if tailBytes > 0: max(h, totalBytes - tailBytes) else: totalBytes
+  while t < totalBytes and (ord(text[t]) and 0xC0) == 0x80:
+    inc t
+  if t < totalBytes:
+    let nextNl = text.find('\n', start = t)
+    if nextNl >= 0 and nextNl + 1 < totalBytes:
+      t = nextNl + 1
+  if t < h:
+    t = h
+
+  let head = text[0 ..< h]
+  let tail = text[t .. ^1]
+  let omittedBytes = t - h
+  let shownLines = countLogicalLines(head) + countLogicalLines(tail)
+  let omittedLines = max(0, totalLines - shownLines)
+  let sep = if head.len > 0 and head[^1] != '\n': "\n" else: ""
+  let marker = "[… " & $omittedLines & " lines (" & $omittedBytes & " bytes) omitted …]\n"
+  (head & sep & marker & tail, true, shownLines, totalLines, omittedLines, omittedBytes, totalBytes)
 
 proc saveFullOutputTemp*(prefix, content: string, redact = true): string =
   ## Save large command/MCP output to a private temporary file and return its path.
@@ -790,24 +841,27 @@ proc execShellCommon(shellKind: string, exe: string, baseArgs: seq[string], args
     if res.aborted:
       return errorOutput("Command aborted by user")
     if res.timedOut:
-      let saved = if res.output.len > 0: saveFullOutputTemp(shellKind, res.output) else: ""
+      let cleanPartial = res.output.replace("\r\n", "\n")
+      let saved = if cleanPartial.len > 0: saveFullOutputTemp(shellKind, cleanPartial) else: ""
       var msg = "Command timed out after " & $timeoutSec & "s."
-      if res.output.len > 0:
-        let trunc = truncateHead(res.output)
+      if cleanPartial.len > 0:
+        let trunc = truncateHeadTail(cleanPartial)
         msg.add("\nPartial output:\n" & trunc.content)
         if saved.len > 0:
-          msg.add("\n[Full partial output saved to " & saved & "]")
+          msg.add("\n[Full partial output saved to " & saved &
+                  "; page through it with read(offset/limit) or search it with grep.]")
       return ToolOutput(content: @[textBlock(msg)], isError: true, fullOutputPath: saved)
 
     let cleanOut = res.output.replace("\r\n", "\n")
-    let trunc = truncateHead(cleanOut)
+    let trunc = truncateHeadTail(cleanOut)
     var fullPath = ""
     var rendered = if trunc.content.len > 0: trunc.content else: "(no command output)"
     if trunc.truncated:
       fullPath = saveFullOutputTemp(shellKind, cleanOut)
       rendered.add("\n\n[Output truncated: showing " & $trunc.shownLines & " of " & $trunc.totalLines &
                    " lines (" & $trunc.totalBytes & " bytes)." &
-                   (if fullPath.len > 0: " Full output saved to " & fullPath else: "") & "]")
+                   (if fullPath.len > 0: " Full output saved to " & fullPath &
+                    "; page through it with read(offset/limit) or search it with grep." else: "") & "]")
     if res.exitCode != 0:
       rendered.add("\n[Command exited with code " & $res.exitCode & "]")
       return ToolOutput(content: @[textBlock(rendered)], isError: true, fullOutputPath: fullPath)

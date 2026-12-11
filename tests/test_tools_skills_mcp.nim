@@ -269,6 +269,35 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
     check readFile(clipped.savedPath) == raw
     check clipped.output.startsWith(prefix & "\n…13 bytes truncated…\n" & suffix & "\n")
 
+  test "truncateHeadTail preserves line boundaries, UTF-8 edges, and head+tail budget":
+    # Exact limit: not truncated.
+    let exact = "line1\nline2\n"
+    let rExact = truncateHeadTail(exact, headBytes = 6, tailBytes = 6)
+    check not rExact.truncated
+    check rExact.content == exact
+    check rExact.omittedLines == 0
+
+    # Multiline output: cuts at line boundaries and reports omitted lines & bytes.
+    var lines: seq[string] = @[]
+    for i in 1 .. 40:
+      lines.add("line-" & align($i, 2, '0') & "-payload")
+    let multi = lines.join("\n") & "\n"
+    let rMulti = truncateHeadTail(multi, headBytes = 40, tailBytes = 80)
+    check rMulti.truncated
+    check rMulti.totalLines == 40
+    check rMulti.omittedLines > 0
+    check rMulti.omittedBytes > 0
+    check rMulti.content.startsWith("line-01-payload\n")
+    check rMulti.content.endsWith("line-40-payload\n")
+    check ("[" & "… " & $rMulti.omittedLines & " lines (" & $rMulti.omittedBytes & " bytes) omitted …]") in rMulti.content
+
+    # Single super-long line with multibyte UTF-8 at both cut edges: valid UTF-8, bounded.
+    let longUtf8 = "头".repeat(20) & "中".repeat(40) & "尾".repeat(20)
+    let rUtf8 = truncateHeadTail(longUtf8, headBytes = 10, tailBytes = 10)
+    check rUtf8.truncated
+    check rUtf8.content.startsWith("头头头\n[…")
+    check rUtf8.content.endsWith("尾尾尾")
+
   test "SKILL.md discovery, validation, <available_skills> XML, and /skill:<name> expansion":
     let root = getTempDir() / ("niya_skills_" & $nowUnixMs())
     let agentDir = root / "agent"
