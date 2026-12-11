@@ -591,6 +591,30 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
     check paintDiff(@["alpha"], frame) == "\x1b[1;1Halpha\x1b[K\x1b[2;1Hbeta\x1b[K\x1b[3;1Hgamma\x1b[K"
     check paintDiff(frame, frame, fullRepaint = true).count("\x1b[") == 6
 
+  test "paintDiff performs intra-row single-span updates and respects wide chars and SGR":
+    let prevColors = colorsActive()
+    setColorsEnabled(false)
+    defer: setColorsEnabled(prevColors)
+    # Appending to the tail of a row only writes from the appended column onward.
+    let appended = paintDiff(@["hello world"], @["hello world!!!"])
+    check appended == "\x1b[1;12H!!!"
+    # Editing a single character in the middle only rewrites that column without erasing the tail.
+    let midEdit = paintDiff(@["hello world"], @["hello World"])
+    check midEdit == "\x1b[1;7HW"
+    # Shortening a row erases the old tail from the new end column.
+    let shortened = paintDiff(@["hello world"], @["hello"])
+    check shortened == "\x1b[1;6H\x1b[K"
+    # Replacing a wide CJK character rewrites the full 2-column glyph cleanly.
+    let cjk = paintDiff(@["ab汉cd"], @["ab中cd"])
+    check cjk == "\x1b[1;3H中"
+    # Rewriting a styled middle character re-declares SGR at span start and resets at span end.
+    let styled = paintDiff(@["ab\x1b[31mcd\x1b[0mef"], @["ab\x1b[31mcD\x1b[0mef"])
+    check styled == "\x1b[1;4H\x1b[31mD\x1b[0m"
+    # OSC 8 hyperlink rows safely fall back to full-row repaint.
+    let oscOld = "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ a"
+    let oscNew = "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ b"
+    check paintDiff(@[oscOld], @[oscNew]).startsWith("\x1b[1;1H")
+
   test "The native caret follows the visible editor row and wide characters":
     let t = newTranscript()
     let ed = newInputEditor()

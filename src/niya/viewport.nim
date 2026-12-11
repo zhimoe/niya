@@ -478,4 +478,7 @@ proc paintDiff*(previous, frame: seq[string], fullRepaint = false,
     let exposed = moves and oldRow notin 1 ..< historyRows
     let oldText = if full or exposed: "" else: previous[oldRow]
     if full or oldText != frame[i] or (exposed and colorsActive()):
-      result.add("\x1b[" & $(i + 1) & ";1H" & paintCanvasRow(frame[i]))
+      if full or exposed or oldText.len == 0:
+        result.add("\x1b[" & $(i + 1) & ";1H" & paintCanvasRow(frame[i]))
+      else:
+        result.add(paintRowDiff(oldText, frame[i], i + 1))

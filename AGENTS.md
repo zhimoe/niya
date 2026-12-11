@@ -4,7 +4,7 @@
 
 ## 帧与终端输出
 
-- 先用 `composeScreen` 合成完整帧，再用 `paintDiff` 与上一帧按行比较。正常滚动、流式输出和状态栏刷新只写变化行。变化行用绝对坐标定位，写完后用 `CSI K` 擦掉旧行尾。连续两帧相同应产生空输出。`CSI 2 J` 留给尺寸变化或显式清屏。`CSI 3 J` 会擦除终端保存的历史。 [Ratatui 双缓冲与差量绘制](https://www.ratatui.rs/concepts/rendering/under-the-hood/) · [XTerm 控制序列](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html)
+- 先用 `composeScreen` 合成完整帧，再用 `paintDiff` 与上一帧按行比较。正常滚动、流式输出和状态栏刷新只写变化行；非全量重绘时用 `paintRowDiff` 做行内单段差量，段首重新声明 SGR 样式并在段尾复位，宽字符整格重写，含 OSC 序列或无法确定安全边界时退回整行重绘，行变短时在段尾用 `CSI K` 擦掉旧行尾。连续两帧相同应产生空输出。`CSI 2 J` 留给尺寸变化或显式清屏。`CSI 3 J` 会擦除终端保存的历史。 [Ratatui 双缓冲与差量绘制](https://www.ratatui.rs/concepts/rendering/under-the-hood/) · [XTerm 控制序列](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html)
 - 全屏时把消息、工具输出和提示交给 `Transcript` 或 dock。全屏帧由 `paintScreen` 统一写入。弹窗或外部编辑器临时接管时用 `suspendDock` 和 `resumeDock`，恢复时使上一帧缓存失效。新增终端模式时把进入和清理写成对，覆盖正常退出、中断和可捕获的错误。 [Ratatui 的终端恢复](https://ratatui.rs/recipes/apps/panic-hooks/) · [Pi 的组件与弹窗](https://github.com/earendil-works/pi/blob/v1.6.0/packages/coding-agent/docs/tui.md)
 - `redrawDock` 提交状态并请求绘制。滚轮、模型增量和状态提示共用 17 ms 帧间隔。回复结尾和弹窗恢复可立即提交最新状态。排查高频事件先测帧数，兼顾空闲后最后一帧的提交。 [Bubble Tea 帧调度](https://github.com/charmbracelet/bubbletea/blob/v2.2.0/tea.go)
 - 将一次帧提交放在 `CSI ? 2026 h` 与 `CSI ? 2026 l` 之间并及时刷新。同步输出取决于终端和中间层是否支持，差量输出和事件合并在任何终端都需要独立成立。 [Contour 同步输出规范](https://contour-terminal.org/vt-extensions/synchronized-output/) · [ncurses 的批量刷新](https://invisible-island.net/ncurses/ncurses-intro.html#flush)

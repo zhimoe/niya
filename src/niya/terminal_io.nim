@@ -794,6 +794,118 @@ proc paintCanvasRow*(row: string): string =
   let content = row & "\x1b[K"
   if colorsEnabled: withRowColors(content, AmberToken.background) else: content
 
+type
+  RowCell = object
+    text: string
+    sgr: string
+    isCont: bool
+
+proc parseRowCells(row: string, cells: var seq[RowCell]): bool =
+  ## Decompose an ANSI-styled row into display columns for intra-row diffing.
+  ## Returns false when the row contains OSC sequences or unsupported escapes so
+  ## the caller can safely fall back to a full-row repaint.
+  cells.setLen(0)
+  var activeSgr = ""
+  var i = 0
+  while i < row.len:
+    if row[i] == '\x1b':
+      let nextI = skipAnsiSeq(row, i)
+      let seqStr = row[i ..< nextI]
+      if nextI > i + 2 and row[i + 1] == '[' and row[nextI - 1] == 'm':
+        let params = row[i + 2 ..< nextI - 1]
+        if params.len == 0 or params == "0" or params == "00":
+          activeSgr.setLen(0)
+        elif sgrResetsBackground(params):
+          return false
+        else:
+          activeSgr.add(seqStr)
+        i = nextI
+        continue
+      return false
+    let cluster = nextDisplayClusterSpan(row, i)
+    if cluster.width <= 0:
+      return false
+    cells.add(RowCell(text: row[cluster.start ..< cluster.stop], sgr: activeSgr, isCont: false))
+    for _ in 1 ..< cluster.width:
+      cells.add(RowCell(text: "", sgr: activeSgr, isCont: true))
+  true
+
+proc paintRowDiff*(oldRow, newRow: string, rowNum: int): string =
+  ## Emit a single-span intra-row update from oldRow to newRow at 1-based rowNum.
+  ## Falls back to a full-row repaint when safe column boundaries cannot be determined.
+  if oldRow == newRow:
+    return ""
+  if oldRow.len == 0:
+    return "\x1b[" & $rowNum & ";1H" & paintCanvasRow(newRow)
+
+  var oldCells, newCells: seq[RowCell]
+  if not parseRowCells(oldRow, oldCells) or not parseRowCells(newRow, newCells):
+    return "\x1b[" & $rowNum & ";1H" & paintCanvasRow(newRow)
+
+  let maxCols = max(oldCells.len, newCells.len)
+  var firstCol = -1
+  var lastCol = -1
+  for c in 0 ..< maxCols:
+    let differs =
+      if c >= oldCells.len or c >= newCells.len: true
+      else:
+        oldCells[c].isCont != newCells[c].isCont or
+        oldCells[c].text != newCells[c].text or
+        oldCells[c].sgr != newCells[c].sgr
+    if differs:
+      if firstCol < 0:
+        firstCol = c
+      lastCol = c
+  if firstCol < 0:
+    return ""
+
+  # Never split a wide character in either the previous or updated row.
+  while firstCol > 0 and (
+      (firstCol < newCells.len and newCells[firstCol].isCont) or
+      (firstCol < oldCells.len and oldCells[firstCol].isCont)):
+    dec firstCol
+  while (lastCol + 1 < newCells.len and newCells[lastCol + 1].isCont) or
+        (lastCol + 1 < oldCells.len and oldCells[lastCol + 1].isCont):
+    inc lastCol
+
+  let needEraseTail = newCells.len < oldCells.len
+  if firstCol == 0 and (lastCol >= newCells.len - 1 or needEraseTail):
+    return "\x1b[" & $rowNum & ";1H" & paintCanvasRow(newRow)
+
+  let baseSgr = if colorsEnabled: "\x1b[0;" & fg(AmberToken.text) & ";" & bg(AmberToken.background) & "m" else: ""
+  result = newStringOfCap(newRow.len + 32)
+  result.add("\x1b[" & $rowNum & ";" & $(firstCol + 1) & "H")
+  var curSgr = ""
+  var sgrDirty = false
+  if colorsEnabled:
+    result.add(baseSgr)
+    sgrDirty = true
+
+  let spanEnd = min(lastCol, newCells.high)
+  for c in firstCol .. spanEnd:
+    if newCells[c].isCont:
+      continue
+    if newCells[c].sgr != curSgr:
+      if colorsEnabled:
+        result.add(baseSgr)
+        result.add(newCells[c].sgr)
+      else:
+        if sgrDirty or newCells[c].sgr.len == 0:
+          result.add("\x1b[0m")
+        result.add(newCells[c].sgr)
+      curSgr = newCells[c].sgr
+      sgrDirty = colorsEnabled or curSgr.len > 0
+    result.add(newCells[c].text)
+
+  if needEraseTail:
+    if curSgr.len > 0:
+      if colorsEnabled: result.add(baseSgr)
+      else: result.add("\x1b[0m")
+      curSgr.setLen(0)
+    result.add("\x1b[K")
+  if sgrDirty or curSgr.len > 0:
+    result.add("\x1b[0m")
+
 proc wrapAnsiText*(s: string, maxWidth: int, firstIndent = "", contIndent = ""): seq[string] =
   ## Word-wrap a single paragraph (preserving active ANSI SGR styles and OSC 8 links across wrapped lines and breaking cleanly on CJK).
   let firstW = visibleWidth(firstIndent)

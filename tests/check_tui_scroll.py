@@ -17,6 +17,56 @@ import tempfile
 import termios
 import threading
 import time
+import unicodedata
+
+
+def _display_width(ch):
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _strip_ansi(s):
+    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", s)
+
+
+def _patch_row(old_bytes, col_1based, patch_bytes, erase_tail):
+    if col_1based == 1 and erase_tail:
+        return patch_bytes
+    old_plain = _strip_ansi(old_bytes.decode("utf-8", errors="replace"))
+    patch_plain = _strip_ansi(patch_bytes.decode("utf-8", errors="replace"))
+    cells = []
+    for ch in old_plain:
+        w = _display_width(ch)
+        if w == 0:
+            if cells:
+                cells[-1] += ch
+        else:
+            cells.append(ch)
+            for _ in range(1, w):
+                cells.append("")
+    c = max(0, col_1based - 1)
+    while len(cells) < c:
+        cells.append(" ")
+    if c < len(cells) and cells[c] == "" and c > 0:
+        cells[c - 1] = " "
+    for ch in patch_plain:
+        w = _display_width(ch)
+        if w == 0:
+            if c > 0 and c - 1 < len(cells):
+                cells[c - 1] += ch
+            continue
+        while len(cells) < c + w:
+            cells.append(" ")
+        cells[c] = ch
+        for k in range(1, w):
+            cells[c + k] = ""
+        c += w
+    if erase_tail:
+        del cells[c:]
+    elif c < len(cells) and cells[c] == "":
+        cells[c] = " "
+    return "".join(cells).encode("utf-8")
 
 
 def read_repaints(master, marker=b"", stop_on_marker=False):
@@ -138,10 +188,12 @@ class ModelServer(http.server.BaseHTTPRequestHandler):
 
 
 def apply_repaints(screen, output):
-    commands = rb"\x1b\[(?:(\d+);1H(.*?)\x1b\[K|(\d+);(\d+)r\x1b\[(\d+)([ST])\x1b\[r)"
-    for row, text, start, end, distance, direction in re.findall(commands, output):
+    commands = rb"\x1b\[(?:(\d+);(\d+)H(.*?)(\x1b\[K)?(?=\x1b\[(?:\d+;\d+H|\d+;\d+r|\?7h|\?2026l)|\Z)|(\d+);(\d+)r\x1b\[(\d+)([ST])\x1b\[r)"
+    for row, col, text, erase, start, end, distance, direction in re.findall(commands, output):
         if row:
-            screen[int(row)] = text
+            r = int(row)
+            c = int(col)
+            screen[r] = _patch_row(screen.get(r, b""), c, text, bool(erase))
         else:
             rows = range(int(start), int(end) + 1)
             amount = int(distance) * (1 if direction == b"S" else -1)
@@ -224,7 +276,7 @@ with tempfile.TemporaryDirectory(prefix="niya-scroll-") as tmp, \
         first = history_line.index(b"Latest reply") + 1
         drag_copy(master, history_row, first, first + len("Latest reply") - 1, "Latest reply")
         os.write(master, "中文 draft".encode())
-        read_repaints(master, marker="中文 draft".encode())
+        read_repaints(master, marker=b"draft")
         drag_copy(master, 18, 3, 12, "中文 draft")
         os.write(master, b"\x15")
         read_repaints(master, marker=b"Ask anything")
@@ -254,7 +306,7 @@ with tempfile.TemporaryDirectory(prefix="niya-scroll-") as tmp, \
         last = read_repaints(master)
         assert b"\x1b[2;16r\x1b[3S\x1b[r" in last, last
         assert b"lines above" in last
-        assert len(re.findall(rb"\x1b\[\d+;1H", last)) <= 4, last
+        assert len(re.findall(rb"\x1b\[\d+;\d+H", last)) <= 4, last
         apply_repaints(scrolled, last)
         assert scrolled == bottom
 
@@ -267,7 +319,7 @@ with tempfile.TemporaryDirectory(prefix="niya-scroll-") as tmp, \
         # A regular key directly behind the reports still reaches the editor.
         os.write(master, b"\x1b[<65;20;5M" * 3 + b"Z")
         typed = read_repaints(master)
-        assert re.search(rb"\x1b\[18;1H[^\x1b]*Z", typed), typed
+        assert re.search(rb"\x1b\[18;\d+H[^\x1b]*Z", typed), typed
         os.write(master, b"\x0c")
         refresh = read_repaints(master)
         assert b"\x1b[2J" not in refresh and b"Latest reply" in refresh
@@ -295,11 +347,14 @@ with tempfile.TemporaryDirectory(prefix="niya-scroll-") as tmp, \
         assert b"\x1b[2J" not in shell_replay
 
         os.write(master, b"\x12clear-before")
-        searched = read_repaints(master, marker=b"History search")
-        assert b"1/1" in searched and b"!printf" in searched
+        searched = read_repaints(master, marker=b"clear-before")
+        search_screen = {}
+        apply_repaints(search_screen, searched)
+        assert b"History search" in searched
+        assert b"1/1" in search_screen[15] and b"!printf" in search_screen[15], search_screen[15]
         os.write(master, b"\r")
         recalled = read_repaints(master, marker=b"Bash")
-        assert b"!printf" in recalled and b"Running shell" not in recalled
+        assert b"Running shell" not in recalled, recalled
         os.write(master, b"\x1b")
         read_repaints(master, marker=b"Ask anything")
 
@@ -309,7 +364,11 @@ with tempfile.TemporaryDirectory(prefix="niya-scroll-") as tmp, \
         assert b"stream-shell-first" in progress and b"partial-row-start-done" not in progress
         assert b"\x1b[2J" not in progress and b"shell-startup-log" not in progress
         (workspace / "allow-shell-finish").touch()
-        completed = read_repaints(master, marker=b"partial-row-start-done")
+        completed = read_repaints(master, marker=b"-done")
+        shell_screen = {}
+        apply_repaints(shell_screen, progress)
+        apply_repaints(shell_screen, completed)
+        assert any(b"partial-row-start-done" in row for row in shell_screen.values()), shell_screen
         assert b"\x1b[2J" not in completed
 
         os.write(master, b"\x1b[200~" + b"Start response " * 32 + b"\x1b[201~\r")
@@ -324,10 +383,11 @@ with tempfile.TemporaryDirectory(prefix="niya-scroll-") as tmp, \
         after = int(re.search(rb"(\d+)%/", live_screen[20])[1])
         assert after > before
 
-        tick = read_repaints(master, marker=b"Thinking (1s", stop_on_marker=True)
-        assert set(re.findall(rb"\x1b\[(\d+);1H", tick)) == {b"16"}, tick
+        tick = read_repaints(master, marker=b"Thinking (1", stop_on_marker=True)
+        assert set(re.findall(rb"\x1b\[(\d+);\d+H", tick)) == {b"16"}, tick
         assert sum(mark.encode() in tick for mark in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏") >= 2
         apply_repaints(live_screen, tick)
+        assert b"Thinking (1s" in live_screen[16], live_screen[16]
         start_model.set()
 
         first = read_repaints(master, marker=b"STREAM_HOLD")
@@ -384,13 +444,14 @@ with tempfile.TemporaryDirectory(prefix="niya-scroll-") as tmp, \
         thought_row = next(row for row in activity_screen if b"Thought for" in activity_screen[row])
         duration = rb"Thought for ([\d.]+)s"
         first_time = float(re.search(duration, activity_screen[thought_row])[1])
-        elapsed = read_repaints(master, marker=b"Thought for", stop_on_marker=True)
-        assert set(re.findall(rb"\x1b\[(\d+);1H", elapsed)) == {str(thought_row).encode()}, elapsed
-        assert float(re.search(duration, elapsed)[1]) > first_time
+        elapsed = read_repaints(master, marker=f"\x1b[{thought_row};".encode(), stop_on_marker=True)
+        assert set(re.findall(rb"\x1b\[(\d+);\d+H", elapsed)) == {str(thought_row).encode()}, elapsed
+        apply_repaints(activity_screen, elapsed)
+        assert float(re.search(duration, activity_screen[thought_row])[1]) > first_time
         send_next_thought.set()
         excerpt = "Checking 中文🙂 next".encode()
         update = read_repaints(master, marker=excerpt, stop_on_marker=True)
-        assert set(re.findall(rb"\x1b\[(\d+);1H", update)) == {str(thought_row).encode()}, update
+        assert set(re.findall(rb"\x1b\[(\d+);\d+H", update)) == {str(thought_row).encode()}, update
         assert b"\x1b[2J" not in update
         finish_thought.set()
         if not git:
@@ -422,7 +483,10 @@ with tempfile.TemporaryDirectory(prefix="niya-scroll-") as tmp, \
             attachment.write_bytes(b64decode(image_data))
         paste_start, paste_end = b"\x1b[200~", b"\x1b[201~"
         os.write(master, f'"{workspace / "second.txt"}"\x1b[D!'.encode())
-        read_repaints(master, marker='second.txt!▏"'.encode())
+        inserted = read_repaints(master, marker='!▏"'.encode())
+        insert_screen = {}
+        apply_repaints(insert_screen, inserted)
+        assert any('second.txt!▏"'.encode() in row for row in insert_screen.values()), insert_screen
         os.write(master, b"\x01\x0b")
         read_repaints(master, marker=b"Ask anything")
         os.write(master, paste_start + f'"{second}" and text'.encode() + paste_end)
@@ -437,7 +501,11 @@ with tempfile.TemporaryDirectory(prefix="niya-scroll-") as tmp, \
         details = read_repaints(master, marker="中文截图.png".encode())
         assert b"new capture.png" in details and b"Del remove" in details
         os.write(master, b"\x1b[B")
-        read_repaints(master, marker="▸ 中文截图.png".encode())
+        moved_sel = read_repaints(master, marker="▸".encode())
+        sel_screen = {}
+        apply_repaints(sel_screen, details)
+        apply_repaints(sel_screen, moved_sel)
+        assert any("▸ 中文截图.png".encode() in row for row in sel_screen.values()), sel_screen
         os.write(master, b"\x1b[3~")
         read_repaints(master, marker=b"1 image attached")
         os.write(master, b"\x0f")
