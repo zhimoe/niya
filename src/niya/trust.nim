@@ -161,7 +161,8 @@ proc isPathWithinDir*(baseDir, candidatePath: string): bool =
   candNorm.startsWith(prefix)
 
 proc isSensitivePath*(policy: SecurityPolicy, targetPath: string): tuple[sensitive: bool, reason: string]
-proc askOrDeny(policy: SecurityPolicy, action: PermissionAction, target, reason: string): string
+proc askOrDeny(policy: SecurityPolicy, action: PermissionAction, target, reason: string,
+               promptOverride: PermissionPromptCallback = nil): string
 
 proc globMatchImpl*(pattern, text: string, isPath: bool): bool =
   ## Polynomial O(P * S) glob matcher supporting `*`, `**`, and `?` without backtracking ReDoS.
@@ -276,7 +277,8 @@ proc evaluatePermissionRules*(policy: SecurityPolicy, toolKind, target: string):
       return (prdAllow, r)
   (prdNone, "")
 
-proc checkFileRead*(policy: SecurityPolicy, path: string): string =
+proc checkFileRead*(policy: SecurityPolicy, path: string,
+                    promptOverride: PermissionPromptCallback = nil): string =
   if policy.isNil:
     return ""
   if policy.sandboxMode != sandboxOff or policy.workspaceReadsOnly:
@@ -290,7 +292,7 @@ proc checkFileRead*(policy: SecurityPolicy, path: string): string =
   of prdDeny:
     return "Blocked by permission deny rule (" & matchedRule & "): " & path
   of prdAsk:
-    return policy.askOrDeny(paSensitiveFile, path, "Matched permission ask rule: " & matchedRule)
+    return policy.askOrDeny(paSensitiveFile, path, "Matched permission ask rule: " & matchedRule, promptOverride)
   else:
     discard
   ""
@@ -486,11 +488,13 @@ proc isSensitivePath*(policy: SecurityPolicy, targetPath: string): tuple[sensiti
     return (true, "Modifies executable Git hook or repository config")
   (false, "")
 
-proc askOrDeny(policy: SecurityPolicy, action: PermissionAction, target, reason: string): string =
+proc askOrDeny(policy: SecurityPolicy, action: PermissionAction, target, reason: string,
+               promptOverride: PermissionPromptCallback): string =
   if policy.mode == smYolo and action != paSensitiveFile:
     return ""
-  if not policy.prompt.isNil:
-    let dec = policy.prompt(action, target, reason)
+  let prompt = if promptOverride.isNil: policy.prompt else: promptOverride
+  if not prompt.isNil:
+    let dec = prompt(action, target, reason)
     if dec == pdAllow:
       return ""
     return "Blocked by user security prompt: " & reason

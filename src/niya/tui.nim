@@ -1,12 +1,19 @@
 # Interactive Docked TUI (persistent bottom input bar, live status border, searchable /model selector, streaming Markdown), print & JSONL modes.
 
-import std/[algorithm, atomics, json, monotimes, options, os, sequtils, sets, strutils, tables, times]
+import std/[algorithm, atomics, base64, json, monotimes, options, os, osproc, sequtils, sets, streams, strutils, tables, tempfiles, times]
 when not defined(windows):
   from std/posix import STDOUT_FILENO, SIGTERM, SIGHUP, write, exitnow, signal
 from std/unicode import toLower
 import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, event_json, terminal_io, keybindings, editor, markdown, viewport, utf8, release_info, herdr, program_status, workspace_diff, subagents, subagent_profiles, rewind, taint, goal, session_ops, turn_runner, jsonschema]
 
 type
+  DraftImage = object
+    name: string
+    bytes: int
+    image: ContentBlock
+    preview: seq[string]
+    previewLoaded: bool
+
   DockViewport* = ref object
     rt*: AgentRuntime
     ed*: InputEditor
@@ -21,7 +28,8 @@ type
     contextPct: int
     activeTailLines*: seq[string]
     queuedShellCommands: seq[string]
-    pendingImages*: seq[ContentBlock]
+    draftImages: seq[DraftImage]
+    attachmentIndex: int
     mouseSelection: Option[ScreenSelection]
     drawnFrame: seq[string]
     drawnCaret: EditorCaret
@@ -232,6 +240,7 @@ proc newDockViewport*(rt: AgentRuntime, ed: InputEditor, noAltScreen = false): D
     rt: rt,
     ed: ed,
     transcript: newTranscript(),
+    attachmentIndex: -1,
     followUpKeys: loadFollowUpKeys(rt.cfg.agentDir),
     gitBranch: detectGitBranch(rt.cfg.cwd),
     fullScreen: not noAltScreen and supportsFullScreen()
@@ -294,6 +303,150 @@ proc formatWorkingStatus(vp: DockViewport, tick: int64, width: int): string =
   styleBrand(mark & " " & vp.workingPhase) & styleMuted(" (" & $seconds & "s" & interruptHint & ")" &
     (if vp.workingDetail.len > 0: " · " & vp.workingDetail else: ""))
 
+proc printAboveDock*(vp: DockViewport, text: string)
+
+proc isDroppedAbsolutePath(path: string): bool =
+  when defined(windows):
+    path.startsWith("\\\\") or path.startsWith("//") or
+      (path.len >= 3 and path[0] in {'A'..'Z', 'a'..'z'} and path[1] == ':' and path[2] in {'/', '\\'})
+  else:
+    path.startsWith('/')
+
+proc droppedImagePaths(paste: string): seq[string] =
+  let input = paste.strip()
+  if input.len == 0 or '\0' in input:
+    return
+  # Some terminals paste a single path with literal spaces.
+  if isDroppedAbsolutePath(input) and detectPromptImageMime(input).len > 0 and fileExists(input):
+    return @[input]
+  when defined(windows):
+    result = parseCmdLine(input)
+  else:
+    var word = ""
+    var quote = '\0'
+    var i = 0
+    while i < input.len:
+      let ch = input[i]
+      if ch == '\\' and quote != '\'' and i + 1 < input.len:
+        inc i
+        word.add(input[i])
+      elif quote != '\0':
+        if ch == quote: quote = '\0'
+        else: word.add(ch)
+      elif ch in {'"', '\''}:
+        quote = ch
+      elif ch in Whitespace:
+        if word.len > 0:
+          result.add(word)
+          word = ""
+      else:
+        word.add(ch)
+      inc i
+    if quote != '\0':
+      return @[]
+    if word.len > 0: result.add(word)
+  for path in result:
+    if not isDroppedAbsolutePath(path) or detectPromptImageMime(path).len == 0 or not fileExists(path):
+      return @[]
+
+proc takeDraftImages(vp: DockViewport): seq[ContentBlock] =
+  for attachment in vp.draftImages:
+    result.add(attachment.image)
+  vp.draftImages.setLen(0)
+  vp.attachmentIndex = -1
+
+proc attachClipboardImage(vp: DockViewport): string =
+  let clip = readClipboardImage()
+  if not clip.ok: return clip.error
+  let padding = if clip.dataBase64.endsWith("=="): 2
+                elif clip.dataBase64.endsWith("="): 1 else: 0
+  vp.draftImages.add(DraftImage(name: "Clipboard image", bytes: clip.dataBase64.len div 4 * 3 - padding,
+    image: imageBlock(clip.dataBase64, clip.mimeType)))
+
+proc attachDroppedImages(vp: DockViewport, paste: string, permission: PermissionPromptCallback): bool =
+  let paths = droppedImagePaths(paste)
+  for path in paths:
+    let mime = detectPromptImageMime(path)
+    try:
+      let denial = vp.rt.security.checkFileRead(path, permission)
+      if denial.len > 0:
+        vp.printAboveDock(styleWarning(denial))
+        continue
+      let file = open(path)
+      defer: file.close()
+      let size = file.getFileSize()
+      if size <= 0 or size > MaxAttachmentBytes:
+        vp.printAboveDock(styleWarning("Cannot attach " & path.extractFilename() & " (expected 1 byte to 10 MB)"))
+        continue
+      var data = newString(size.int)
+      if file.readChars(data) != data.len or not file.endOfFile():
+        vp.printAboveDock(styleWarning("Image changed while reading " & path.extractFilename()))
+        continue
+      let valid = case mime
+        of "image/png": data.startsWith("\x89PNG\r\n\x1a\n")
+        of "image/jpeg": data.startsWith("\xff\xd8\xff")
+        of "image/gif": data.startsWith("GIF87a") or data.startsWith("GIF89a")
+        of "image/webp": data.len >= 12 and data.startsWith("RIFF") and data[8 .. 11] == "WEBP"
+        else: false
+      if not valid:
+        vp.printAboveDock(styleWarning("Invalid image " & path.extractFilename()))
+        continue
+      vp.draftImages.add(DraftImage(name: path.extractFilename(), bytes: data.len,
+        image: imageBlock(base64.encode(data), mime)))
+    except CatchableError:
+      vp.printAboveDock(styleWarning("Cannot read image " & path.extractFilename()))
+  paths.len > 0
+
+proc attachmentLabel(image: DraftImage): string =
+  let name = stripAnsi(image.name).splitWhitespace().join(" ")
+  let size = if image.bytes < 1024: $image.bytes & " B"
+             else: $(image.bytes div 1024) & " KB"
+  name & " (" & size & ")"
+
+proc loadAttachmentPreview(vp: DockViewport) =
+  if vp.attachmentIndex < 0 or not colorsActive(): return
+  template attachment: untyped = vp.draftImages[vp.attachmentIndex]
+  if attachment.previewLoaded: return
+  attachment.previewLoaded = true
+  let chafa = findExe("chafa")
+  if chafa.len == 0: return
+  try:
+    let (file, path) = createTempFile("niya-image-", "")
+    defer: removeFile(path)
+    try: file.write(base64.decode(attachment.image.data))
+    finally: file.close()
+    let decoder = startProcess(chafa, args = ["--format=symbols", "--size=22x4",
+      "--colors=full", "--animate=off", "--probe=off", path], options = {poStdErrToStdOut})
+    defer: decoder.close()
+    decoder.inputStream().close()
+    let output = decoder.outputStream().readAll()
+    if decoder.waitForExit() == 0:
+      for row in output.splitLines():
+        if row.len > 0 and attachment.preview.len < 4:
+          attachment.preview.add("  " & fitScreenRow(row, 22))
+  except CatchableError:
+    discard
+
+proc draftAttachmentRows(vp: DockViewport, width, rows: int): seq[string] =
+  let count = vp.draftImages.len
+  if count == 0: return
+  let expanded = vp.attachmentIndex >= 0
+  let hint = if expanded: " · ↑/↓ select · Del remove · Esc close"
+             else: " · Ctrl+O"
+  let summary = if count == 1 and not expanded: attachmentLabel(vp.draftImages[0])
+                else: $count & (if count == 1: " image attached" else: " images attached")
+  result.add(styleHint("  " & truncateVisible(summary, max(1, width - visibleWidth(hint) - 2)) & hint))
+  if expanded:
+    let shown = min(count, max(1, min(3, rows)))
+    let first = clamp(vp.attachmentIndex - shown + 1, 0, count - shown)
+    for i in first ..< first + shown:
+      let label = attachmentLabel(vp.draftImages[i])
+      result.add(if i == vp.attachmentIndex: styleBrand("  ▸ " & label) else: styleMuted("    " & label))
+    if width >= 24:
+      let preview = vp.draftImages[vp.attachmentIndex].preview
+      if rows - shown >= preview.len:
+        result.add(preview)
+
 proc paintScreen(vp: DockViewport) =
   ## Compose and paint one full frame: scrollable transcript above, input box + status line pinned to the bottom.
   if vp.isNil or not vp.isDockedActive():
@@ -308,7 +461,8 @@ proc paintScreen(vp: DockViewport) =
   vp.contextPct = snap.contextPct
   let tick = vp.workingTick()
   var status = buildEditorStatus(rt, vp.gitBranch, vp.formatWorkingStatus(tick, min(cols - 1, 300) - 2),
-    snap.contextPct, vp.pendingImages.len)
+    snap.contextPct)
+  status.attachmentRows = vp.draftAttachmentRows(min(cols - 1, 300), min(7, rows div 3))
   status.queuedMessages.add(vp.queuedShellCommands)
   var caret: EditorCaret
   var frame = vp.transcript.composeScreen(vp.ed, status, cols, rows, addr caret)
@@ -412,14 +566,96 @@ proc pollDockKey(vp: DockViewport, timeoutMs: int): Option[KeyEvent] =
   else:
     result = pollRawKeyNonBlocking(timeoutMs)
 
-proc handleDockKey(vp: DockViewport, ev: KeyEvent): Option[EditorOutcome] =
+proc collectDroppedPathKeys(vp: DockViewport, first: KeyEvent): seq[KeyEvent] =
+  ## Console hosts can inject dropped paths as a run of ordinary character keys.
+  if first.kind != kkChar or first.text.len != 1:
+    return
+  let initial = first.text[0]
+  when defined(windows):
+    if initial notin {'/', '\\', '"', 'A'..'Z', 'a'..'z'}:
+      return
+  else:
+    if initial notin {'/', '"', '\''}:
+      return
+
+  let deadline = getMonoTime() + initDuration(milliseconds = 12)
+  result.add(first)
+  while result.len < 32768 and getMonoTime() < deadline:
+    let next = vp.pollDockKey(0)
+    if next.isNone:
+      break
+    let key = next.get
+    if key.kind notin {kkChar, kkSpace}:
+      vp.pendingKey = next
+      break
+    result.add(key)
+    when defined(windows):
+      # A drive-letter path must start with a colon after the letter.
+      if result.len == 2 and initial in {'A'..'Z', 'a'..'z'} and key.text != ":":
+        break
+
+proc interactiveSecurityPrompt*(action: PermissionAction, target: string, reason: string): PermissionDecision
+
+proc handleDockKey(vp: DockViewport, ev: KeyEvent,
+                   permission: PermissionPromptCallback = nil): Option[EditorOutcome] =
   if ev.kind == kkShiftTab and vp.isDockedActive() and not vp.ed.searchingHistory() and vp.ed.acKind == ackNone:
     if not vp.rt.isNil:
       discard opCycleSecurityMode(vp.rt)
     return none(EditorOutcome)
-  if ev.kind == kkCtrlO and vp.isDockedActive() and not vp.ed.searchingHistory():
-    discard vp.transcript.toggleCollapsibleBlock()
-    return none(EditorOutcome)
+  if vp.isDockedActive() and not vp.ed.searchingHistory():
+    if ev.kind == kkCtrlO:
+      if vp.draftImages.len > 0:
+        vp.attachmentIndex = if vp.attachmentIndex >= 0: -1 else: 0
+        vp.loadAttachmentPreview()
+      else:
+        discard vp.transcript.toggleCollapsibleBlock()
+      return none(EditorOutcome)
+    if vp.attachmentIndex >= 0:
+      case ev.kind
+      of kkUp:
+        vp.attachmentIndex = max(0, vp.attachmentIndex - 1)
+        vp.loadAttachmentPreview()
+        return none(EditorOutcome)
+      of kkDown:
+        vp.attachmentIndex = min(vp.draftImages.high, vp.attachmentIndex + 1)
+        vp.loadAttachmentPreview()
+        return none(EditorOutcome)
+      of kkDelete, kkBackspace:
+        vp.draftImages.delete(vp.attachmentIndex)
+        vp.attachmentIndex = min(vp.attachmentIndex, vp.draftImages.high)
+        vp.loadAttachmentPreview()
+        return none(EditorOutcome)
+      of kkEscape:
+        vp.attachmentIndex = -1
+        return none(EditorOutcome)
+      else:
+        discard
+    if shellPrefixLen(vp.ed.currentText()) == 0:
+      let pathKeys = vp.collectDroppedPathKeys(ev)
+      if ev.kind == kkPaste or pathKeys.len > 1:
+        var pasted = ev.text
+        if pathKeys.len > 1:
+          for i in 1 ..< pathKeys.len:
+            pasted.add(pathKeys[i].text)
+        let ask = if permission.isNil: vp.rt.security.prompt else: permission
+        let confirm = proc(action: PermissionAction, target, reason: string): PermissionDecision =
+          vp.suspendDock()
+          exitRawTerminalMode()
+          defer:
+            enterRawTerminalMode()
+            vp.resumeDock()
+          if ask.isNil: interactiveSecurityPrompt(action, target, reason)
+          else: ask(action, target, reason)
+        if vp.attachDroppedImages(pasted, confirm):
+          return none(EditorOutcome)
+        if pathKeys.len > 1:
+          for key in pathKeys:
+            discard vp.ed.handleKeyEvent(key)
+          return none(EditorOutcome)
+      if ev.kind == kkCtrlV:
+        let error = vp.attachClipboardImage()
+        if error.len > 0: vp.printAboveDock(styleMuted(error))
+        return none(EditorOutcome)
   if ev.kind in {kkMousePress, kkMouseDrag, kkMouseRelease, kkMouseOther}:
     if vp.isDockedActive() and vp.drawnFrame.len > 0:
       let point: ScreenPoint = (clamp(ev.mouse.row, 0, vp.drawnFrame.high),
@@ -1515,7 +1751,7 @@ const helpSections: seq[HelpSection] = @[
     ("/goal · /agents", "Run a verified goal or manage subagents"),
     ("/diff", "Show staged, unstaged, and untracked changes"),
     ("/copy [last|code|diff|N]", "Copy a reply, code block, or edit diff"),
-    ("/paste [clear]", "Attach a PNG from the clipboard (Ctrl+V)"),
+    ("/paste [clear]", "Attach a clipboard PNG (Ctrl+V) or clear draft images"),
     ("/expand [last|all|collapse]", "Expand or collapse transcript details (Ctrl+O)"),
   ]),
   ("Resources", @[
@@ -1555,7 +1791,7 @@ const hotkeySections: seq[HelpSection] = @[
     ("Home · End", "Jump to the oldest line or the live tail"),
   ]),
   ("Output", @[
-    ("Ctrl+O", "Expand or collapse the latest transcript details"),
+    ("Ctrl+O", "Expand draft images or the latest transcript details"),
     ("Ctrl+V", "Attach a clipboard PNG to the next prompt"),
   ]),
 ]
@@ -1955,6 +2191,8 @@ proc runAgentTurnDocked(vp: DockViewport, prompt: string, explicitFiles: openArr
   let interactive = isInteractiveTerminal()
   let origAsk = rt.askQuestion
   let origSecPrompt = rt.security.prompt
+  let inputPermission: PermissionPromptCallback =
+    if origSecPrompt.isNil: PermissionPromptCallback(interactiveSecurityPrompt) else: origSecPrompt
   let eventPrinter = makeInteractiveEventPrinter(rt.cfg.settings.hideThinkingBlock, vp)
   let runner = startTurn(
     rt,
@@ -2013,21 +2251,24 @@ proc runAgentTurnDocked(vp: DockViewport, prompt: string, explicitFiles: openArr
       if kev.kind == kkEof:
         runAbort.aborted = true
         break
-      if not vp.ed.searchingHistory() and ((kev.kind == kkEscape and vp.ed.acKind == ackNone) or
+      if not vp.ed.searchingHistory() and ((kev.kind == kkEscape and vp.ed.acKind == ackNone and vp.attachmentIndex < 0) or
           (kev.kind == kkCtrlC and vp.ed.currentText().len == 0)):
         runAbort.aborted = true
         vp.setWorkingStatus("Interrupting")
       else:
         let followUp = kev.kind in vp.followUpKeys
         let inputKey = if followUp: KeyEvent(kind: kkEnter) else: kev
-        let outOpt = vp.handleDockKey(inputKey)
-        if outOpt.isSome and outOpt.get.kind == eokSubmit and outOpt.get.text.strip().len > 0:
-          if shellPrefixLen(outOpt.get.text) > 0:
-            vp.queuedShellCommands.add(outOpt.get.text)
-          elif followUp:
-            rt.enqueueFollowUp(QueuedPrompt(text: outOpt.get.text))
-          else:
-            rt.enqueueSteering(QueuedPrompt(text: outOpt.get.text))
+        # The worker's permission bridge blocks until this input loop answers it.
+        # Draft input already runs on this thread, so use the original prompt.
+        let outOpt = vp.handleDockKey(inputKey, inputPermission)
+        if outOpt.isSome and outOpt.get.kind == eokSubmit:
+          let text = outOpt.get.text
+          if shellPrefixLen(text) > 0:
+            vp.queuedShellCommands.add(text)
+          elif text.strip().len > 0 or vp.draftImages.len > 0:
+            let queued = QueuedPrompt(text: text, images: vp.takeDraftImages())
+            if followUp: rt.enqueueFollowUp(queued)
+            else: rt.enqueueSteering(queued)
       vp.redrawDock()
       kevOpt = vp.pollDockKey(0)
 
@@ -2053,7 +2294,7 @@ proc pollKeysDuringCommand(vp: DockViewport, deferredText: var string): bool =
     let kev = kevOpt.get
     if kev.kind == kkEof:
       return true
-    if (kev.kind == kkEscape and vp.ed.acKind == ackNone) or
+    if (kev.kind == kkEscape and vp.ed.acKind == ackNone and vp.attachmentIndex < 0) or
         (kev.kind == kkCtrlC and vp.ed.currentText().len == 0):
       result = true
     else:
@@ -2284,8 +2525,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
   proc runTurn(prompt: string, explicitFiles: seq[string] = @[]) =
     reporter.report(hsWorking)
     defer: reporter.report(hsIdle)
-    let turnImages = vp.pendingImages
-    vp.pendingImages.setLen(0)
+    let turnImages = vp.takeDraftImages()
     let usageBefore = rt.session.totalUsage
     let startedAt = getMonoTime()
     block:
@@ -2366,17 +2606,6 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           vp.redrawDock()
         continue
       let ev = event.get
-      if ev.kind == kkCtrlV and not ed.searchingHistory():
-        let clip = readClipboardImage()
-        if clip.ok:
-          vp.pendingImages.add(imageBlock(clip.dataBase64, clip.mimeType))
-          let kb = max(1, (clip.dataBase64.len * 3) div 4096)
-          vp.printAboveDock("  " & styleSuccess("✓ Attached clipboard image ") &
-            styleMuted("(PNG, ~" & $kb & " KB; total " & $vp.pendingImages.len & ")"))
-          vp.redrawDock()
-        else:
-          vp.printAboveDock("  " & styleMuted(clip.error))
-        continue
       if ev.kind == kkCtrlG and not ed.searchingHistory():
         suspendEditor()
         if vp.fullScreen: exitFullScreen()
@@ -2396,7 +2625,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
       programStatus.report(psIdle)
       return 130
     let outcome = if vp.fullScreen: readDockedInput()
-      else: ed.readPromptInteractive(buildEditorStatus(rt, vp.gitBranch, pendingImageCount = vp.pendingImages.len))
+      else: ed.readPromptInteractive(buildEditorStatus(rt, vp.gitBranch, pendingImageCount = vp.draftImages.len))
     if sigintExitRequested.load(moAcquire):
       vp.suspendDock()
       programStatus.report(psIdle)
@@ -2418,7 +2647,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
 
     let rawInput = outcome.text
     let trimmed = rawInput.strip()
-    if trimmed.len == 0:
+    if trimmed.len == 0 and vp.draftImages.len == 0:
       vp.redrawDock()
       continue
 
@@ -2573,19 +2802,15 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
             vp.printAboveDock("  " & styleMuted("No collapsible tool outputs available."))
       of "/paste":
         if arg.toLowerAscii() == "clear":
-          vp.pendingImages.setLen(0)
-          vp.printAboveDock("  " & styleMuted("Cleared attached clipboard images."))
-          vp.redrawDock()
+          discard vp.takeDraftImages()
+          vp.printAboveDock("  " & styleMuted("Cleared draft images."))
         else:
-          let clip = readClipboardImage()
-          if clip.ok:
-            vp.pendingImages.add(imageBlock(clip.dataBase64, clip.mimeType))
-            let kb = max(1, (clip.dataBase64.len * 3) div 4096)
-            vp.printAboveDock("  " & styleSuccess("✓ Attached clipboard image ") &
-              styleMuted("(PNG, ~" & $kb & " KB; total " & $vp.pendingImages.len & ")"))
-            vp.redrawDock()
-          else:
-            vp.printAboveDock("  " & styleWarning(clip.error))
+          let error = vp.attachClipboardImage()
+          if error.len > 0:
+            vp.printAboveDock("  " & styleWarning(error))
+          elif not vp.fullScreen:
+            vp.printAboveDock("  " & styleSuccess("Attached clipboard image"))
+        vp.redrawDock()
       of "/search":
         let items = conversationSearchItems(rt.session)
         if items.len == 0:
@@ -3229,7 +3454,12 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
       continue
 
     # 3. Normal user message or `/skill:<name>` -> render user block in the transcript + run docked agent turn
-    if vp.fullScreen: vp.beginUserTurn(outcome.displayText, cols)
+    if vp.fullScreen:
+      var display = outcome.displayText
+      for attachment in vp.draftImages:
+        if display.len > 0: display.add("\n")
+        display.add("[Image: " & attachmentLabel(attachment) & "]")
+      vp.beginUserTurn(display, cols)
     runTurn(rawInput)
 
   0

@@ -1,5 +1,6 @@
 """Smoke-test Niya in an isolated Windows console with Unicode keys and mouse records."""
 
+from base64 import b64decode
 import ctypes
 from ctypes import wintypes
 import http.server
@@ -37,7 +38,6 @@ class ModelServer(http.server.BaseHTTPRequestHandler):
 
 def check_console(binary, root):
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-
     class Coord(ctypes.Structure):
         _fields_ = [("x", ctypes.c_short), ("y", ctypes.c_short)]
 
@@ -199,6 +199,41 @@ def check_console(binary, root):
                             wait_for(phrase, child)
                             check_mouse_selection(keys, phrase, child)
                             send_keys(keys, "\b" * len(phrase))
+                            # Legacy conhost encodes pasted CR as VK_RETURN
+                            # and removes LF from CRLF before queuing the text.
+                            pasted = "first paste line\r\nsecond paste line 中文🙂\r\n"
+                            subprocess.run(["clip.exe"], input=b"\xff\xfe" + pasted.encode("utf-16-le"),
+                                           check=True, timeout=5)
+                            records = []
+                            for unit, in struct.iter_unpack("<H", pasted.replace("\r\n", "\r").encode("utf-16-le")):
+                                key, scan = (0x0D, 0x1C) if unit == 13 else (0xE7, 0)
+                                for down in (1, 0):
+                                    records.append(struct.pack("<H2xiHHHHI", 1, down, 1, key, scan, unit, 0))
+                            send_records(keys, b"".join(records))
+                            wait_for("second paste line", child)
+                            assert server.prompts.empty(), "Pasting submitted the prompt"
+                            send_keys(keys, "\r")
+                            assert server.prompts.get(timeout=8) == pasted.replace("\r\n", "\n")
+                            wait_for(label, child)
+                            # Console hosts inject dropped files as a batch of Unicode key records.
+                            image_data = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0l"
+                                          "EQVR42mP8/x8AAwMCAO+jP1sAAAAASUVORK5CYII=")
+                            plain = root / "first.png"
+                            quoted = root / "中文 screenshot.png"
+                            for image in (plain, quoted):
+                                image.write_bytes(b64decode(image_data))
+                            send_keys(keys, str(plain))
+                            wait_for("first.png (", child)
+                            send_keys(keys, f'"{quoted}"')
+                            wait_for("2 images attached", child)
+                            send_keys(keys, "\r")
+                            content = server.prompts.get(timeout=8)
+                            assert [part["image_url"]["url"] for part in content
+                                    if part["type"] == "image_url"] == [
+                                "data:image/png;base64," + image_data
+                            ] * 2
+                            wait_for("ECHO:", child)
+                            wait_for(label, child)
                         elif no_alt:
                             send_keys(keys, "/session\r")
                             wait_for("Session ID", child)

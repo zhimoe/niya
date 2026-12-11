@@ -172,7 +172,9 @@ proc discoverRuntimeResources*(cfg: ConfigBundle, overrides: RuntimeConfigOverri
 
 # Prompt preprocessing: `/skill:<name>` expansion and `@filepath` inline file/image attachments
 
-proc detectPromptImageMime(path: string): string =
+const MaxAttachmentBytes* = 10 * 1024 * 1024
+
+proc detectPromptImageMime*(path: string): string =
   case splitFile(path).ext.toLowerAscii()
   of ".png": "image/png"
   of ".jpg", ".jpeg": "image/jpeg"
@@ -208,7 +210,6 @@ proc buildUserPromptMessage*(
       if denial.len > 0:
         attachedNotes.add("[Attachment skipped (" & tokenPath & "): " & denial & "]")
         return false
-    const MaxAttachmentBytes = 10 * 1024 * 1024
     try:
       if getFileSize(full) > MaxAttachmentBytes:
         attachedNotes.add("[Attachment skipped (" & tokenPath & "): exceeds 10 MB limit]")

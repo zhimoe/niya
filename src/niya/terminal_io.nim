@@ -1276,7 +1276,87 @@ when defined(windows):
     if down and record.flags == 0x0001: # MOUSE_MOVED
       return "\x1b[<32" & coordinates & "M"
 
-  proc readInputByte(timeoutMs: int): int =
+  var consolePasteText: string
+
+  proc getPendingConsoleInput(handle: Handle, count: ptr cint): WINBOOL
+    {.stdcall, dynlib: "kernel32", importc: "GetNumberOfConsoleInputEvents".}
+  proc peekConsoleInput(handle: Handle, buffer: pointer, length: cint, count: ptr cint): WINBOOL
+    {.stdcall, dynlib: "kernel32", importc: "PeekConsoleInputW".}
+  proc openClipboard(owner: Handle): WINBOOL {.stdcall, dynlib: "user32", importc: "OpenClipboard".}
+  proc closeClipboard(): WINBOOL {.stdcall, dynlib: "user32", importc: "CloseClipboard".}
+  proc getClipboardData(format: cuint): Handle {.stdcall, dynlib: "user32", importc: "GetClipboardData".}
+  proc lockGlobalMemory(memory: Handle): pointer {.stdcall, dynlib: "kernel32", importc: "GlobalLock".}
+  proc unlockGlobalMemory(memory: Handle): WINBOOL {.stdcall, dynlib: "kernel32", importc: "GlobalUnlock".}
+  proc globalMemorySize(memory: Handle): uint {.stdcall, dynlib: "kernel32", importc: "GlobalSize".}
+
+  proc readWindowsClipboardText(): string =
+    if openClipboard(0) == 0:
+      # Conhost can still be releasing the clipboard after enqueuing the keys.
+      sleep(5)
+      if openClipboard(0) == 0: return
+    defer: discard closeClipboard()
+    const UnicodeText = 13
+    let memory = getClipboardData(UnicodeText)
+    if memory == 0: return
+    let data = lockGlobalMemory(memory)
+    if data.isNil: return
+    defer: discard unlockGlobalMemory(memory)
+    let wide = cast[WideCString](data)
+    for i in 0 ..< (globalMemorySize(memory) div sizeof(Utf16Char).uint).int:
+      if cast[uint16](wide[i]) == 0:
+        return $wide
+
+  proc takeConsolePaste(handle: Handle): bool =
+    # Conhost enqueues one paste atomically, but may synthesize the same
+    # VK_RETURN record as a real Enter. Match the queued text to the clipboard
+    # before consuming any of those records.
+    var count: cint
+    if getPendingConsoleInput(handle, addr count) == 0 or count < 2: return false
+    var records = newSeq[ConsoleInputRecord](count)
+    if peekConsoleInput(handle, addr records[0], count, addr count) == 0: return false
+    var hasReturn = false
+    for i in 0 ..< count:
+      let key = records[i].key
+      if key.eventType != 1: break
+      if key.bKeyDown != 0 and key.wVirtualKeyCode == 0x0d and key.uChar == 13:
+        hasReturn = true
+        break
+    if not hasReturn: return false
+
+    let text = normalizePastedText(readWindowsClipboardText())
+    if '\n' notin text: return false
+    let expected = newWideCString(text)
+    var matched = 0
+    var previousCr = false
+    var lastRecord = 0
+    for i in 0 ..< count:
+      let key = records[i].key
+      if key.eventType != 1: break
+      if key.bKeyDown == 0 and (key.wVirtualKeyCode != 0x12 or key.uChar == 0): continue
+      if key.uChar == 0:
+        if key.wVirtualKeyCode in [0x10'i16, 0x11'i16, 0x12'i16]: continue
+        # Older conhost builds may synthesize Alt+numpad for Unicode text.
+        if key.wVirtualKeyCode in 0x60 .. 0x69 and (key.dwControlKeyState and 0x02) != 0: continue
+      let unit = cast[uint16](key.uChar)
+      if previousCr and unit == 10:
+        lastRecord = i + 1
+        previousCr = false
+        continue
+      if cast[uint16](expected[matched]) == 0: break
+      let normalized = if unit == 13: 10'u16 else: unit
+      if normalized == 0 or cast[uint16](expected[matched]) != normalized: return false
+      previousCr = unit == 13
+      inc matched
+      lastRecord = i + 1
+
+    if matched < 2 or cast[uint16](expected[matched]) != 0: return false
+    var consumed: cint
+    if readConsoleInput(handle, addr records[0], lastRecord.cint, addr consumed) == 0 or consumed != lastRecord:
+      return false
+    consolePasteText = text
+    true
+
+  proc readInputByte(timeoutMs: int, detectPaste = false): int =
     let handle = getStdHandle(STD_INPUT_HANDLE)
     let started = getMonoTime()
     while consoleRepeats == 0:
@@ -1286,6 +1366,7 @@ when defined(windows):
       of WAIT_TIMEOUT: return -1
       of WAIT_OBJECT_0: discard
       else: return -2
+      if detectPaste and takeConsolePaste(handle): return -3
       var record: ConsoleInputRecord
       var count: cint
       if readConsoleInput(handle, addr record, 1, addr count) == 0:
@@ -1313,7 +1394,7 @@ when defined(windows):
       consoleOffset = 0
       dec consoleRepeats
 else:
-  proc readInputByte(timeoutMs: int): int =
+  proc readInputByte(timeoutMs: int, detectPaste = false): int =
     let fd = getFileHandle(stdin)
     var pfd = TPollfd(fd: fd, events: cshort(POLLIN))
     while true:
@@ -1347,6 +1428,9 @@ proc readBracketedPaste(): string =
   normalizePastedText(buf)
 
 proc decodeInputKey(first: int): KeyEvent =
+  when defined(windows):
+    if first == -3:
+      return KeyEvent(kind: kkPaste, text: move(consolePasteText))
   case first
   of -2, -1: return KeyEvent(kind: kkEof)
   of 1: return KeyEvent(kind: kkCtrlA)
@@ -1419,13 +1503,13 @@ proc readRawKey*(): KeyEvent =
   defer:
     if temporaryRawMode:
       restoreInputMode()
-  decodeInputKey(readInputByte(-1))
+  decodeInputKey(readInputByte(-1, detectPaste = true))
 
 proc pollRawKeyNonBlocking*(timeoutMs = 0): Option[KeyEvent] =
   ## Wait briefly for a key without blocking the interactive loop on an idle console.
   if not isInteractiveTerminal():
     return none(KeyEvent)
-  let first = readInputByte(max(0, timeoutMs))
+  let first = readInputByte(max(0, timeoutMs), detectPaste = true)
   if first == -1:
     return none(KeyEvent)
   some(decodeInputKey(first))

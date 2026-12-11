@@ -61,6 +61,7 @@ type
     isSubscription*: bool
     workingStatus*: string
     queuedMessages*: seq[string]
+    attachmentRows*: seq[string]
 
   EditorOutcomeKind* = enum
     eokSubmit
@@ -1101,6 +1102,10 @@ proc renderEditorFrame*(ed: InputEditor, status: EditorStatusInfo, termCols: int
   spareRows -= int(showWorking)
   let showMatch = searching and spareRows > 0
   spareRows -= int(showMatch)
+  let attachmentRows = min(status.attachmentRows.len, spareRows)
+  spareRows -= attachmentRows
+  for i in 0 ..< attachmentRows:
+    result.add(truncateVisible(status.attachmentRows[i], cols))
   let queueRows = min(status.queuedMessages.len, spareRows div 3)
   let totalSuggestions = if ed.acKind != ackNone: ed.acItems.len else: 0
   let menuRows = min(totalSuggestions, min(AutocompleteMaxVisible + 1, (spareRows - queueRows + 1) div 2))

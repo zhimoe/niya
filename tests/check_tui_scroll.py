@@ -1,6 +1,6 @@
 """Exercise scrolling and streaming against the real fullscreen TUI."""
 
-from base64 import b64encode
+from base64 import b64decode, b64encode
 import fcntl
 import http.server
 import json
@@ -56,8 +56,10 @@ start_model = threading.Event()
 resume_model = threading.Event()
 unicode_prompt = "中文🙂"
 activity_prompt = "Show tool activity"
+image_data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP1sAAAAASUVORK5CYII="
 send_next_thought = threading.Event()
 finish_thought = threading.Event()
+finish_image = threading.Event()
 model_requests = []
 
 
@@ -82,7 +84,14 @@ class ModelServer(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
-        if request["messages"][-1]["content"] == unicode_prompt:
+        content = request["messages"][-1]["content"]
+        if isinstance(content, list) and any(part["type"] == "image_url" for part in content):
+            finish_image.wait(timeout=6)
+            self.send_delta({"content": "Image received"}, "stop")
+            self.write_chunk(b"data: [DONE]\n\n")
+            self.write_chunk(b"")
+            return
+        if content == unicode_prompt:
             choice = {"delta": {"content": "echo:" + unicode_prompt}, "finish_reason": "stop"}
             self.write_chunk(("data: " + json.dumps({"choices": [choice]}) + "\n\n").encode())
             self.write_chunk(b"data: [DONE]\n\n")
@@ -146,6 +155,7 @@ with tempfile.TemporaryDirectory(prefix="niya-scroll-") as tmp, \
     root = Path(tmp)
     agent_dir = root / "agent"
     agent_dir.mkdir()
+    (agent_dir / "settings.json").write_text(json.dumps({"permissions": {"ask": ["read(ask.png)"]}}))
     (agent_dir / "models.json").write_text(json.dumps({"providers": {"local-test": {
         "api": "openai-completions", "apiKey": "test",
         "baseUrl": f"http://127.0.0.1:{server.server_port}/v1", "models": [{"id": "stream", "contextWindow": 6000}],
@@ -403,11 +413,59 @@ with tempfile.TemporaryDirectory(prefix="niya-scroll-") as tmp, \
         assert b"Ctrl+O to expand" in toggled and b"+new text" not in toggled
         os.write(master, b"\x0f")
         assert b"Ctrl+O to collapse" in read_repaints(master, marker=b"+new text")
+
+        # A mixed paste stays editable. An all-image paste accepts multiple
+        # paths, including shell-escaped spaces and quoted Unicode paths.
+        first = workspace / "new capture.png"
+        second = workspace / "中文截图.png"
+        for attachment in (first, second):
+            attachment.write_bytes(b64decode(image_data))
+        paste_start, paste_end = b"\x1b[200~", b"\x1b[201~"
+        os.write(master, f'"{workspace / "second.txt"}"\x1b[D!'.encode())
+        read_repaints(master, marker='second.txt!▏"'.encode())
+        os.write(master, b"\x01\x0b")
+        read_repaints(master, marker=b"Ask anything")
+        os.write(master, paste_start + f'"{second}" and text'.encode() + paste_end)
+        read_repaints(master, marker=b"and text")
+        os.write(master, b"\x15")
+        read_repaints(master, marker=b"Ask anything")
+        escaped = str(first).replace(" ", r"\ ")
+        os.write(master, paste_start + f'{escaped} "{second}" '.encode() + paste_end)
+        attached = read_repaints(master, marker=b"2 images attached")
+        assert str(workspace).encode() not in attached and b"\x1b[2J" not in attached
+        os.write(master, b"\x0f")
+        details = read_repaints(master, marker="中文截图.png".encode())
+        assert b"new capture.png" in details and b"Del remove" in details
+        os.write(master, b"\x1b[B")
+        read_repaints(master, marker="▸ 中文截图.png".encode())
+        os.write(master, b"\x1b[3~")
+        read_repaints(master, marker=b"1 image attached")
+        os.write(master, b"\x0f")
+        read_repaints(master, marker=b"new capture.png")
+        first.unlink()
+        os.write(master, b"\r")
+        read_repaints(master, marker=b"Thinking")
+        # Drop another image while the model request is in progress. Permission
+        # prompts for draft input must stay on the terminal thread.
+        ask = workspace / "ask.png"
+        ask.write_bytes(b64decode(image_data))
+        os.write(master, f'"{ask}"'.encode())
+        read_until(master, b"Allow once")
+        os.write(master, b"1")
+        read_repaints(master, marker=b"ask.png (")
+        finish_image.set()
+        read_repaints(master, marker=b"Image received")
+        parts = model_requests[-1][-1]["content"]
+        assert [part["image_url"]["url"] for part in parts if part["type"] == "image_url"] == [
+            "data:image/png;base64," + image_data
+        ]
+        assert all(not part["text"] for part in parts if part["type"] == "text")
     finally:
         start_model.set()
         resume_model.set()
         send_next_thought.set()
         finish_thought.set()
+        finish_image.set()
         process.terminate()
         process.wait(timeout=5)
         os.close(master)
