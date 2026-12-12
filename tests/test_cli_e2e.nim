@@ -15,6 +15,20 @@ suite "End-to-End CLI Binary + Live Local HTTP SSE Provider + Live Streamable HT
       if status != 0: echo output
       check status == 0
 
+  test "Live pi-web-access MCP integration (opt-in)":
+    if getEnv("NIYA_LIVE_PI_WEB_ACCESS") notin ["1", "true", "yes"]:
+      echo "  (Skipping live pi-web-access check: NIYA_LIVE_PI_WEB_ACCESS is not set)"
+    else:
+      let pythonExe = findExe("python3")
+      let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)
+      if pythonExe.len == 0 or not fileExists(niyaBin):
+        echo "  (Skipping live pi-web-access check: requires python3 and compiled ./niya)"
+      else:
+        let fixture = getCurrentDir() / "tests" / "check_pi_web_access.py"
+        let (output, status) = execCmdEx(quoteShellCommand([pythonExe, fixture, niyaBin]))
+        echo output
+        check status == 0
+
   test "HTTP MCP OAuth discovery, PKCE login, credential refresh and connection management":
     let pythonExe = findExe("python3")
     let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)

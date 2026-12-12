@@ -17,6 +17,46 @@ suite "Sub-agent profiles":
     check explore.mode == pmReadOnly
     check explore.tools == @["read", "grep", "find", "ls"]
 
+  test "built-in role profiles are available and read-only roles stay narrow":
+    let found = discoverSubagentProfiles(getTempDir() / "missing-agent-dir", getTempDir(), false)
+    let scout = findProfile(found.profiles, "scout").get()
+    check scout.mode == pmReadOnly
+    check scout.tools == @["read", "grep", "find", "ls"]
+    check not scout.network
+    let reviewer = findProfile(found.profiles, "reviewer").get()
+    check reviewer.mode == pmReadOnly
+    check reviewer.tools == @["read", "grep", "find", "ls"]
+    check not reviewer.network
+    let worker = findProfile(found.profiles, "worker").get()
+    check worker.mode == pmInherit
+    check worker.tools.len == 0
+    check worker.network
+
+  test "spawn context and isolation use profile defaults unless overridden":
+    let profile = AgentProfile(name: "p", context: scFork, isolation: siWorktree)
+    check resolveSpawnContext(profile, "").value == scFork
+    check resolveSpawnContext(profile, "").error.len == 0
+    check resolveSpawnContext(profile, "fresh").value == scFresh
+    check resolveSpawnContext(profile, "bogus").error.len > 0
+    check resolveSpawnIsolation(profile, "").value == siWorktree
+    check resolveSpawnIsolation(profile, "").error.len == 0
+    check resolveSpawnIsolation(profile, "none").value == siNone
+    check resolveSpawnIsolation(profile, "bogus").error.len > 0
+
+  test "subagent tools expose batch spawn, steer mode, and answer_agent":
+    let tools = subagentTools()
+    let spawnTool = tools.filterIt(it.name == "spawn_agent")[0]
+    check spawnTool.parameters["properties"].hasKey("tasks")
+    check not spawnTool.parameters.hasKey("required")
+    let sendTool = tools.filterIt(it.name == "send_agent")[0]
+    var modes: seq[string] = @[]
+    for item in sendTool.parameters["properties"]["mode"]["enum"].items:
+      modes.add(item.getStr())
+    check "steer" in modes
+    check "followup" in modes
+    let answerTool = tools.filterIt(it.name == "answer_agent")[0]
+    check answerTool.parameters["required"] == %*["to", "text"]
+
   test "user profile fields parse and output schema loads":
     let root = getTempDir() / ("niya_profiles_" & $nowUnixMs())
     let agentDir = root / "agent"

@@ -38,6 +38,7 @@ class Server(http.server.ThreadingHTTPServer):
         self.concurrent = threading.Barrier(2, timeout=6)
         self.connected = {name: threading.Event() for name in ("cancel", "abort", "exit", "orphan1", "orphan2")}
         self.closed = {name: threading.Event() for name in self.connected}
+        self.state = {}
         self.errors = []
 
 
@@ -73,23 +74,49 @@ class Provider(http.server.BaseHTTPRequestHandler):
         users = [m["content"] for m in messages if m["role"] == "user"]
         tools = {t["function"]["name"] for t in request.get("tools", [])}
         prompt = users[-1]
+        worker_messages = [u for u in users if u.startswith("worker ")]
         results = [unwrap(m["content"]) for m in messages if m["role"] == "tool"]
         assert "outside-secret" not in json.dumps(messages) and "dotenv-secret" not in json.dumps(messages)
-        if prompt.startswith("worker "):
-            assert tools == {"read", "grep"} or tools == {"read", "grep", "spawn_agent",
-                                                           "list_agents", "wait_agent", "cancel_agent"}
+        if worker_messages:
+            assert tools in (
+                {"read", "grep", "ask_parent"},
+                {"read", "grep", "ask_parent", "spawn_agent", "send_agent",
+                 "list_agents", "wait_agent", "cancel_agent", "answer_agent"})
             assert request["max_tokens"] == 4096
-            task = prompt.split()[1]
+            task = worker_messages[-1].split()[1]
             if task.startswith("follow"):
                 outputs = {"follow": "followup first", "follow2": "followup second",
                            "follow3": "followup third"}
                 self.send_stream({"content": outputs[task]}, "stop")
                 return
+            if task == "plain":
+                self.send_stream({"content": "plain worker"}, "stop")
+                return
             if task == "nested-child":
-                assert tools == {"read", "grep"}
+                assert tools == {"read", "grep", "ask_parent"}
                 self.send_stream({"content": "nested child done"}, "stop")
                 return
-            assert tools == {"read", "grep"}
+            assert tools == {"read", "grep", "ask_parent"}
+            if task == "steer-target":
+                all_users = "\n".join(users)
+                if "PRIORITY @missing.txt swordfish" not in all_users:
+                    # Re-enter another tool batch so the worker reaches a boundary
+                    # where it drains pending steering frames.
+                    self.send_stream({"tool_calls": [call("read", {"path": "note.txt"})]}, "tool_calls")
+                else:
+                    assert "Attachment skipped" not in all_users
+                    assert results[0].strip() == "workspace-note"
+                    self.send_stream({"content": "steer handled"}, "stop")
+                return
+            if task == "question-target":
+                if not results:
+                    self.send_stream(
+                        {"tool_calls": [call("ask_parent", {"question": "Which branch should I use?"})]},
+                        "tool_calls")
+                else:
+                    assert "Use main." in results[0], results
+                    self.send_stream({"content": "question done"}, "stop")
+                return
             if task in self.server.connected:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -106,7 +133,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
             if task in {"read", "other"} and not results:
                 self.server.concurrent.wait()
                 if task == "read":
-                    assert "@../outside.txt @.env" in prompt
+                    assert "@../outside.txt @.env" in worker_messages[-1]
                     calls = [
                         call("read", {"path": "note.txt"}),
                         call("read", {"path": "../outside.txt"}, 1),
@@ -131,8 +158,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
             return
 
         if prompt == "nested-root":
-            assert tools == {"read", "grep", "spawn_agent", "send_agent",
-                             "list_agents", "wait_agent", "cancel_agent"}, tools
+            assert tools == {"read", "grep", "ask_parent", "spawn_agent", "send_agent",
+                             "list_agents", "wait_agent", "cancel_agent", "answer_agent"}, tools
             if not results:
                 calls = [spawn("worker nested-child")]
             elif len(results) == 1:
@@ -150,7 +177,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
             self.send_stream({"content": "disabled verified"}, "stop")
             return
         assert tools == {"read", "grep", "spawn_agent", "send_agent", "list_agents",
-                         "wait_agent", "cancel_agent"}
+                         "wait_agent", "cancel_agent", "answer_agent"}
         if prompt == "followup":
             if not results:
                 calls = [spawn("worker follow")]
@@ -195,6 +222,99 @@ class Provider(http.server.BaseHTTPRequestHandler):
                 assert len(json.loads(results[-2])["agents"]) == 2
                 self.send_stream({"content": "parallel verified"}, "stop")
                 return
+        elif prompt == "batch":
+            if not results:
+                calls = [call("spawn_agent", {"tasks": [
+                    {"task": "worker read @../outside.txt @.env", "agent": "explore"},
+                    {"task": "worker other", "agent": "explore"},
+                ]})]
+            elif len(results) == 1:
+                calls = [call("wait_agent", {"ids": ["agent-1", "agent-2"]}, 1)]
+            else:
+                spawn_reply = json.loads(results[0])
+                assert spawn_reply["errors"] == [], spawn_reply
+                assert len(spawn_reply["agents"]) == 2, spawn_reply
+                reply = json.loads(results[-1])
+                assert reply["allDone"], reply
+                assert [j["output"] for j in reply["agents"]] == ["workspace read only", "second worker"]
+                self.send_stream({"content": "batch verified"}, "stop")
+                return
+        elif prompt == "batch-invalid":
+            if not results:
+                calls = [call("spawn_agent", {"tasks": [
+                    {"task": "worker plain"},
+                    {"task": "worker plain", "agent": "missing-profile"},
+                ]})]
+            else:
+                reply = json.loads(results[-1])
+                assert reply["agents"] == [], reply
+                assert reply["errors"][0]["index"] == 1, reply
+                assert "Unknown agent profile" in reply["errors"][0]["error"], reply
+                self.send_stream({"content": "batch invalid verified"}, "stop")
+                return
+        elif prompt == "batch-overflow":
+            if not results:
+                calls = [call("spawn_agent", {"tasks": [{"task": "worker plain"} for _ in range(5)]})]
+            else:
+                reply = json.loads(results[-1])
+                assert reply["agents"] == [], reply
+                assert "Cannot start 5 subagent" in reply["errors"][0]["error"], reply
+                self.send_stream({"content": "batch overflow verified"}, "stop")
+                return
+        elif prompt == "steer":
+            phase = self.server.state.get("steer", "spawn")
+            if phase == "spawn":
+                self.server.state["steer"] = "wait"
+                calls = [spawn("worker steer-target"),
+                         call("send_agent", {"to": "agent-1",
+                                             "task": "PRIORITY @missing.txt swordfish",
+                                             "mode": "steer"}, 1)]
+            elif phase == "wait":
+                last = json.loads(results[-1])
+                if "agents" not in last:
+                    calls = [call("wait_agent", {"ids": ["agent-1"]}, 2)]
+                else:
+                    job = last["agents"][0]
+                    if job["status"] == "completed":
+                        assert job["output"] == "steer handled", job
+                        self.server.state["steer"] = "late"
+                        calls = [call("send_agent", {"to": "agent-1", "task": "late", "mode": "steer"}, 2)]
+                    else:
+                        calls = [call("wait_agent", {"ids": ["agent-1"]}, 2)]
+            else:
+                assert "not running" in results[-1], results[-1]
+                self.send_stream({"content": "steer verified"}, "stop")
+                return
+            self.send_stream({"tool_calls": calls}, "tool_calls")
+            return
+        elif prompt == "question":
+            phase = self.server.state.get("question", "spawn")
+            if phase == "spawn":
+                self.server.state["question"] = "wait"
+                calls = [spawn("worker question-target"),
+                         call("wait_agent", {"ids": ["agent-1"], "timeoutMs": 5000}, 1)]
+            elif phase == "wait":
+                last = json.loads(results[-1])
+                job = last["agents"][0]
+                if job.get("pendingQuestions", 0) > 0:
+                    questions = job.get("questions") or []
+                    assert questions, job
+                    assert "Which branch" in questions[0]["question"], job
+                    self.server.state["question"] = "answer"
+                    calls = [call("answer_agent", {"to": "agent-1",
+                                                   "id": questions[0]["id"],
+                                                   "text": "Use main."}, 2)]
+                elif job["status"] == "completed":
+                    assert job["output"] == "question done", job
+                    self.send_stream({"content": "question verified"}, "stop")
+                    return
+                else:
+                    calls = [call("wait_agent", {"ids": ["agent-1"], "timeoutMs": 5000}, 2)]
+            elif phase == "answer":
+                self.server.state["question"] = "wait"
+                calls = [call("wait_agent", {"ids": ["agent-1"], "timeoutMs": 5000}, 2)]
+            self.send_stream({"tool_calls": calls}, "tool_calls")
+            return
         elif prompt == "limit":
             calls = [spawn("worker loop")] if not results else [wait_for("agent-1")]
             if len(results) == 2:
@@ -257,7 +377,7 @@ with tempfile.TemporaryDirectory(prefix="niya-subagents-") as tmp, Server(("127.
     command = [str(Path(sys.argv[1]).resolve()), "--no-mcp", "--no-session", "--agent-dir", str(agent),
                "--model", "local-test/worker-test", "--api-key", "test-subagent-api-key"]
     active = command + ["--subagents", "--tools",
-                        "read,grep,spawn_agent,send_agent,list_agents,wait_agent,cancel_agent"]
+                        "read,grep,spawn_agent,send_agent,list_agents,wait_agent,cancel_agent,answer_agent"]
 
     def run(args, prompt):
         result = subprocess.run(args + ["--mode", "json", prompt], cwd=workspace, env=env,
@@ -270,6 +390,11 @@ with tempfile.TemporaryDirectory(prefix="niya-subagents-") as tmp, Server(("127.
     assert "disabled verified" in run(command + ["--subagents", "--tools", "read"], "disabled")
     assert "disabled verified" in run(active + ["--no-tools"], "disabled")
     assert "parallel verified" in run(active, "parallel")
+    assert "batch verified" in run(active, "batch")
+    assert "batch invalid verified" in run(active, "batch-invalid")
+    assert "batch overflow verified" in run(active, "batch-overflow")
+    assert "steer verified" in run(active, "steer")
+    assert "question verified" in run(active, "question")
     assert "followup verified" in run(active, "followup")
     assert "nested verified" in run(active, "nested")
     assert "limit verified" in run(active + ["--max-turns", "3"], "limit")

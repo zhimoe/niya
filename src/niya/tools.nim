@@ -1,11 +1,11 @@
 # Built-in coding agent tools (read, write, edit, bash, powershell, grep, find, ls, ask_question, tool_search).
 
-import std/[algorithm, base64, json, monotimes, options, os, osproc, sets, streams, strtabs, strutils, tables, tempfiles, times]
-when defined(windows):
-  import std/winlean
-else:
-  import std/posix
-import ./[types, config, trust, provider, utf8, redaction, taint]
+import std/[algorithm, base64, json, options, os, sets, strtabs, strutils, tables, tempfiles]
+when not defined(windows):
+  import std/monotimes
+  from std/posix import getuid
+import ./[types, config, trust, provider, utf8, redaction, taint, process_io, shell_tasks]
+export process_io
 
 const
   DefaultMaxLines* = 2000
@@ -26,6 +26,7 @@ type
     sessionId*: string
     modelId*: string
     onOutput*: proc(delta: string) {.closure.}
+    shellTasks*: ShellTaskManager
     subagentTool*: proc(name: string, args: JsonNode): ToolOutput {.closure.}
 
   ToolExecuteProc* = proc(args: JsonNode, ctx: ToolContext): ToolOutput {.closure.}
@@ -53,174 +54,6 @@ type
     startIdx: int
     endIdx: int
     newText: string
-
-# Cross-platform process helpers (timeout, non-blocking drain, process-tree termination)
-
-when defined(windows):
-  proc peekNamedPipeWin(
-    hNamedPipe: Handle,
-    lpBuffer: pointer,
-    nBufferSize: int32,
-    lpBytesRead: ptr int32,
-    lpTotalBytesAvail: ptr int32,
-    lpBytesLeftThisMessage: ptr int32
-  ): WINBOOL {.stdcall, dynlib: "kernel32", importc: "PeekNamedPipe".}
-
-proc killProcessTree*(p: Process) =
-  ## Terminate a child process and its descendants across POSIX and Windows.
-  if p.isNil:
-    return
-  let pid = p.processID()
-  when defined(windows):
-    if pid > 0 and p.running():
-      try:
-        discard execCmdEx("taskkill /pid " & $pid & " /T /F", options = {poUsePath, poDaemon})
-      except CatchableError:
-        discard
-    try:
-      p.terminate()
-    except CatchableError:
-      discard
-  else:
-    if pid > 0:
-      # Try process group first when available, then direct PID.
-      discard kill(Pid(-pid), SIGTERM)
-      discard kill(Pid(pid), SIGTERM)
-      sleep(80)
-      if p.running():
-        discard kill(Pid(-pid), SIGKILL)
-        discard kill(Pid(pid), SIGKILL)
-
-proc readAvailableFd*(fd: FileHandle): tuple[data: string, eof: bool] =
-  when defined(windows):
-    var avail: int32 = 0
-    if peekNamedPipeWin(Handle(fd), nil, 0, nil, addr avail, nil) == 0:
-      return ("", true)
-    if avail <= 0:
-      return ("", false)
-    let toRead = min(avail.int, 16384)
-    var buf = newString(toRead)
-    var bytesRead: int32 = 0
-    if readFile(Handle(fd), addr buf[0], toRead.int32, addr bytesRead, nil) == 0 or bytesRead <= 0:
-      return ("", true)
-    buf.setLen(bytesRead.int)
-    return (buf, false)
-  else:
-    var pfd: TPollfd
-    pfd.fd = cint(fd)
-    pfd.events = cshort(POLLIN or POLLHUP)
-    pfd.revents = 0
-    let rc = poll(addr pfd, 1, 0)
-    if rc <= 0:
-      return ("", false)
-    if (pfd.revents and POLLIN) != 0:
-      var buf = newString(16384)
-      let n = posix.read(cint(fd), addr buf[0], buf.len)
-      if n > 0:
-        buf.setLen(n)
-        return (buf, false)
-      elif n == 0:
-        return ("", true)
-    if (pfd.revents and POLLHUP) != 0:
-      return ("", true)
-    ("", false)
-
-proc runProcessCapture*(
-  exe: string,
-  args: openArray[string],
-  cwd: string,
-  env: StringTableRef,
-  timeoutSec: float,
-  abort: AbortFlag,
-  stdinPayload = "",
-  onOutput: proc(delta: string) {.closure.} = nil
-): tuple[output: string, exitCode: int, timedOut: bool, aborted: bool, wallSec: float] =
-  ## Spawn a process without shell injection, stream combined stdout+stderr with deadline & abort support.
-  let startMono = getMonoTime()
-  let opts: set[ProcessOption] =
-    when defined(windows):
-      {poUsePath, poStdErrToStdOut, poInteractive, poDaemon}
-    else:
-      {poUsePath, poStdErrToStdOut, poDaemon}
-
-  let p = startProcess(exe, workingDir = cwd, args = args, env = env, options = opts)
-  defer:
-    try: p.close() except CatchableError: discard
-
-  if stdinPayload.len > 0:
-    try:
-      p.inputStream.write(stdinPayload)
-      p.inputStream.flush()
-    except CatchableError:
-      discard
-  try:
-    p.inputStream.close()
-  except CatchableError:
-    discard
-
-  let outFd = p.outputHandle()
-  var output = newStringOfCap(4096)
-  var pending = ""
-  proc addOutput(chunk: string) =
-    output.add(chunk)
-    if not onOutput.isNil:
-      pending.add(chunk)
-      let endAt = completeUtf8Prefix(pending)
-      if endAt > 0:
-        onOutput(pending[0 ..< endAt])
-        pending = pending[endAt .. ^1]
-  var eof = false
-  var timedOut = false
-  var wasAborted = false
-  let hasDeadline = timeoutSec > 0.0
-
-  while not eof:
-    if abort.pollAbort():
-      wasAborted = true
-      killProcessTree(p)
-      break
-
-    let elapsedSec = (getMonoTime() - startMono).inMilliseconds.float / 1000.0
-    if hasDeadline and elapsedSec >= timeoutSec:
-      timedOut = true
-      killProcessTree(p)
-      break
-
-    let (chunk, hitEof) = readAvailableFd(outFd)
-    if chunk.len > 0:
-      addOutput(chunk)
-    elif hitEof:
-      eof = true
-    elif not p.running():
-      # Drain any final bytes queued right as the process exited
-      let (tailChunk, _) = readAvailableFd(outFd)
-      if tailChunk.len > 0:
-        addOutput(tailChunk)
-      else:
-        eof = true
-    else:
-      when defined(windows):
-        sleep(15)
-      else:
-        var pfd: TPollfd
-        pfd.fd = cint(outFd)
-        pfd.events = cshort(POLLIN or POLLHUP)
-        pfd.revents = 0
-        discard poll(addr pfd, 1, 25)
-
-  var code = 1
-  if not timedOut and not wasAborted:
-    code = p.waitForExit()
-  else:
-    discard p.waitForExit(timeout = 1000)
-    if p.peekExitCode() == -1:
-      killProcessTree(p)
-      discard p.waitForExit(timeout = 500)
-  if pending.len > 0:
-    onOutput(pending)
-
-  let wall = (getMonoTime() - startMono).inMilliseconds.float / 1000.0
-  (output, code, timedOut, wasAborted, wall)
 
 # Truncation & temp-file spill helpers
 
@@ -808,7 +641,45 @@ proc buildChildEnv(ctx: ToolContext): StringTableRef =
     result["NIYA_SESSION_ID"] = ctx.sessionId
     result["PI_SESSION_ID"] = ctx.sessionId
 
+proc shellTaskResponse(task: ShellTaskInfo): JsonNode =
+  result = %*{"id": task.id, "status": $task.state, "command": task.command}
+  if task.state == stsExited:
+    result["exitCode"] = %task.exitCode
+  if task.error.len > 0:
+    result["error"] = %task.error
+
+proc manageShellTask(manager: ShellTaskManager, action: string, args: JsonNode): ToolOutput =
+  if manager.isNil:
+    return errorOutput("Background shell tasks are available in interactive sessions.")
+  if action == "list":
+    var tasks = newJArray()
+    for task in manager.list():
+      tasks.add(shellTaskResponse(task))
+    return okTextOutput($tasks)
+  let id = args{"id"}.getInt()
+  if id <= 0:
+    return errorOutput("A positive shell task id is required.")
+  case action
+  of "log":
+    let tail = manager.readTail(id)
+    if tail.error.len > 0: return errorOutput(tail.error)
+    var reply = shellTaskResponse(tail.task)
+    reply["truncated"] = %tail.truncated
+    return okTextOutput($reply & "\n" & tail.text)
+  of "stop":
+    let error = manager.stop(id)
+    if error.len > 0: return errorOutput(error)
+    return okTextOutput("Stop requested for shell task #" & $id & ".")
+  else:
+    return errorOutput("Unknown shell task action: " & action)
+
 proc execShellCommon(shellKind: string, exe: string, baseArgs: seq[string], args: JsonNode, ctx: ToolContext): ToolOutput =
+  let action = args{"action"}.getStr("run")
+  if action != "run":
+    return manageShellTask(ctx.shellTasks, action, args)
+  let background = args{"background"}.getBool()
+  if background and ctx.shellTasks.isNil:
+    return errorOutput("Background shell tasks are available in interactive sessions.")
   let rawCmd = args{"command"}.getStr("").strip()
   if rawCmd.len == 0:
     return errorOutput("Missing required parameter: command")
@@ -819,7 +690,7 @@ proc execShellCommon(shellKind: string, exe: string, baseArgs: seq[string], args
     args["timeout"].getFloat()
   else:
     0.0
-  if timeoutSec < 0.0:
+  if not (timeoutSec >= 0.0 and timeoutSec < Inf):
     return errorOutput("Invalid timeout: must be a positive number of seconds")
 
   let fullCmd = if ctx.settings.shellCommandPrefix.len > 0 and shellKind == "bash":
@@ -836,7 +707,12 @@ proc execShellCommon(shellKind: string, exe: string, baseArgs: seq[string], args
       return errorOutput(deny)
     let argv = baseArgs & @[fullCmd]
     let (spawnExe, spawnArgs) = ctx.security.wrapProcess(exe, argv, ctx.cwd)
-    let res = runProcessCapture(spawnExe, spawnArgs, ctx.cwd, buildChildEnv(ctx), timeoutSec, ctx.abort,
+    let env = buildChildEnv(ctx)
+    if background:
+      if ctx.abort.pollAbort(): return errorOutput("Command aborted by user")
+      let id = ctx.shellTasks.start(rawCmd, spawnExe, ctx.cwd, spawnArgs, env, timeoutSec)
+      return okTextOutput($(%*{"id": id, "status": "running"}))
+    let res = runProcessCapture(spawnExe, spawnArgs, ctx.cwd, env, timeoutSec, ctx.abort,
       onOutput = ctx.onOutput)
     if res.aborted:
       return errorOutput("Command aborted by user")
@@ -877,15 +753,27 @@ proc execPowerShellTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   let (exe, baseArgs) = resolvePowerShellExe()
   execShellCommon("powershell", exe, baseArgs, args, ctx)
 
+proc prepareUserShell(command, cwd: string, settings: NiyaSettings, policy: SecurityPolicy):
+    tuple[exe: string, args: seq[string]] =
+  let (exe, args) = resolveBashShell(settings.shellPath)
+  if exe.len == 0:
+    raise newException(IOError, "bash executable was not found on this system")
+  policy.wrapProcess(exe, args & @[command], cwd)
+
+proc startUserShellTask*(manager: ShellTaskManager, command, cwd: string, settings: NiyaSettings,
+                         policy: SecurityPolicy, prompt: PermissionPromptCallback): int =
+  let deny = policy.checkShellExecution(command, prompt)
+  if deny.len > 0:
+    raise newException(IOError, deny)
+  let (exe, args) = prepareUserShell(command, cwd, settings, policy)
+  manager.start(command, exe, cwd, args, policy.processEnvironment())
+
 proc runUserShell*(command, cwd: string, settings: NiyaSettings, policy: SecurityPolicy,
                    abort: AbortFlag, timeoutSec = 0.0,
                    onOutput: proc(delta: string) {.closure.} = nil):
     tuple[output: string, exitCode: int, timedOut: bool, aborted: bool, wallSec: float] =
-  let (exe, args) = resolveBashShell(settings.shellPath)
-  if exe.len == 0:
-    raise newException(IOError, "bash executable was not found on this system")
-  let (wrappedExe, wrappedArgs) = policy.wrapProcess(exe, args & @[command], cwd)
-  runProcessCapture(wrappedExe, wrappedArgs, cwd, policy.processEnvironment(), timeoutSec, abort, onOutput = onOutput)
+  let (exe, args) = prepareUserShell(command, cwd, settings, policy)
+  runProcessCapture(exe, args, cwd, policy.processEnvironment(), timeoutSec, abort, onOutput = onOutput)
 
 proc runInteractiveUserShell*(command, cwd: string, settings: NiyaSettings, policy: SecurityPolicy,
                               abort: AbortFlag, onOutput: proc(delta: string) {.closure.} = nil):
@@ -1543,6 +1431,21 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
   )
 
   reg.tools["tool_search"] = makeToolSearchTool(reg)
+
+proc enableShellTaskParameters*(reg: ToolRegistry) =
+  for name in ["bash", "powershell"]:
+    if not reg.tools.hasKey(name): continue
+    var tool = reg.tools[name]
+    let props = tool.parameters["properties"]
+    if props.hasKey("background"): continue
+    tool.description.add(" Set background=true to start a session shell task and return its id. " &
+      "Use action=list to see tasks, or action=log/stop with an id. The log returns the latest output and task status.")
+    tool.parameters.delete("required")
+    props["action"] = %*{"type": "string", "enum": ["run", "list", "log", "stop"],
+                        "description": "Defaults to run, which requires command."}
+    props["background"] = %*{"type": "boolean", "description": "Start the command in the background."}
+    props["id"] = %*{"type": "integer", "description": "Shell task id for log or stop."}
+    reg.tools[name] = tool
 
 proc newToolRegistry*(enabledList: openArray[string], includePowerShell = defined(windows)): ToolRegistry =
   ## Create a ToolRegistry and activate the requested startup tool names.

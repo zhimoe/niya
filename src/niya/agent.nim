@@ -3,7 +3,7 @@
 import std/[algorithm, atomics, base64, hashes, json, locks, monotimes, options, os, sets, strutils, tables, times]
 import ./[types, config, trust, provider, tools, skills, mcp, session, prompt, subagents,
           subagent_profiles, loopguard, file_snapshots, utf8, taint, hooks, goal,
-          workspace_diff, jsonschema, redaction, lsp]
+          workspace_diff, jsonschema, redaction, lsp, shell_tasks]
 
 const MaxAgentTurnsPerRun* = 0 # No default turn limit for the primary agent.
 const EmptyReplyNudge* = "Continue the task. Your previous reply was empty; if the work is complete, briefly confirm what changed."
@@ -84,6 +84,7 @@ type
   QueuedPrompt* = object
     text*: string
     images*: seq[ContentBlock]
+    literal*: bool
 
   RuntimeConfigOverrides* = object
     noContextFiles*, noSkills*, noPromptTemplates*: bool
@@ -121,6 +122,7 @@ type
     security*: SecurityPolicy
     session*: SessionManager
     sessionsRoot*: string
+    shellTasks*: ShellTaskManager
     currentModel*: ModelConfig
     thinkingLevel*: ThinkingLevel
     cliApiKey*: string
@@ -139,6 +141,7 @@ type
     followUpQueue*: seq[QueuedPrompt]
     steeringMode*: QueueMode
     followUpMode*: QueueMode
+    onTurnBoundary*: proc() {.closure.}
     queueLock*: Lock
     statusLock*: Lock
     locksClosed: bool
@@ -884,6 +887,7 @@ proc switchSession*(rt: AgentRuntime, session: SessionManager) =
     if not rt.subagentManager.isNil:
       rt.subagentManager.close()
       rt.subagentManager = nil
+    rt.shellTasks.clear()
     rt.security.resetSessionPermissions()
     rt.session.close()
     rt.session = session
@@ -947,6 +951,8 @@ proc close*(rt: AgentRuntime) =
   if rt.isNil or rt.locksClosed:
     return
   rt.locksClosed = true
+  rt.shellTasks.close()
+  rt.shellTasks = nil
   rt.askQuestion = nil
   if not rt.lspManager.isNil:
     rt.lspManager.closeAll()
@@ -1104,7 +1110,9 @@ proc appendQueuedPrompts(rt: AgentRuntime, isSteering: bool,
   if prompts.len == 0:
     return false
   for prompt in prompts:
-    discard rt.appendObservedMessage(rt.buildUserPromptMessage(prompt.text, extraImages = prompt.images), onEvent)
+    let msg = if prompt.literal: newUserMessage(prompt.text)
+      else: rt.buildUserPromptMessage(prompt.text, extraImages = prompt.images)
+    discard rt.appendObservedMessage(msg, onEvent)
   rt.emitQueueUpdate(onEvent)
   true
 
@@ -1453,6 +1461,8 @@ proc runPrompt*(
           emptyReplyRetries = 0
           continue
         break
+      if not rt.onTurnBoundary.isNil:
+        rt.onTurnBoundary()
       if not rt.hasQueuedPrompts():
         break
       if hasTurnBudget():
@@ -1469,35 +1479,17 @@ proc runPrompt*(
       security: rt.security,
       askQuestion: rt.askQuestion,
       abort: turnAbort,
+      shellTasks: rt.shellTasks,
       sessionId: rt.session.id,
       modelId: rt.currentModel.provider & "/" & rt.currentModel.id
     )
     if not pool.isNil:
       toolCtx.subagentTool = proc(name: string, args: JsonNode): ToolOutput =
         if name == "spawn_agent":
-          let profileName = args{"agent"}.getStr("general").strip()
-          let profileOpt = findProfile(rt.subagentProfiles, profileName)
-          if profileOpt.isNone:
-            return subagentToolError("Unknown agent profile: " & profileName)
-          let profile = profileOpt.get
-          let contextParsed = parseContextMode(args{"context"}.getStr(""))
-          let contextMode = if contextParsed.isSome: contextParsed.get else: profile.context
-          let isolationParsed = parseIsolation(args{"isolation"}.getStr(""))
-          let isolation = if isolationParsed.isSome: isolationParsed.get else: profile.isolation
-          var schemaOpt = profile.outputSchema
-          let inputSchema = args{"output_schema"}
-          if not inputSchema.isNil and inputSchema.kind == JObject:
-            schemaOpt = some(inputSchema)
-          let schemaNode = if schemaOpt.isSome: schemaOpt.get else: newJNull()
-          pool.spawn(profile,
-            task = args{"task"}.getStr().strip(),
-            description = args{"description"}.getStr(""),
-            background = args{"background"}.getBool(profile.background),
-            contextMode = contextMode,
-            isolation = isolation,
-            outputSchema = schemaNode,
-            prepare = proc(p: AgentProfile): SubagentRequest =
-              rt.prepareSubagent(p, contextMode, schemaNode))
+          pool.spawnFromArgs(rt.subagentProfiles, args,
+            proc(profile: AgentProfile, contextMode: SubagentContext,
+                 schemaNode: JsonNode): SubagentRequest =
+              rt.prepareSubagent(profile, contextMode, schemaNode))
         else:
           pool.manage(name, args, turnAbort)
 
@@ -1779,6 +1771,8 @@ proc runPrompt*(
       lastAssistant.errorMessage = loopAbortReason
       break
     if not turnAbort.aborted and hasTurnBudget():
+      if not rt.onTurnBoundary.isNil:
+        rt.onTurnBoundary()
       if rt.appendQueuedPrompts(isSteering = true, onEvent):
         loopGuard.reset()
         emptyReplyRetries = 0

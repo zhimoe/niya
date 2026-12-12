@@ -62,6 +62,7 @@ type
     workingStatus*: string
     queuedMessages*: seq[string]
     attachmentRows*: seq[string]
+    runningShellTasks*: int
 
   EditorOutcomeKind* = enum
     eokSubmit
@@ -72,7 +73,7 @@ type
     case kind*: EditorOutcomeKind
     of eokSubmit:
       text*: string        # Expanded prompt text (with [paste #N] markers resolved)
-      displayText*: string # Compact text as shown in editor
+      displayText*: string # Text echoed after submission, with pastes expanded
     of eokCancel, eokEof:
       discard
 
@@ -804,13 +805,12 @@ proc handleKeyEvent*(ed: InputEditor, ev: KeyEvent, allowExternalEditor = false)
       discard ed.applySelectedAutocomplete()
       return none(EditorOutcome)
 
-    let disp = ed.currentText()
     let full = ed.expandedText()
     if full.strip() in ["!", "!!"]:
       return none(EditorOutcome)
     ed.appendEditorHistory(full)
     ed.resetBuffer()
-    return some(EditorOutcome(kind: eokSubmit, text: full, displayText: disp))
+    return some(EditorOutcome(kind: eokSubmit, text: full, displayText: full))
 
   of kkUp, kkCtrlP:
     if ed.acKind != ackNone and ed.acItems.len > 0 and ev.kind == kkUp:
@@ -1213,6 +1213,8 @@ proc renderEditorFrame*(ed: InputEditor, status: EditorStatusInfo, termCols: int
   # Left:  ◈ niya · ~/workspace (branch) [• sessionName]
   # Right: total tok ↑in ↓out [Rcache] [$cost] [ctx%/win] · model:thinking
   var leftRest = ""
+  if status.runningShellTasks > 0:
+    leftRest.add(" · " & $status.runningShellTasks & " bg")
   if status.cwd.len > 0:
     leftRest.add(" · " & shortenPathForStatus(status.cwd, max(16, cols div 3)))
     if status.gitBranch.len > 0:

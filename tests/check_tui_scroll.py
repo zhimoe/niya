@@ -106,6 +106,7 @@ start_model = threading.Event()
 resume_model = threading.Event()
 unicode_prompt = "中文🙂"
 activity_prompt = "Show tool activity"
+model_shell_prompt = "Start a model background shell"
 image_data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP1sAAAAASUVORK5CYII="
 send_next_thought = threading.Event()
 finish_thought = threading.Event()
@@ -144,6 +145,21 @@ class ModelServer(http.server.BaseHTTPRequestHandler):
         if content == unicode_prompt:
             choice = {"delta": {"content": "echo:" + unicode_prompt}, "finish_reason": "stop"}
             self.write_chunk(("data: " + json.dumps({"choices": [choice]}) + "\n\n").encode())
+            self.write_chunk(b"data: [DONE]\n\n")
+            self.write_chunk(b"")
+            return
+        if content == model_shell_prompt:
+            shell = "printf 'MODEL_%s\\n' READY; sleep 30"
+            self.send_delta({"tool_calls": [
+                {"index": 0, "id": "model-shell", "type": "function",
+                 "function": {"name": "bash", "arguments": json.dumps({
+                     "command": shell, "background": True})}}
+            ]}, "tool_calls")
+            self.write_chunk(b"data: [DONE]\n\n")
+            self.write_chunk(b"")
+            return
+        if request["messages"][-1].get("tool_call_id") == "model-shell":
+            self.send_delta({"content": "Background shell started"}, "stop")
             self.write_chunk(b"data: [DONE]\n\n")
             self.write_chunk(b"")
             return
@@ -275,6 +291,38 @@ with tempfile.TemporaryDirectory(prefix="niya-scroll-") as tmp, \
         history_row, history_line = next((row, text) for row, text in bottom.items() if b"Latest reply" in text)
         first = history_line.index(b"Latest reply") + 1
         drag_copy(master, history_row, first, first + len("Latest reply") - 1, "Latest reply")
+        # One motion report must keep scrolling while held at either edge.
+        # Release after the anchor has moved off screen, then inspect OSC 52.
+        def edge_copy(start_row, start_col, edge_row, edge_col, frames):
+            os.write(master, f"\x1b[<0;{start_col};{start_row}M\x1b[<32;{edge_col};{edge_row}M".encode())
+            output = bytearray()
+            deadline = time.monotonic() + 6
+            while output.count(b"\x1b[?2026l") < frames:
+                assert time.monotonic() < deadline and select.select([master], [], [], 1)[0], output[-200:]
+                output.extend(os.read(master, 65536))
+            os.write(master, f"\x1b[<0;{edge_col};{edge_row}m".encode())
+            release = read_repaints(master, marker=b"\x1b]52;c;")
+            match = re.search(rb"\x1b]52;c;([^\x07]*)\x07", release)
+            assert match and b"\x1b[2J" not in output
+            copied = b64decode(match[1])
+            assert b"lines above" not in copied and b"Ask anything" not in copied
+            numbers = list(map(int, re.findall(rb"History line (\d+)", copied)))
+            assert len(numbers) >= 8 and numbers == list(range(numbers[0], numbers[-1] + 1)), copied
+            assert not select.select([master], [], [], 0.2)[0]
+            return output + release, copied
+
+        up, copied = edge_copy(history_row, first + len("Latest reply") - 1, 1, 1, 24)
+        assert copied.endswith(b"Latest reply")
+        held = bottom.copy()
+        apply_repaints(held, up)
+        start_row = next(r for r in sorted(held) if r > 1 and b"History line" in held[r])
+        start_text = held[start_row].strip()
+        _, copied = edge_copy(start_row, 1, 20, 79, 19)
+        assert copied.lstrip().startswith(start_text)
+        os.write(master, b"\x1b[<65;20;5M" * 12)
+        # Force a repaint even if the downward drag already reached the bottom.
+        os.write(master, b"\x0c")
+        read_repaints(master, marker=b"Latest reply")
         os.write(master, "中文 draft".encode())
         read_repaints(master, marker=b"draft")
         drag_copy(master, 18, 3, 12, "中文 draft")
@@ -528,6 +576,39 @@ with tempfile.TemporaryDirectory(prefix="niya-scroll-") as tmp, \
             "data:image/png;base64," + image_data
         ]
         assert all(not part["text"] for part in parts if part["type"] == "text")
+        os.write(master, b"/paste clear\r")
+        read_repaints(master, marker=b"Cleared draft images")
+        # Run the user and model jobs concurrently, inspect their live logs,
+        # cancel one, and let the other finish without leaving the task panel.
+        os.write(master, b"/tasks run printf 'MANUAL_%s\\n' READY; "
+                         b"while [ ! -f shell-finish ]; do sleep 0.05; done; "
+                         b"printf 'MANUAL_%s\\n' DONE; exit 4\r")
+        started = read_repaints(master, marker=b"Started shell task #1")
+        assert b"1 bg" in started and b"\x1b[2J" not in started
+        os.write(master, model_shell_prompt.encode() + b"\r")
+        read_repaints(master, marker=b"Background shell started")
+        os.write(master, b"/tasks\r")
+        panel = read_repaints(master, marker=b"#2  running")
+        assert b"#1  running" in panel and b"#2  running" in panel and b"\x1b[2J" not in panel
+        os.write(master, b"\r")
+        read_repaints(master, marker=b"MODEL_READY")
+        os.write(master, b"p")
+        copied_path = read_repaints(master, marker=b"Log path copied")
+        match = re.search(rb"\x1b]52;c;([^\x07]*)\x07", copied_path)
+        assert match and Path(os.fsdecode(b64decode(match[1]))).read_text() == "MODEL_READY\n"
+        os.write(master, b"x")
+        read_repaints(master, marker=b"cancelled", stop_on_marker=True)
+        os.write(master, b"\x1b")
+        read_repaints(master, marker=b"Enter output")
+        os.write(master, b"\x1b[B\r")
+        read_repaints(master, marker=b"MANUAL_READY")
+        (workspace / "shell-finish").touch()
+        done = read_repaints(master, marker=b"MANUAL_DONE")
+        assert b"exit 4" in done and b"\x1b[2J" not in done
+        os.write(master, b"\x1b")
+        read_repaints(master, marker=b"Enter output")
+        os.write(master, b"\x1b")
+        read_repaints(master, marker=b"Ask anything")
     finally:
         start_model.set()
         resume_model.set()

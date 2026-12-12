@@ -32,6 +32,11 @@ type
   ScreenSelection* = object
     anchor*, head*: ScreenPoint
 
+  HistoryView* = object
+    rows*, endLine*: int
+    firstBodyRow*, pastBodyRow*: int
+    lineOffset*: int  # Add to a body row to get its absolute transcript row.
+
   Transcript* = ref object
     ## Committed transcript rows plus the live (re-rendered) tail, grouped into message segments.
     segments*: seq[Segment]
@@ -41,7 +46,7 @@ type
     tail*: seq[string]
     tailSeg*: int
     scrollUp*: int
-    visibleRows: int
+    visibleRows, headerRows: int
     maxLines*: int
     prunedLines*: int
     prunedSegments*: int
@@ -377,9 +382,10 @@ proc renderStickyHeader*(t: Transcript, segIdx, above, width: int): string =
 proc renderHistory*(t: Transcript, width, rows: int): seq[string] =
   ## Show up to one page of history while following the live tail or a scrolled position.
   result = newSeq[string](max(0, rows))
+  t.visibleRows = rows
+  t.headerRows = 0
   if rows <= 0:
     return
-  t.visibleRows = rows
   t.scrollUp = clamp(t.scrollUp, 0, t.maxScrollUp())
   let total = t.totalLines()
   if total == 0:
@@ -387,14 +393,13 @@ proc renderHistory*(t: Transcript, width, rows: int): seq[string] =
   let inner = max(1, width)
   let endIdx = total - t.scrollUp
   var startIdx = max(0, endIdx - rows)
-  var headerRows = 0
   if startIdx > 0 and rows > 1:
     let seg = t.segmentAt(startIdx + 1)
     if t.segStart[seg] < startIdx:
       inc startIdx
       result[0] = t.renderStickyHeader(seg, startIdx, inner)
-      headerRows = 1
-  var row = headerRows
+      t.headerRows = 1
+  var row = t.headerRows
   var idx = startIdx
   while idx < endIdx and row < rows:
     let line = t.lineAt(idx)
@@ -424,8 +429,23 @@ proc composeScreen*(t: Transcript, ed: InputEditor, status: EditorStatusInfo, co
   elif result.len < rows:
     result.add(newSeq[string](rows - result.len))
 
-proc historyView*(t: Transcript): tuple[rows, endLine: int] =
-  (t.visibleRows, t.totalLines() - t.scrollUp)
+proc historyView*(t: Transcript): HistoryView =
+  let past = t.totalLines() - t.scrollUp
+  HistoryView(rows: t.visibleRows, endLine: t.prunedLines + past,
+    firstBodyRow: t.headerRows, pastBodyRow: min(t.visibleRows, past),
+    lineOffset: t.prunedLines + max(0, past - t.visibleRows))
+
+proc historyPoint*(view: HistoryView, point: ScreenPoint): ScreenPoint =
+  (view.lineOffset + clamp(point.row, view.firstBodyRow, view.pastBodyRow - 1), point.col)
+
+proc scrollForDrag*(t: Transcript, view: HistoryView, pointerRow: int): bool =
+  ## Advance one edge-scroll tick and report whether the viewport moved.
+  let previous = t.scrollUp
+  if pointerRow <= view.firstBodyRow:
+    t.scrollBy(1)
+  elif pointerRow >= view.pastBodyRow - 1:
+    t.scrollBy(-1)
+  t.scrollUp != previous
 
 proc selectionBounds(selection: ScreenSelection): tuple[first, last: ScreenPoint] =
   if selection.anchor <= selection.head: (selection.anchor, selection.head)
@@ -436,11 +456,14 @@ proc selectionColumns(first, last: ScreenPoint, row: int): tuple[start, past: in
   let past = if row == last.row: last.col + 1 else: high(int)
   (start, past)
 
-proc highlightSelection*(frame: var seq[string], selection: ScreenSelection) =
+proc highlightSelection*(frame: var seq[string], selection: ScreenSelection,
+                         lineOffset = 0, firstRow = 0, pastRow = high(int)) =
   if selection.anchor == selection.head: return
   let (first, last) = selection.selectionBounds()
-  for row in first.row .. min(last.row, frame.high):
-    let (start, past) = selectionColumns(first, last, row)
+  let top = max(firstRow, first.row - lineOffset)
+  let bottom = min(min(pastRow - 1, frame.high), last.row - lineOffset)
+  for row in top .. bottom:
+    let (start, past) = selectionColumns(first, last, row + lineOffset)
     frame[row] = selectScreenCells(frame[row], start, past, paint = true)
 
 proc selectedText*(frame: openArray[string], selection: ScreenSelection, caret: ScreenPoint): string =
@@ -450,6 +473,18 @@ proc selectedText*(frame: openArray[string], selection: ScreenSelection, caret: 
     let (start, past) = selectionColumns(first, last, row)
     let marker = if not colorsActive() and caret.row == row: caret.col else: -1
     result.add(selectScreenCells(frame[row], start, past, cursorMarker = marker).strip(leading = false, chars = {' '}))
+
+proc selectedHistoryText*(t: Transcript, selection: ScreenSelection, width: int,
+                          view: HistoryView, frame: openArray[string]): string =
+  let (first, last) = selection.selectionBounds()
+  let startLine = max(first.row, min(t.prunedLines, view.lineOffset + view.firstBodyRow))
+  for row in startLine .. min(last.row, max(view.endLine, t.prunedLines + t.totalLines()) - 1):
+    if row > startLine: result.add('\n')
+    let (start, past) = selectionColumns(first, last, row)
+    let screenRow = row - view.lineOffset
+    let line = if screenRow in view.firstBodyRow ..< view.pastBodyRow: frame[screenRow]
+               else: fitScreenRow(t.lineAt(row - t.prunedLines), width)
+    result.add(selectScreenCells(line, start, past).strip(leading = false, chars = {' '}))
 
 proc paintDiff*(previous, frame: seq[string], fullRepaint = false,
                 historyRows = 0, scrollRows = 0): string =

@@ -1,7 +1,7 @@
 # Unit and live subprocess integration tests for built-in tools, Agent Skills, MCP (stdio + HTTP SSE), and clipboard helpers.
 
-import std/[json, options, os, osproc, sets, strutils, tables, tempfiles, unittest]
-import ../src/niya/[types, config, trust, tools, skills, mcp, terminal_io, lsp, doctor]
+import std/[json, options, os, osproc, sets, strutils, tables, tempfiles, unittest, monotimes, times]
+import ../src/niya/[types, config, trust, tools, skills, mcp, terminal_io, lsp, doctor, shell_tasks]
 when defined(macosx) or defined(linux):
   import ../src/niya/sandbox
 
@@ -114,6 +114,89 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
     let bTimeout = reg.invokeTool("bash", %*{ "command": "sleep 3", "timeout": 0.2 }, ctx)
     check bTimeout.isError
     check "timed out" in collectText(bTimeout.content).toLowerAscii()
+
+  test "Background shell tools stream bounded logs, report exit codes, and enforce permission rules":
+    let work = createTempDir("niya-shell-tool-", "")
+    defer: removeDir(work)
+    let manager = newShellTaskManager()
+    defer: manager.close()
+    let policy = newSecurityPolicy(work, work / "agent", smAuto)
+    policy.rules.deny = @["bash(*denied-file*)"]
+    let ctx = ToolContext(cwd: work, settings: defaultSettings(), security: policy,
+      abort: newAbortFlag(), shellTasks: manager)
+    let registry = newToolRegistry(["bash"])
+    registry.enableShellTaskParameters()
+    let denied = registry.invokeTool("bash", %*{"background": true, "command": "touch denied-file"}, ctx)
+    check denied.isError
+    check manager.list().len == 0
+    check not fileExists(work / "denied-file")
+
+    let command = "printf 'started\n'; while [ ! -f ready ]; do sleep 0.05; done; " &
+      "dd if=/dev/zero bs=65536 count=512 2>/dev/null; printf 'finished\n' >&2; exit 7"
+    policy.mode = smYolo
+    let launched = registry.invokeTool("bash", %*{"command": command, "background": true}, ctx)
+    require not launched.isError
+    let id = parseJson(collectText(launched.content))["id"].getInt()
+    let started = getMonoTime() + initDuration(seconds = 10)
+    while "started" notin manager.readTail(id).text and getMonoTime() < started:
+      sleep(10)
+    let live = registry.invokeTool("bash", %*{"action": "log", "id": id}, ctx)
+    check not live.isError
+    check "started" in collectText(live.content)
+    check manager.runningCount() == 1
+    writeFile(work / "ready", "")
+    let finished = getMonoTime() + initDuration(seconds = 10)
+    while manager.runningCount() > 0 and getMonoTime() < finished:
+      sleep(10)
+    let tail = manager.readTail(id)
+    check tail.task.state == stsExited
+    check tail.task.exitCode == 7
+    check tail.text.len == ShellTaskTailBytes
+    check tail.truncated and tail.text.endsWith("finished\n")
+    check getFileSize(tail.task.logPath) > 32 * 1024 * 1024
+    let listed = registry.invokeTool("bash", %*{"action": "list"}, ctx)
+    check parseJson(collectText(listed.content))[0]["exitCode"].getInt() == 7
+    manager.clear()
+    check manager.list().len == 0
+    check not fileExists(tail.task.logPath)
+
+  test "Background shell cancellation and timeout still work after stdout and stderr close":
+    let work = createTempDir("niya-shell-cancel-", "")
+    defer: removeDir(work)
+    let manager = newShellTaskManager()
+    defer: manager.close()
+    let policy = newSecurityPolicy(work, work / "agent", smYolo)
+    let ctx = ToolContext(cwd: work, settings: defaultSettings(), security: policy,
+      abort: newAbortFlag(), shellTasks: manager)
+    let registry = newToolRegistry(["bash"])
+    let command = "exec 1>&- 2>&-; touch pipes-closed; sleep 15"
+    let launched = registry.invokeTool("bash", %*{"command": command, "background": true}, ctx)
+    require not launched.isError
+    let id = parseJson(collectText(launched.content))["id"].getInt()
+    let deadline = getMonoTime() + initDuration(seconds = 5)
+    while not fileExists(work / "pipes-closed") and getMonoTime() < deadline:
+      sleep(10)
+    require fileExists(work / "pipes-closed")
+    let stopped = registry.invokeTool("bash", %*{"action": "stop", "id": id}, ctx)
+    check not stopped.isError
+    let timed = registry.invokeTool("bash", %*{"command": command, "background": true, "timeout": 0.5}, ctx)
+    require not timed.isError
+    let timedId = parseJson(collectText(timed.content))["id"].getInt()
+    let finished = getMonoTime() + initDuration(seconds = 5)
+    while manager.runningCount() > 0 and getMonoTime() < finished:
+      sleep(10)
+    check manager.readTail(id).task.state == stsCancelled
+    check manager.readTail(timedId).task.state == stsTimedOut
+
+    let next = registry.invokeTool("bash", %*{"command": "sleep 15", "background": true}, ctx)
+    require not next.isError
+    let nextId = parseJson(collectText(next.content))["id"].getInt()
+    let logPath = manager.readTail(nextId).task.logPath
+    let closing = getMonoTime()
+    manager.clear()
+    check getMonoTime() - closing < initDuration(seconds = 5)
+    check manager.runningCount() == 0
+    check not fileExists(logPath)
 
   test "Edit rejects invalid batches and explains how to retry an insertion":
     let ws = createTempDir("niya-edit-retry-", "")
@@ -485,6 +568,68 @@ for raw in sys.stdin:
 
       # Remove server config entry
       check removeMcpServerEntry(mcpJsonPath, "demo-srv") == true
+
+  test "Documented pi-web-access MCP entry parses and exposes its four tools":
+    let root = getTempDir() / ("niya_pi_web_access_" & $nowUnixMs())
+    let agentDir = root / "agent"
+    let ws = root / "ws"
+    createDir(agentDir)
+    createDir(ws)
+    defer: removeDir(root)
+    let mcpJsonPath = agentDir / "mcp.json"
+    # Keep this block in sync with docs/research/agent-integrations.md.
+    writeFile(mcpJsonPath, """{
+  "mcpServers": {
+    "pi-web-access": {
+      "command": "npx",
+      "args": ["-y", "pi-web-access"],
+      "exposure": "direct",
+      "timeout": 120,
+      "description": "Web search, page fetch, and source checks via pi-web-access"
+    }
+  }
+}""")
+    let documentedCfg = loadConfigBundle(ws, agentDir)
+    let documented = loadMcpConfigs(documentedCfg)
+    check documented.diagnostics.len == 0
+    require documented.servers.hasKey("pi-web-access")
+    let documentedServer = documented.servers["pi-web-access"]
+    check documentedServer.command == "npx"
+    check documentedServer.args == @["-y", "pi-web-access"]
+    check documentedServer.transportKind == mtkStdio
+    check documentedServer.exposure == teDirect
+    check documentedServer.timeoutSec == 120
+
+    let pythonExe = findExe("python3")
+    if pythonExe.len == 0:
+      echo "  (Skipping fake pi-web-access MCP connection: python3 not on PATH)"
+    else:
+      let fixture = getCurrentDir() / "tests" / "fake_pi_web_access_mcp.py"
+      require fileExists(fixture)
+      writeFile(mcpJsonPath, (%*{"mcpServers": {"pi-web-access": {
+        "command": pythonExe,
+        "args": @["-u", fixture],
+        "cwd": ws,
+        "exposure": "direct",
+        "timeout": 10
+      }}}).pretty())
+      let cfg = loadConfigBundle(ws, agentDir)
+      let toolReg = newToolRegistry(cfg.settings.defaultTools)
+      let mgr = newMcpManager(cfg, toolReg, connectNow = true)
+      defer: mgr.closeAll()
+      checkpoint mgr.diagnostics.join("\n")
+      require mgr.diagnostics.len == 0
+      require mgr.servers.hasKey("pi-web-access")
+      check mgr.servers["pi-web-access"].state == mcsConnected
+      for toolName in ["web_search", "fetch_content", "get_search_content", "source_check"]:
+        check ("mcp__pi_web_access__" & toolName) in toolReg.activeNames
+      check "tool_search" notin toolReg.activeNames
+      let ctx = ToolContext(cwd: ws, settings: cfg.settings,
+        security: newSecurityPolicy(ws, agentDir), abort: newAbortFlag())
+      let fetchOut = toolReg.invokeTool("mcp__pi_web_access__fetch_content",
+        %*{"url": "https://example.com"}, ctx)
+      check not fetchOut.isError
+      check "fake fetch_content ok: https://example.com" in collectText(fetchOut.content)
 
   test "Streamable HTTP SSE JSON-RPC parser and clipboard code-block extraction":
     let ssePayload = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n\n"

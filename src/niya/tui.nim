@@ -4,7 +4,7 @@ import std/[algorithm, atomics, base64, json, monotimes, options, os, osproc, se
 when not defined(windows):
   from std/posix import STDOUT_FILENO, SIGTERM, SIGHUP, write, exitnow, signal
 from std/unicode import toLower
-import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, event_json, terminal_io, keybindings, editor, markdown, viewport, utf8, release_info, herdr, program_status, workspace_diff, subagents, subagent_profiles, rewind, taint, goal, session_ops, turn_runner, jsonschema]
+import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, event_json, terminal_io, keybindings, editor, markdown, viewport, utf8, release_info, herdr, program_status, workspace_diff, subagents, subagent_profiles, rewind, taint, goal, session_ops, turn_runner, jsonschema, shell_tasks]
 
 type
   DraftImage = object
@@ -28,13 +28,20 @@ type
     contextPct: int
     activeTailLines*: seq[string]
     queuedShellCommands: seq[string]
+    shellTasksOpen, shellTaskLogOpen: bool
+    shellTaskIndex, drawnShellTaskCount: int
+    shellTaskNotice: string
+    nextShellTaskPaint: MonoTime
     draftImages: seq[DraftImage]
     attachmentIndex: int
     mouseSelection: Option[ScreenSelection]
     drawnFrame: seq[string]
     drawnCaret: EditorCaret
     drawnSize: tuple[cols: int, rows: int]
-    drawnHistory: tuple[rows, endLine: int]
+    drawnHistory: HistoryView
+    selectingHistory, dragging: bool
+    dragPoint: ScreenPoint
+    nextDragScroll: MonoTime
     paintPending: bool
     nextPaint: MonoTime
     pendingKey: Option[KeyEvent]
@@ -145,7 +152,8 @@ proc buildSlashCommandDefs*(rt: AgentRuntime): seq[SlashCommandDef] =
     SlashCommandDef(name: "tree", description: "Navigate session tree and switch branches", source: "builtin"),
     SlashCommandDef(name: "rewind", argumentHint: "[entryId]", description: "Rewind conversation and tracked files", source: "builtin"),
     SlashCommandDef(name: "goal", argumentHint: "[condition|cancel|pause|resume]", description: "Arm a verified completion goal", source: "builtin"),
-    SlashCommandDef(name: "agents", argumentHint: "[list|send <id> <task>|stop <id>|report <id>]", description: "List, send to, stop, or inspect subagents", source: "builtin"),
+    SlashCommandDef(name: "tasks", argumentHint: "[run <command>|list|log <id>|stop <id>]", description: "Run and inspect background shell tasks", source: "builtin"),
+    SlashCommandDef(name: "agents", argumentHint: "[list|send <id> <task>|steer <id> <task>|answer <id> <text>|stop <id>|report <id>]", description: "List, message, steer, answer, stop, or inspect subagents", source: "builtin"),
     SlashCommandDef(name: "fork", argumentHint: "[entryId]", description: "Fork conversation into a new session", source: "builtin"),
     SlashCommandDef(name: "export", argumentHint: "[path.html|path.md|path.jsonl]", description: "Export active session transcript", source: "builtin"),
     SlashCommandDef(name: "compact", description: "Summarize older turns to free context tokens", source: "builtin"),
@@ -231,7 +239,8 @@ proc buildEditorStatus*(rt: AgentRuntime, gitBranch: string, workingStatus = "",
     costUsd: u.costTotal,
     isSubscription: isSub,
     workingStatus: workingStatus,
-    queuedMessages: queued
+    queuedMessages: queued,
+    runningShellTasks: rt.shellTasks.runningCount()
   )
 
 # Persistent Docked Viewport Manager (keeps input box + status footer anchored at bottom at all times)
@@ -448,6 +457,82 @@ proc draftAttachmentRows(vp: DockViewport, width, rows: int): seq[string] =
       if rows - shown >= preview.len:
         result.add(preview)
 
+proc shellTaskRow(task: ShellTaskInfo): string =
+  "#" & $task.id & "  " & task.stateLabel() & "   " & oneLine(task.command)
+
+proc shellTaskLogLines(tail: ShellTaskLog): seq[string] =
+  if tail.error.len > 0:
+    return @[styleError(oneLine(tail.error))]
+  if tail.task.error.len > 0:
+    result.add(styleError(oneLine(tail.task.error)))
+  if tail.text.len == 0:
+    result.add(styleMuted("(no output yet)"))
+  else:
+    result.add(stripAnsi(tail.text).strip(leading = false, chars = {'\n'}).split('\n'))
+
+proc renderShellTasks(vp: DockViewport, width, rows: int): seq[string] =
+  let manager = vp.rt.shellTasks
+  let tasks = manager.list()
+  let viewingLog = vp.shellTaskLogOpen and tasks.len > 0
+  let footer = if viewingLog: "Esc back · X stop · P copy log path"
+               else: "↑/↓ select · Enter output · X stop · Esc close"
+  result = @[styleBold("  Shell tasks")]
+  let bodyRows = max(0, rows - 2 - ord(vp.shellTaskNotice.len > 0))
+  if tasks.len == 0:
+    if bodyRows > 0: result.add(styleMuted("  /tasks run <command> starts a background task"))
+  else:
+    let index = min(vp.shellTaskIndex, tasks.high)
+    if viewingLog:
+      let task = tasks[index]
+      let tail = manager.readTail(task.id)
+      if bodyRows > 0:
+        result.add("  " & shellTaskRow(task))
+      if bodyRows > 1:
+        result.add(styleMuted("  " & tail.task.logPath))
+      let lines = shellTaskLogLines(tail)
+      let shown = max(0, bodyRows - 2)
+      for i in max(0, lines.len - shown) ..< lines.len:
+        result.add("  " & lines[i])
+    else:
+      let start = max(0, index - bodyRows + 1)
+      for i in start ..< min(tasks.len, start + bodyRows):
+        let line = "  " & shellTaskRow(tasks[i])
+        result.add(if i == index: selectedRow(line, width) else: line)
+  if vp.shellTaskNotice.len > 0 and result.len < rows - 1:
+    result.add(styleMuted("  " & vp.shellTaskNotice))
+  if result.len < rows:
+    result.setLen(rows)
+    result[^1] = styleHint("  " & footer)
+  for line in result.mitems:
+    line = fitScreenRow(line, width)
+
+proc handleShellTaskKey(vp: DockViewport, ev: KeyEvent) =
+  let tasks = vp.rt.shellTasks.list()
+  vp.shellTaskNotice = ""
+  case ev.kind
+  of kkEscape, kkCtrlC:
+    if vp.shellTaskLogOpen: vp.shellTaskLogOpen = false
+    else: vp.shellTasksOpen = false
+  of kkUp, kkDown, kkScrollUp, kkScrollDown:
+    if not vp.shellTaskLogOpen and tasks.len > 0:
+      let step = if ev.kind in {kkUp, kkScrollUp}: -1 else: 1
+      vp.shellTaskIndex = clamp(vp.shellTaskIndex + step, 0, tasks.high)
+  of kkEnter:
+    if tasks.len > 0: vp.shellTaskLogOpen = true
+  of kkChar:
+    if tasks.len == 0: return
+    let task = tasks[min(vp.shellTaskIndex, tasks.high)]
+    case ev.text.toLowerAscii()
+    of "x":
+      let error = vp.rt.shellTasks.stop(task.id)
+      vp.shellTaskNotice = if error.len > 0: error else: "Stop requested for #" & $task.id
+    of "p":
+      if vp.shellTaskLogOpen:
+        let copied = copyToClipboard(task.logPath)
+        vp.shellTaskNotice = if copied.ok: "Log path copied" else: "Could not copy the log path"
+    else: discard
+  else: discard
+
 proc paintScreen(vp: DockViewport) =
   ## Compose and paint one full frame: scrollable transcript above, input box + status line pinned to the bottom.
   if vp.isNil or not vp.isDockedActive():
@@ -458,18 +543,36 @@ proc paintScreen(vp: DockViewport) =
     vp.drawnFrame.setLen(0)
     vp.mouseSelection = none(ScreenSelection)
   let rt = vp.rt
-  let snap = rt.statusSnapshot()
-  vp.contextPct = snap.contextPct
   let tick = vp.workingTick()
-  var status = buildEditorStatus(rt, vp.gitBranch, vp.formatWorkingStatus(tick, min(cols - 1, 300) - 2),
-    snap.contextPct)
-  status.attachmentRows = vp.draftAttachmentRows(min(cols - 1, 300), min(7, rows div 3))
-  status.queuedMessages.add(vp.queuedShellCommands)
+  var frame: seq[string]
   var caret: EditorCaret
-  var frame = vp.transcript.composeScreen(vp.ed, status, cols, rows, addr caret)
+  var history: HistoryView
+  if vp.shellTasksOpen:
+    caret = (max(0, rows - 1), 0)
+    frame = vp.renderShellTasks(max(1, cols - 1), rows)
+    vp.drawnShellTaskCount = rt.shellTasks.runningCount()
+    vp.nextShellTaskPaint = getMonoTime() + initDuration(milliseconds = 150)
+  else:
+    let snap = rt.statusSnapshot()
+    vp.contextPct = snap.contextPct
+    var status = buildEditorStatus(rt, vp.gitBranch, vp.formatWorkingStatus(tick, min(cols - 1, 300) - 2),
+      snap.contextPct)
+    vp.drawnShellTaskCount = status.runningShellTasks
+    status.attachmentRows = vp.draftAttachmentRows(min(cols - 1, 300), min(7, rows div 3))
+    status.queuedMessages.add(vp.queuedShellCommands)
+    frame = vp.transcript.composeScreen(vp.ed, status, cols, rows, addr caret)
+    history = vp.transcript.historyView()
   if vp.mouseSelection.isSome:
-    frame.highlightSelection(vp.mouseSelection.get)
-  let history = vp.transcript.historyView()
+    if vp.selectingHistory:
+      if history.pastBodyRow <= history.firstBodyRow:
+        vp.mouseSelection = none(ScreenSelection)
+      else:
+        if vp.dragging:
+          vp.mouseSelection.get.head = history.historyPoint(vp.dragPoint)
+        frame.highlightSelection(vp.mouseSelection.get, history.lineOffset,
+          history.firstBodyRow, history.pastBodyRow)
+    else:
+      frame.highlightSelection(vp.mouseSelection.get)
   let scrollRows = if history.rows == vp.drawnHistory.rows:
     history.endLine - vp.drawnHistory.endLine else: 0
   var output = ""
@@ -491,6 +594,10 @@ proc paintScreen(vp: DockViewport) =
   vp.drawnWorkingTick = tick
 
 proc flushPaint(vp: DockViewport, immediate = false) =
+  if vp.mouseSelection.isSome and vp.selectingHistory and vp.dragging and getMonoTime() >= vp.nextDragScroll:
+    if vp.transcript.scrollForDrag(vp.drawnHistory, vp.dragPoint.row):
+      vp.paintPending = true
+    vp.nextDragScroll = getMonoTime() + initDuration(milliseconds = 60)
   if vp.isDockedActive() and vp.paintPending and (immediate or getMonoTime() >= vp.nextPaint):
     vp.paintPending = false
     vp.paintScreen()
@@ -513,7 +620,9 @@ proc redrawDock*(vp: DockViewport, commitLinesFirst: openArray[string] = []) =
 
 proc refreshWorkingPaint(vp: DockViewport) =
   if terminalSize() != vp.drawnSize or
-      (vp.workingPhase.len > 0 and vp.workingTick() != vp.drawnWorkingTick):
+      (vp.workingPhase.len > 0 and vp.workingTick() != vp.drawnWorkingTick) or
+      vp.rt.shellTasks.runningCount() != vp.drawnShellTaskCount or
+      (vp.shellTasksOpen and getMonoTime() >= vp.nextShellTaskPaint):
     vp.redrawDock()
   vp.flushPaint()
 
@@ -664,18 +773,28 @@ proc handleDockKey(vp: DockViewport, ev: KeyEvent,
                                 clamp(ev.mouse.col, 0, vp.drawnSize.cols - 1))
       case ev.kind
       of kkMousePress:
-        vp.mouseSelection = some(ScreenSelection(anchor: point, head: point))
+        let view = vp.drawnHistory
+        vp.selectingHistory = point.row in view.firstBodyRow ..< view.pastBodyRow
+        vp.dragging = false
+        let anchor = if vp.selectingHistory: view.historyPoint(point) else: point
+        vp.mouseSelection = some(ScreenSelection(anchor: anchor, head: anchor))
       of kkMouseDrag, kkMouseRelease:
         if vp.mouseSelection.isSome:
           var selection = vp.mouseSelection.get
           let moved = selection.anchor != selection.head
-          selection.head = point
+          vp.dragPoint = point
+          selection.head = if vp.selectingHistory: vp.drawnHistory.historyPoint(point) else: point
           if ev.kind == kkMouseDrag:
+            vp.dragging = true
             vp.mouseSelection = some(selection)
           else:
             vp.mouseSelection = none(ScreenSelection)
             if moved or selection.anchor != selection.head:
-              discard copyToClipboard(vp.drawnFrame.selectedText(selection, vp.drawnCaret))
+              let text = if vp.selectingHistory:
+                vp.transcript.selectedHistoryText(selection, vp.drawnSize.cols - 1, vp.drawnHistory, vp.drawnFrame)
+              else:
+                vp.drawnFrame.selectedText(selection, vp.drawnCaret)
+              discard copyToClipboard(text)
       else: discard
     return none(EditorOutcome)
   if vp.applyScrollKey(ev):
@@ -1751,6 +1870,7 @@ const helpSections: seq[HelpSection] = @[
     ("/plan [task|approve|off]", "Read-only plan mode. Approve before it runs"),
     ("/review [base-ref]", "Read-only review of the workspace diff"),
     ("/goal · /agents", "Run a verified goal or manage subagents"),
+    ("/tasks [run <command>]", "Start, view, or stop background shell tasks"),
     ("/diff", "Show staged, unstaged, and untracked changes"),
     ("/copy [last|code|diff|N]", "Copy a reply, code block, or edit diff"),
     ("/paste [clear]", "Attach a clipboard PNG (Ctrl+V) or clear draft images"),
@@ -1989,10 +2109,14 @@ proc renderStatusPanel*(rt: AgentRuntime, vp: DockViewport = nil, cols = 80): se
         let agents = parseJson(collectText(reply.content)){"agents"}
         if not agents.isNil and agents.kind == JArray and agents.len > 0:
           var running = 0
+          var pendingQuestions = 0
           for a in agents.items:
             if a{"status"}.getStr("") == "running":
               inc running
+            pendingQuestions += a{"pendingQuestions"}.getInt(0)
           memParts.add($running & "/" & $agents.len & " subagents active")
+          if pendingQuestions > 0:
+            memParts.add($pendingQuestions & " subagent question(s)")
     except CatchableError:
       discard
 
@@ -2160,6 +2284,7 @@ proc reloadRuntimeResources(rt: AgentRuntime, vp: DockViewport) =
   let extraTools = if rt.subagentsEnabled: subagentTools(rt.subagentProfiles) else: @[]
   let (newToolReg, newMcp) = configureRuntimeTools(newCfg, rt.toolOverrides, rt.noTools, rt.noMcp, rt.security, extraTools)
   let (newSkills, newTpls, resourceDiags) = discoverRuntimeResources(newCfg, rt.configOverrides)
+  if not rt.shellTasks.isNil: newToolReg.enableShellTaskParameters()
   rt.toolRegistry = newToolReg
   rt.mcpManager = newMcp
   rt.skills = newSkills
@@ -2174,6 +2299,124 @@ proc reloadRuntimeResources(rt: AgentRuntime, vp: DockViewport) =
   for d in newCfg.diagnostics & resourceDiags & newMcp.diagnostics & discoveredProfiles.diagnostics:
     lines.add("    " & styleWarning("! " & d))
   vp.printAboveDock(lines)
+
+proc handleAgentsCommand*(rt: AgentRuntime, vp: DockViewport, arg: string): bool =
+  ## Handle `/agents` while idle or from an active turn's input loop.
+  if rt.subagentManager.isNil:
+    vp.printAboveDock("  " & styleMuted("No subagents have been started in this session."))
+    return true
+  let parts = arg.strip().splitWhitespace()
+  let action = if parts.len > 0: parts[0].toLowerAscii() else: "list"
+  case action
+  of "list":
+    let reply = rt.subagentManager.manage("list_agents", newJObject(), newAbortFlag())
+    if reply.isError:
+      vp.printAboveDock("  " & styleError(collectText(reply.content)))
+      return true
+    try:
+      let agents = parseJson(collectText(reply.content)){"agents"}
+      if agents.isNil or agents.kind != JArray or agents.len == 0:
+        vp.printAboveDock("  " & styleMuted("No subagents in this session."))
+        return true
+      vp.printAboveDock("  " & styleBold("Subagents"))
+      for job in agents.items:
+        let id = job{"id"}.getStr()
+        let profile = job{"profile"}.getStr()
+        let status = job{"status"}.getStr()
+        let background = if job{"background"}.getBool(false): " · background" else: ""
+        let tokens = job{"usage", "totalTokens"}.getInt()
+        let branch = job{"worktree", "branch"}.getStr()
+        let pending = job{"pendingQuestions"}.getInt(0)
+        let steers = job{"steersApplied"}.getInt(0)
+        var line = id & (if profile.len > 0: " · " & profile else: "") &
+          " · " & status & background
+        if pending > 0: line.add(" · ?" & $pending)
+        if steers > 0: line.add(" · steer×" & $steers)
+        if tokens > 0: line.add(" · " & $tokens & " tok")
+        if branch.len > 0: line.add(" · " & branch)
+        vp.printAboveDock("  " & line)
+        if pending > 0:
+          let detail = rt.subagentManager.manage("get_agent", %*{"id": id}, newAbortFlag())
+          if not detail.isError:
+            try:
+              let questions = parseJson(collectText(detail.content)){"questions"}
+              if questions != nil and questions.kind == JArray and questions.len > 0:
+                let question = questions[questions.len - 1]{"question"}.getStr()
+                if question.len > 0:
+                  vp.printAboveDock("    " & styleMuted("? " &
+                    truncateVisible(oneLine(question), min(80, max(16, vp.drawnSize.cols div 2)))))
+            except CatchableError:
+              discard
+    except CatchableError as e:
+      vp.printAboveDock("  " & styleError(e.msg))
+  of "send":
+    if parts.len < 3:
+      vp.printAboveDock("  " & styleBrand("Usage: /agents send <id> <task>"))
+    else:
+      let reply = rt.subagentManager.sendFollowup(parts[1], parts[2 .. ^1].join(" "))
+      if reply.isError:
+        vp.printAboveDock("  " & styleError(collectText(reply.content)))
+      else:
+        vp.printAboveDock("  " & styleSuccess("✓ Follow-up queued for `" & parts[1] & "`."))
+  of "steer":
+    if parts.len < 3:
+      vp.printAboveDock("  " & styleBrand("Usage: /agents steer <id> <task>"))
+    else:
+      let reply = rt.subagentManager.manage("send_agent",
+        %*{"to": parts[1], "task": parts[2 .. ^1].join(" "), "mode": "steer"},
+        newAbortFlag())
+      if reply.isError:
+        vp.printAboveDock("  " & styleError(collectText(reply.content)))
+      else:
+        vp.printAboveDock("  " & styleSuccess("✓ Steering delivered to `" & parts[1] & "`."))
+  of "answer":
+    if parts.len < 3:
+      vp.printAboveDock("  " & styleBrand("Usage: /agents answer <id> <text>"))
+    else:
+      let reply = rt.subagentManager.manage("answer_agent",
+        %*{"to": parts[1], "text": parts[2 .. ^1].join(" ")}, newAbortFlag())
+      if reply.isError:
+        vp.printAboveDock("  " & styleError(collectText(reply.content)))
+      else:
+        vp.printAboveDock("  " & styleSuccess("✓ Answer sent to `" & parts[1] & "`."))
+  of "stop", "cancel":
+    if parts.len < 2:
+      vp.printAboveDock("  " & styleBrand("Usage: /agents stop <id>"))
+    else:
+      let reply = rt.subagentManager.manage("cancel_agent", %*{"id": parts[1]}, newAbortFlag())
+      vp.printAboveDock("  " & (if reply.isError: styleError(collectText(reply.content))
+                               else: styleSuccess("✓ `" & parts[1] & "` cancelled.")))
+  of "report", "log":
+    if parts.len < 2:
+      vp.printAboveDock("  " & styleBrand("Usage: /agents report <id>"))
+    else:
+      let reply = rt.subagentManager.manage("get_agent", %*{"id": parts[1]}, newAbortFlag())
+      if reply.isError:
+        vp.printAboveDock("  " & styleError(collectText(reply.content)))
+      else:
+        try:
+          let job = parseJson(collectText(reply.content))
+          let questions = job{"questions"}
+          if questions != nil and questions.kind == JArray:
+            for item in questions.items:
+              vp.printAboveDock("  " & styleBold("Question " & $item{"id"}.getInt()) &
+                " " & oneLine(item{"question"}.getStr()))
+          let output = job{"output"}.getStr()
+          let error = job{"error"}.getStr()
+          if output.len > 0:
+            for line in output.splitLines():
+              vp.printAboveDock("  " & line)
+          if error.len > 0:
+            vp.printAboveDock("  " & styleError(error))
+          if output.len == 0 and error.len == 0 and
+              (questions.isNil or questions.kind != JArray or questions.len == 0):
+            vp.printAboveDock("  " & styleMuted("No report yet."))
+        except CatchableError as e:
+          vp.printAboveDock("  " & styleError(e.msg))
+  else:
+    vp.printAboveDock("  " & styleBrand(
+      "Usage: /agents [list|send <id> <task>|steer <id> <task>|answer <id> <text>|stop <id>|report <id>]"))
+  true
 
 proc runAgentTurnDocked(vp: DockViewport, prompt: string, explicitFiles: openArray[string] = [],
                         extraImages: openArray[ContentBlock] = []): ProgramStatus =
@@ -2265,9 +2508,13 @@ proc runAgentTurnDocked(vp: DockViewport, prompt: string, explicitFiles: openArr
         let outOpt = vp.handleDockKey(inputKey, inputPermission)
         if outOpt.isSome and outOpt.get.kind == eokSubmit:
           let text = outOpt.get.text
-          if shellPrefixLen(text) > 0:
+          let trimmed = text.strip()
+          if trimmed.startsWith("/agents"):
+            discard handleAgentsCommand(rt, vp,
+              (if trimmed.len > 7: trimmed[7 .. ^1] else: ""))
+          elif shellPrefixLen(text) > 0:
             vp.queuedShellCommands.add(text)
-          elif text.strip().len > 0 or vp.draftImages.len > 0:
+          elif trimmed.len > 0 or vp.draftImages.len > 0:
             let queued = QueuedPrompt(text: text, images: vp.takeDraftImages())
             if followUp: rt.enqueueFollowUp(queued)
             else: rt.enqueueSteering(queued)
@@ -2334,6 +2581,11 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
                          noAltScreen = false): int =
   ## Run the interactive editor in a fixed viewport or the terminal's regular scrollback.
   installCtrlCHandler()
+  rt.shellTasks = newShellTaskManager()
+  rt.toolRegistry.enableShellTaskParameters()
+  defer:
+    rt.shellTasks.close()
+    rt.shellTasks = nil
   let reporter = newHerdrReporter()
   let programStatus = newProgramStatusReporter()
   let ask = rt.askQuestion
@@ -2594,6 +2846,12 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
     if vp.fullScreen: enterRawTerminalMode()
     vp.resumeDock()
 
+  proc shellTaskPermission(action: PermissionAction, target, reason: string): PermissionDecision =
+    suspendEditor()
+    defer: resumeEditor()
+    if rt.security.prompt.isNil: interactiveSecurityPrompt(action, target, reason)
+    else: rt.security.prompt(action, target, reason)
+
   proc readDockedInput(): EditorOutcome =
     while true:
       if sigintExitRequested.load(moAcquire):
@@ -2605,10 +2863,13 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
       if event.isNone:
         if sigintExitRequested.load(moAcquire):
           return EditorOutcome(kind: eokEof)
-        if terminalSize() != vp.drawnSize:
-          vp.redrawDock()
+        vp.refreshWorkingPaint()
         continue
       let ev = event.get
+      if vp.shellTasksOpen and ev.kind != kkEof:
+        vp.handleShellTaskKey(ev)
+        vp.redrawDock()
+        continue
       if ev.kind == kkCtrlG and not ed.searchingHistory():
         suspendEditor()
         if vp.fullScreen: exitFullScreen()
@@ -3288,77 +3549,60 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
             if vp.fullScreen:
               vp.beginUserTurn("⚑ " & goalAction, cols)
             runTurn(goalKickoffPrompt(goalAction))
-      of "/agents":
-        if rt.subagentManager.isNil:
-          vp.printAboveDock("  " & styleMuted("No subagents have been started in this session."))
-          continue
-        let parts = arg.strip().splitWhitespace()
-        let action = if parts.len > 0: parts[0].toLowerAscii() else: "list"
+      of "/tasks":
+        let args = arg.splitWhitespace(maxsplit = 1)
+        let action = if args.len == 0: "" else: args[0].toLowerAscii()
+        let value = if args.len > 1: args[1].strip() else: ""
         case action
-        of "list":
-          let reply = rt.subagentManager.manage("list_agents", newJObject(), newAbortFlag())
-          if reply.isError:
-            vp.printAboveDock("  " & styleError(collectText(reply.content)))
+        of "", "list":
+          if action.len == 0 and vp.fullScreen:
+            vp.shellTasksOpen = true
+            vp.shellTaskLogOpen = false
+            vp.shellTaskIndex = 0
+            vp.shellTaskNotice = ""
+            vp.mouseSelection = none(ScreenSelection)
+            vp.redrawDock()
+          else:
+            let tasks = rt.shellTasks.list()
+            if tasks.len == 0:
+              vp.printAboveDock("  No shell tasks in this session.")
+            for task in tasks:
+              vp.printAboveDock("  " & shellTaskRow(task))
+        of "run":
+          if value.len == 0:
+            vp.printAboveDock("  Usage: /tasks run <command>")
+          elif rt.planMode:
+            vp.printAboveDock("  " & styleError("Background shell commands are disabled in Plan Mode."))
           else:
             try:
-              let agents = parseJson(collectText(reply.content)){"agents"}
-              if agents.isNil or agents.kind != JArray or agents.len == 0:
-                vp.printAboveDock("  " & styleMuted("No subagents in this session."))
-              else:
-                vp.printAboveDock("  " & styleBold("Subagents"))
-                for job in agents.items:
-                  let id = job{"id"}.getStr()
-                  let profile = job{"profile"}.getStr()
-                  let status = job{"status"}.getStr()
-                  let background = if job{"background"}.getBool(false): " · background" else: ""
-                  let tokens = job{"usage", "totalTokens"}.getInt()
-                  let branch = job{"worktree", "branch"}.getStr()
-                  var line = id & (if profile.len > 0: " · " & profile else: "") &
-                    " · " & status & background
-                  if tokens > 0: line.add(" · " & $tokens & " tok")
-                  if branch.len > 0: line.add(" · " & branch)
-                  vp.printAboveDock("  " & line)
+              let id = rt.shellTasks.startUserShellTask(value, rt.cfg.cwd, rt.cfg.settings,
+                rt.security, shellTaskPermission)
+              vp.printAboveDock("  Started shell task #" & $id & " · /tasks")
             except CatchableError as e:
-              vp.printAboveDock("  " & styleError(e.msg))
-        of "send":
-          if parts.len < 3:
-            vp.printAboveDock("  " & styleBrand("Usage: /agents send <id> <task>"))
+              vp.printAboveDock("  " & styleError(oneLine(e.msg)))
+        of "log", "stop":
+          let id = try: parseInt(value)
+                   except ValueError: 0
+          if id <= 0:
+            vp.printAboveDock("  Usage: /tasks " & action & " <id>")
+          elif action == "stop":
+            let error = rt.shellTasks.stop(id)
+            vp.printAboveDock("  " & (if error.len > 0: styleError(error) else: "Stop requested for #" & $id))
           else:
-            let reply = rt.subagentManager.sendFollowup(parts[1], parts[2 .. ^1].join(" "))
-            if reply.isError:
-              vp.printAboveDock("  " & styleError(collectText(reply.content)))
-            else:
-              vp.printAboveDock("  " & styleSuccess("✓ Follow-up queued for `" & parts[1] & "`."))
-        of "stop", "cancel":
-          if parts.len < 2:
-            vp.printAboveDock("  " & styleBrand("Usage: /agents stop <id>"))
-          else:
-            let reply = rt.subagentManager.manage("cancel_agent", %*{"id": parts[1]}, newAbortFlag())
-            vp.printAboveDock("  " & (if reply.isError: styleError(collectText(reply.content))
-                                     else: styleSuccess("✓ `" & parts[1] & "` cancelled.")))
-        of "report", "log":
-          if parts.len < 2:
-            vp.printAboveDock("  " & styleBrand("Usage: /agents report <id>"))
-          else:
-            let reply = rt.subagentManager.manage("get_agent", %*{"id": parts[1]}, newAbortFlag())
-            if reply.isError:
-              vp.printAboveDock("  " & styleError(collectText(reply.content)))
-            else:
-              try:
-                let job = parseJson(collectText(reply.content))
-                let output = job{"output"}.getStr()
-                let error = job{"error"}.getStr()
-                if output.len > 0:
-                  for line in output.splitLines():
-                    vp.printAboveDock("  " & line)
-                if error.len > 0:
-                  vp.printAboveDock("  " & styleError(error))
-                if output.len == 0 and error.len == 0:
-                  vp.printAboveDock("  " & styleMuted("No report yet."))
-              except CatchableError as e:
-                vp.printAboveDock("  " & styleError(e.msg))
+            let tail = rt.shellTasks.readTail(id)
+            if tail.error.len == 0:
+              vp.printAboveDock("  " & shellTaskRow(tail.task))
+              vp.printAboveDock(wrapAnsiText(oneLine(tail.task.logPath), cols - 1,
+                firstIndent = "  Log file ", contIndent = "    "))
+              if tail.truncated: vp.printAboveDock("  Showing the last " & $ShellTaskTailBytes & " bytes.")
+            var lines = shellTaskLogLines(tail)
+            for line in lines.mitems:
+              line = "  " & fitScreenRow(line, max(1, cols - 3))
+            vp.printAboveDock(lines)
         else:
-          vp.printAboveDock("  " & styleBrand("Usage: /agents [list|send <id> <task>|stop <id>|report <id>]"))
+          vp.printAboveDock("  Usage: /tasks [run <command>|list|log <id>|stop <id>]")
+      of "/agents":
+        discard handleAgentsCommand(rt, vp, arg)
       of "/fork":
         var targetId = arg.strip()
         if targetId.len == 0:

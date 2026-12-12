@@ -6,7 +6,7 @@ import ./[types, config, skills]
 const
   SubagentHardMaxTurns* = 50
   SubagentDefaultMaxTurns* = 8
-  SubagentControlTools* = ["spawn_agent", "send_agent", "list_agents", "wait_agent", "cancel_agent"]
+  SubagentControlTools* = ["spawn_agent", "send_agent", "list_agents", "wait_agent", "cancel_agent", "answer_agent"]
   SubagentBuiltinTools* = ["read", "write", "edit", "bash", "powershell", "grep", "find", "ls"]
 
 type
@@ -79,6 +79,28 @@ proc parseIsolation*(raw: string): Option[SubagentIsolation] =
   of "", "none": some(siNone)
   of "worktree": some(siWorktree)
   else: none(SubagentIsolation)
+
+proc resolveSpawnContext*(profile: AgentProfile, raw: string):
+    tuple[value: SubagentContext, error: string] =
+  ## An omitted/empty tool argument keeps the profile default; explicit values
+  ## override it, and malformed values are reported instead of silently ignored.
+  let trimmed = raw.strip()
+  if trimmed.len == 0:
+    return (profile.context, "")
+  let parsed = parseContextMode(trimmed)
+  if parsed.isNone:
+    return (profile.context, "Invalid context '" & trimmed & "'. Use fresh or fork.")
+  (parsed.get, "")
+
+proc resolveSpawnIsolation*(profile: AgentProfile, raw: string):
+    tuple[value: SubagentIsolation, error: string] =
+  let trimmed = raw.strip()
+  if trimmed.len == 0:
+    return (profile.isolation, "")
+  let parsed = parseIsolation(trimmed)
+  if parsed.isNone:
+    return (profile.isolation, "Invalid isolation '" & trimmed & "'. Use none or worktree.")
+  (parsed.get, "")
 
 proc field(fields: Table[string, string], keys: openArray[string]): string =
   for key in keys:
@@ -236,12 +258,56 @@ proc exploreProfile(): AgentProfile =
     source: "builtin"
   )
 
+proc scoutProfile(): AgentProfile =
+  AgentProfile(
+    name: "scout",
+    description: "Read-only codebase reconnaissance and targeted searches.",
+    body: "You are a read-only scout. Locate the relevant files, symbols, and call paths, then report concise findings with file references. Never edit files. If a decision blocks you, use ask_parent.",
+    tools: @["read", "grep", "find", "ls"],
+    mode: pmReadOnly,
+    maxTurns: SubagentDefaultMaxTurns,
+    context: scFresh,
+    isolation: siNone,
+    network: false,
+    source: "builtin"
+  )
+
+proc reviewerProfile(): AgentProfile =
+  AgentProfile(
+    name: "reviewer",
+    description: "Read-only correctness review of a diff or change.",
+    body: "You are a read-only reviewer. Inspect the supplied diff and surrounding code, look for correctness bugs, and quote the lines you rely on. Do not edit files. If a decision blocks you, use ask_parent.",
+    tools: @["read", "grep", "find", "ls"],
+    mode: pmReadOnly,
+    maxTurns: SubagentDefaultMaxTurns,
+    context: scFresh,
+    isolation: siNone,
+    network: false,
+    source: "builtin"
+  )
+
+proc workerProfile(): AgentProfile =
+  AgentProfile(
+    name: "worker",
+    description: "General-purpose implementation worker with the parent's tools.",
+    body: "Implement the assigned change end to end. Run focused checks when available, keep edits scoped, and report changed files, verification, and anything you could not verify. If a decision blocks you, use ask_parent.",
+    mode: pmInherit,
+    maxTurns: SubagentDefaultMaxTurns,
+    context: scFresh,
+    isolation: siNone,
+    network: true,
+    source: "builtin"
+  )
+
 proc discoverSubagentProfiles*(agentDir, cwd: string, projectTrusted: bool):
     tuple[profiles: seq[AgentProfile], diagnostics: seq[string]] =
   ## Built-ins, then user profiles, then trusted project profiles (later wins).
   var found = initOrderedTable[string, AgentProfile]()
   found["general"] = generalProfile()
   found["explore"] = exploreProfile()
+  found["scout"] = scoutProfile()
+  found["reviewer"] = reviewerProfile()
+  found["worker"] = workerProfile()
   var diagnostics: seq[string] = @[]
   if agentDir.len > 0:
     scanProfileDir(agentDir / "agents", "user", found, diagnostics)

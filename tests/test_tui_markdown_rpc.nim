@@ -115,12 +115,24 @@ suite "TUI Layout, Multi-line Input Editor, and Terminal Markdown Renderer":
     check subOpt.isSome
     check subOpt.get.kind == eokSubmit
     check "你好世界 @src/main.nim \nlineA\nlineB\nlineC\nlineD\nlineE" == subOpt.get.text
+    check subOpt.get.displayText == subOpt.get.text
     check fileExists(histFile)
 
     # Reload history in a fresh editor and navigate Up
     let ed2 = newInputEditor(workspaceRoot = ws, historyFile = histFile, commands = cmds)
     discard ed2.handleKeyEvent(KeyEvent(kind: kkUp))
     check "lineE" in ed2.currentText()
+
+  test "Submitting a folded multiline paste echoes the original prompt rows":
+    let ed = newInputEditor()
+    ed.setText("说明：")
+    discard ed.handleKeyEvent(KeyEvent(kind: kkPaste, text: "第一行\r\n\r\n第三行\r\n末行"))
+    check "[paste #" in ed.currentText()
+    let submitted = ed.handleKeyEvent(KeyEvent(kind: kkEnter))
+    require submitted.isSome and submitted.get.kind == eokSubmit
+    check submitted.get.text == "说明：第一行\n\n第三行\n末行"
+    check renderUserPromptBlock(submitted.get.displayText, 40) ==
+      @["  说明：第一行", "  ", "  第三行", "  末行", ""]
 
   test "An initial ASCII bang switches the dock to Bash mode without moving the caret":
     let prevColors = colorsActive()
@@ -580,6 +592,29 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
     let draft = @["  in▏put"]
     let wholeDraft = ScreenSelection(anchor: (0, 2), head: (0, 7))
     check draft.selectedText(wholeDraft, (0, 4)) == "input"
+
+  test "Holding either drag edge scrolls across pages and copies the same transcript range":
+    let t = newTranscript()
+    discard t.beginSegment(segAssistant, "model")
+    t.addLines(["xx开始", "one", "", "three", "four", "\x1b[31mfive\x1b[0m",
+                "six", "seven", "eight", "结束xx"])
+    const expected = "开始\none\n\nthree\nfour\nfive\nsix\nseven\neight\n结束"
+    for upwards in [true, false]:
+      var frame = t.renderHistory(40, 4)
+      var view = t.historyView()
+      let anchor = if upwards: view.historyPoint((3, 3)) else: view.historyPoint((0, 2))
+      let pointer: ScreenPoint = if upwards: (0, 2) else: (5, 3)
+      let direction = if upwards: 1 else: -1
+      for tick in 1 .. 6:
+        let previous = t.scrollUp
+        check not t.scrollForDrag(view, 2)
+        check t.scrollForDrag(view, pointer.row)
+        check t.scrollUp == previous + direction
+        frame = t.renderHistory(40, 4)
+        view = t.historyView()
+      check not t.scrollForDrag(view, pointer.row)
+      let selection = ScreenSelection(anchor: anchor, head: view.historyPoint(pointer))
+      check t.selectedHistoryText(selection, 40, view, frame) == expected
 
   test "paintDiff only repaints changed rows":
     let prevColors = colorsActive()

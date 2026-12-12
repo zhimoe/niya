@@ -781,7 +781,8 @@ proc classifyDangerousCommand*(cmd: string): tuple[dangerous: bool, reason: stri
       return (true, why)
   (false, "")
 
-proc checkShellExecution*(policy: SecurityPolicy, command: string): string =
+proc checkShellExecution*(policy: SecurityPolicy, command: string,
+                          promptOverride: PermissionPromptCallback = nil): string =
   ## Return "" when executing shell command is allowed, or an error description when denied.
   if policy.isNil:
     return ""
@@ -793,5 +794,5 @@ proc checkShellExecution*(policy: SecurityPolicy, command: string): string =
     elif ruleDec == prdAsk: "Matched permission ask rule: " & matchedRule
     else: ""
   if reason.len > 0:
-    return policy.askOrDeny(paShellCommand, command, reason)
+    return policy.askOrDeny(paShellCommand, command, reason, promptOverride)
   ""
