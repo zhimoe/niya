@@ -20,6 +20,6 @@ python tests/check_acp.py dist/windows/x64/niya.exe
 python tests/check_http.py dist/windows/x64/niya.exe
 ```
 
-控制台脚本新开测试窗口，检查无 `TERM` 时启动、Unicode 和 emoji、原生行输入、拖选高亮、`NUL` 和退出后的控制台状态。自动化注入已转换的 Unicode 字符，实际候选窗口、选字与系统剪贴板要在传统 CMD 和 Windows Terminal 中手动核对。ACP 和 HTTP 脚本使用本地模拟模型，覆盖 stdio、loopback、SSE 和权限对话框。 [ACP 验收](acp-acceptance.md)
+控制台脚本新开测试窗口，检查无 `TERM` 时启动、Unicode 和 emoji、原生行输入、拖选高亮、`NUL` 和退出后的控制台状态。自动化注入已转换的 Unicode 字符，实际候选窗口、选字与系统剪贴板要在传统 CMD 和 Windows Terminal 中手动核对。ACP 和 HTTP 脚本使用本地模拟模型，覆盖 stdio、loopback、SSE 和权限对话框。
 
 Windows 目前没有受限子进程后端。用合法的 `--sandbox read-only` 和 `--sandbox workspace-write` 分别验证报错和退出行为。 [沙箱实现](../../src/niya/sandbox.nim) · [当前验证范围](../../TODO.md)

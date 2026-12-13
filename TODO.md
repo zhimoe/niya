@@ -1,10 +1,10 @@
 # 当前状态与能力缺口
 
-当前工作树为 Niya 0.8.4，基于 0.8.2（`177ad3c`）之后的功能分支。`main` 仍为 0.8.2 与 compaction/fork cache；本分支另有后台 Shell、pi-web-access MCP、子 Agent 批量/steer/提问和本轮修复。使用方法见 [README](README.md)，缺陷复现和四款 CLI 的对照见[工程评估](docs/research/niya-0.8-review.md)。
+`main` 为 Niya 0.8.4（`0d78086`），包含 0.8.2（`177ad3c`）之后的 compaction/fork cache、后台 Shell、pi-web-access MCP、子 Agent 批量/steer/提问及本轮修复。使用方法见 [README](README.md)。
 
 ## 已可用
 
-| 领域 | 当前工作树已有能力 |
+| 领域 | 当前已有能力 |
 | --- | --- |
 | 会话与工作区 | Pi v3 JSONL 单写者、尾行修复、分支与恢复、当前对话全文搜索、工作区 `/diff`。支持 Niya `write`/`edit` 的文件回退与 checkpoint 导入导出。 |
 | 终端与模型运行 | 全屏和普通终端模式、`Ctrl+R`、实时 `!` 输出、拖选和命令复制。支持轮数上限、错误分类与重试、循环检测、空回复恢复、缓存身份、用量回执。后台 Shell 任务支持 `/tasks`、8 并发和 32 条记录。 |
@@ -18,15 +18,15 @@
 
 | 环境 | 对应版本与证据 |
 | --- | --- |
-| 本机 macOS ARM64 | 当前工作树（`c594ff1` 之后）、Nim 2.4.2，`nimble test` 159 项通过。`check_subagents`、`check_subagent_advanced`、ACP、HTTP、Goal/hooks、TUI 滚动与 rewind 均通过。 [工程评估](docs/research/niya-0.8-review.md) |
-| GitHub Actions | 0.8.2（`177ad3c`）与 `b5b1fa9` 的 CI 成功：[run 48495341989](https://github.com/zhimoe/niya/actions/runs/48495341989) · [run 48672471729](https://github.com/zhimoe/niya/actions/runs/48672471729)。0.8.4 功能分支尚未运行同一矩阵；合并或推送 `main` 前重跑。 |
-| 历史包与编辑器 | 0.6.0 构建、校验值、Wine 和 Linux 容器验证见[构建记录](docs/lessons/package-validation.md)。Zed 1.30.2 的对话、流式和审批实测对应 `e8e7f83`。当前发行包的原生 Windows IME、剪贴板以及真实编辑器的取消、恢复仍需复测。 [ACP 验收](docs/lessons/acp-acceptance.md) |
+| 本机 macOS ARM64 | `main`（`0d78086`）、Nim 2.4.2，`nimble test` 159 项通过。`check_subagents`、`check_subagent_advanced`、ACP、HTTP、Goal/hooks、TUI 滚动与 rewind 均通过。 |
+| GitHub Actions | 0.8.2（`177ad3c`）与 `b5b1fa9` 的 CI 成功：[run 48495341989](https://github.com/zhimoe/niya/actions/runs/48495341989) · [run 48672471729](https://github.com/zhimoe/niya/actions/runs/48672471729)。0.8.4 合并后的 `main` 尚未运行同一矩阵，推送后重跑。 |
+| 编辑器与原生 Windows | 当前发行包的原生 Windows IME、剪贴板，以及真实编辑器的取消与恢复仍需复测。 |
 
 ## 发布与正确性
 
 - 0.8.2 的 CI 已恢复绿色；发布 0.8.4 前重跑 `nimble test` 和 `tests/check_subagent_advanced.py`，再记录 ACP、HTTP、PTY 和 Windows 控制台步骤。 [发布验收](docs/lessons/release-checks.md)
 - 分别覆盖模型工具、用户 `!`、RPC、附件、MCP、hooks 的权限和取消路径。补充损坏父链与外部 Pi 条目的跨协议对照，以及只读卷、权限错误下 rewind journal 的中断恢复。
-- 在原生 Windows、Zed 和 Neovim 用待发布版本验证终端恢复、关闭、权限响应与会话续接。 [Windows](docs/lessons/windows-console.md) · [编辑器](docs/lessons/acp-acceptance.md)
+- 在原生 Windows、Zed 和 Neovim 用待发布版本验证终端恢复、关闭、权限响应与会话续接。 [Windows 控制台](docs/lessons/windows-console.md)
 
 ## 已修复（2026-12-13）
 

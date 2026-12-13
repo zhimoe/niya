@@ -38,7 +38,7 @@ Git worktree isolation starts from the parent's committed `HEAD`. Niya removes u
 ## Clients and extension points
 
 - The [Nim SDK](sdk.md) exposes `NiyaAgent`, options, events and turn controls.
-- ACP negotiates v1 or v2 on stdio and routes client permission requests through the runtime. See the [Zed acceptance record](../lessons/acp-acceptance.md).
+- ACP negotiates v1 or v2 on stdio and routes client permission requests through the runtime.
 - The loopback HTTP server gives each session a worker thread that exclusively owns `AgentRuntime` access; the worker serializes runtime access. Operations that require an idle session return `409` while busy. Selected reads, including goal status, can use cached metadata. Closing a session awaits worker exit and active SSE/RPC callers asynchronously without blocking the event loop, then explicitly destroys the session's channel and locks. Permission dialogs and agent events flow over SSE; reconnect uses `Last-Event-ID` over a bounded 512-event history, and either a stale cursor (`history_truncated`) or a slow-client queue overflow (`queue_overflow`) emits an explicit `resync_required` event. See the [HTTP entry points](../../README.md#6-local-http--sse-server--editor-acp).
 - [Transcript safety](transcript-safety.md) documents tool-result framing and credential redaction. [Hooks](hooks.md) and [Goal mode](goal-mode.md) document the lifecycle events, verifier and configuration contracts.
 

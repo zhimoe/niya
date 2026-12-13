@@ -24,7 +24,7 @@ Niya is a multi-interface coding agent runtime built for terminal workflows, edi
 | **Interactive TUI** | `niya` / `niya --no-alt-screen` | Diff-buffered fullscreen terminal UI with streaming Markdown, diffs, `/search`, `/rewind`, and mouse copy |
 | **Headless CLI** | `niya -p "..."` / `niya --mode json` | One-shot scripting and structured Pi v3 JSONL event streams with deterministic exit codes |
 | **JSONL RPC** | `niya --mode rpc` | Bidirectional stdin/stdout control protocol with live steering, follow-ups, tree inspection, and rewind |
-| **Editor ACP** | `niya --acp` | Native [Agent Client Protocol](docs/lessons/acp-acceptance.md) v1/v2 server over stdio (tested with Zed) |
+| **Editor ACP** | `niya --acp` | Native Agent Client Protocol v1/v2 server over stdio (tested with Zed) |
 | **HTTP + SSE API** | `niya serve --port 4096` | Authenticated local HTTP API with per-session worker threads, SSE replay (`Last-Event-ID`), and interactive approval dialogs |
 | **Nim SDK** | `import niya/sdk` | In-process [embedding API](docs/architecture/sdk.md) driving the full runtime without a TTY |
 
@@ -80,7 +80,7 @@ Packaging writes archives to `dist/<platform>/` and unpacked files to `dist/<pla
 
 Default packaging builds x64 only. Build ARM64 archives with `scripts/package_arm64.py` when verifying in a UTM VM.
 
-Verify an extracted package with `./niya --version` (`.\niya.exe --version` in PowerShell). See the [packaging checklist](docs/lessons/release-checks.md#打包), [build validation record](docs/lessons/package-validation.md), and [Windows console notes](docs/lessons/windows-console.md).
+Verify an extracted package with `./niya --version` (`.\niya.exe --version` in PowerShell). See the [packaging checklist](docs/lessons/release-checks.md#打包) and [Windows console notes](docs/lessons/windows-console.md).
 
 ---
 
@@ -196,11 +196,11 @@ curl -H "Authorization: Bearer $TOKEN" \
 - **Concurrency & Backpressure:** Session initialization (including MCP connections) runs off the HTTP event loop; each session serializes turns and mutations on its own worker thread (`409` while busy, `POST /cancel` to interrupt). SSE streams support `Last-Event-ID` replay (512-event window), bounded per-session subscriber caps, per-write timeouts, and `resync_required` signals.
 - **Endpoints:** `/v1/health`, `/v1/models`, `/v1/admin/shutdown`, and per-session `/prompt`, `/cancel`, `/events`, `/dialogs`, `/messages`, `/tree`, `/stats`, `/model`, `/thinking`, `/compact`, `/fork`, `/close`, `/rewind`, `/rewind/plan`, `/rewind/journal`, and `/goal`.
 - **Network Note:** `niya serve` serves plaintext HTTP; place it behind a TLS reverse proxy if binding remotely with `--host`.
-- **ACP:** `niya --acp` negotiates ACP v1 or v2 over stdio on a shared session/permission/tool engine. See [ACP acceptance](docs/lessons/acp-acceptance.md).
+- **ACP:** `niya --acp` negotiates ACP v1 or v2 over stdio on a shared session/permission/tool engine.
 
 ### 7. Headless Exit Codes
 
-Print (`-p`) and JSONL (`--mode json`) runs use the process exit codes below. In JSONL mode, final output validation happens after `agent_end`. A validation failure adds a `schema_error` event and sets exit code 6. The validator implements a Schema subset; `const` is enforced, and unsupported validation keywords are rejected before the model runs. [Validator](src/niya/jsonschema.nim) · [Known limitations](docs/research/niya-0.8-review.md)
+Print (`-p`) and JSONL (`--mode json`) runs use the process exit codes below. In JSONL mode, final output validation happens after `agent_end`. A validation failure adds a `schema_error` event and sets exit code 6. The validator implements a Schema subset; `const` is enforced, and unsupported validation keywords are rejected before the model runs. [Validator](src/niya/jsonschema.nim)
 
 | Code | Meaning |
 | --- | --- |
@@ -243,8 +243,8 @@ python3 tests/check_goal_hooks.py "$PWD/niya"
 - [Architecture overview](docs/architecture/README.md) — module boundaries and runtime lifecycle
 - [Embedding SDK](docs/architecture/sdk.md) — driving Niya from Nim code
 - [Transcript safety](docs/architecture/transcript-safety.md) · [Hooks](docs/architecture/hooks.md) · [Goal mode](docs/architecture/goal-mode.md)
-- [TUI rendering conventions](docs/lessons/tui-rendering.md) · [ACP acceptance](docs/lessons/acp-acceptance.md) · [Release checks](docs/lessons/release-checks.md)
-- [0.8.0 engineering review and CLI comparison](docs/research/niya-0.8-review.md) · [Roadmap & remaining work](TODO.md)
+- [TUI rendering conventions](docs/lessons/tui-rendering.md) · [Release checks](docs/lessons/release-checks.md)
+- [Roadmap & remaining work](TODO.md)
 
 ## License
 

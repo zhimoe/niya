@@ -110,7 +110,7 @@ Hook 的 stdout 用于回答，stderr 在退出码 2 时作为反馈。回传文
 - 不继承 API key、OAuth token、MCP 凭据等敏感环境变量。只保留 `PATH`、`HOME`、`USER`、`SHELL`、`TERM`、`LANG`、`TZ`、`LC_*`、临时目录以及 Windows 所需的系统路径。Niya 显式设置上文列出的调用信息。
 - 设置 `NIYA_HOOK=1`；hook 内部再次启动 Niya 时不会递归执行 hooks。
 - 若当前 sandbox 不为 `off`，使用 `SecurityPolicy.wrapProcess` 把 hook 放进同一文件/网络边界。
-- 进程捕获循环轮询当前 `AbortFlag` 并检查时限。输出管道提前关闭时的等待限制见[Shell 超时复现](../research/niya-0.8-review.md#缺陷与验收)。
+- 进程捕获循环轮询当前 `AbortFlag` 并检查时限；输出管道提前关闭后仍继续处理超时和取消。
 - Hook 输出在回灌模型前经过 `redactSecrets` 和 `untrusted-data` 包装。
 
 ## 集成点
