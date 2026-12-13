@@ -1,7 +1,7 @@
 # Local HTTP API + SSE. One worker thread per session; the async loop only routes.
 
 import std/[asynchttpserver, asyncdispatch, asyncnet, atomics, deques, httpcore, json, locks,
-            net, options, os, strutils, sysrand, tables, times]
+            net, options, os, strutils, sysrand, tables, times, uri]
 import ./[types, config, trust, provider, session, agent, runtime_factory, event_json,
           state_json, release_info, rewind, utf8, cli_options, session_ops]
 
@@ -55,6 +55,8 @@ type
     modelId: string
     modelProvider: string
     thinkingLevel: string
+    securityMode: string
+    planMode: bool
     messageCount: int
     sessionPath: string
     goalJson: string
@@ -177,6 +179,8 @@ proc refreshSessionMeta(session: HttpSession) =
   let modelId = rt.currentModel.id
   let modelProvider = rt.currentModel.provider
   let thinking = $rt.thinkingLevel
+  let secMode = if not rt.security.isNil: $rt.security.mode else: "auto"
+  let isPlan = rt.planMode
   let msgCount = rt.session.entries.len
   let sessionPath = rt.session.filePath
   let goalJson = encodeJsonUtf8(%*{"goal": opGetGoal(rt)})
@@ -185,6 +189,8 @@ proc refreshSessionMeta(session: HttpSession) =
     modelId: modelId,
     modelProvider: modelProvider,
     thinkingLevel: thinking,
+    securityMode: secMode,
+    planMode: isPlan,
     messageCount: msgCount,
     sessionPath: sessionPath,
     goalJson: goalJson
@@ -429,6 +435,86 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
           else:
             sendWorkerReply(req, replyErr(statusForOpError(res.errorKind), res.error))
 
+      of "set_mode":
+        {.cast(gcsafe).}:
+          let res = opSetSecurityMode(session.bundle.rt, payload{"mode"}.getStr(""))
+          if res.ok:
+            refreshSessionMeta(session)
+            sendWorkerReply(req, replyOk(%*{"mode": $res.value}))
+          else:
+            sendWorkerReply(req, replyErr(statusForOpError(res.errorKind), res.error))
+
+      of "plan_get":
+        {.cast(gcsafe).}:
+          sendWorkerReply(req, replyOk(%*{"plan": opGetPlan(session.bundle.rt)}))
+
+      of "plan_action":
+        {.cast(gcsafe).}:
+          let action = payload{"action"}.getStr("").toLowerAscii()
+          case action
+          of "enter", "on":
+            let res = opSetPlanMode(session.bundle.rt, true)
+            refreshSessionMeta(session)
+            sendWorkerReply(req, replyOk(%*{"plan": res.value}))
+          of "exit", "off":
+            let res = opSetPlanMode(session.bundle.rt, false)
+            refreshSessionMeta(session)
+            sendWorkerReply(req, replyOk(%*{"plan": res.value}))
+          of "approve":
+            let res = opApprovePlan(session.bundle.rt)
+            refreshSessionMeta(session)
+            if res.ok:
+              sendWorkerReply(req, replyOk(%*{"planText": res.value.planText,
+                "version": res.value.version, "prompt": res.value.prompt}))
+            else:
+              sendWorkerReply(req, replyErr(statusForOpError(res.errorKind), res.error))
+          of "handoff":
+            let res = opHandoffPlan(session.bundle.rt, payload{"notes"}.getStr(""))
+            refreshSessionMeta(session)
+            if res.ok:
+              sendWorkerReply(req, replyOk(%*{"sessionId": res.value.sessionId,
+                "planText": res.value.planText, "prompt": res.value.handoffPrompt}))
+            else:
+              sendWorkerReply(req, replyErr(statusForOpError(res.errorKind), res.error))
+          else:
+            sendWorkerReply(req, replyErr(400, "Unknown plan action: " & action))
+
+      of "tasks_list":
+        {.cast(gcsafe).}:
+          sendWorkerReply(req, replyOk(%*{"tasks": opListShellTasks(session.bundle.rt)}))
+
+      of "tasks_run":
+        {.cast(gcsafe).}:
+          let res = opStartShellTask(session.bundle.rt, payload{"command"}.getStr(""))
+          sendWorkerReply(req, if res.ok: replyOk(res.value, status = 201)
+                               else: replyErr(statusForOpError(res.errorKind), res.error))
+
+      of "tasks_log":
+        {.cast(gcsafe).}:
+          let res = opReadShellTaskLog(session.bundle.rt, payload{"id"}.getInt(0))
+          sendWorkerReply(req, if res.ok: replyOk(res.value)
+                               else: replyErr(statusForOpError(res.errorKind), res.error))
+
+      of "tasks_stop":
+        {.cast(gcsafe).}:
+          let res = opStopShellTask(session.bundle.rt, payload{"id"}.getInt(0))
+          sendWorkerReply(req, if res.ok: replyOk(res.value)
+                               else: replyErr(statusForOpError(res.errorKind), res.error))
+
+      of "agents_worktree":
+        {.cast(gcsafe).}:
+          let res = opManageAgentWorktree(session.bundle.rt, payload{"id"}.getStr(""),
+            payload{"action"}.getStr(""))
+          sendWorkerReply(req, if res.ok: replyOk(res.value)
+                               else: replyErr(statusForOpError(res.errorKind), res.error))
+
+      of "btw":
+        {.cast(gcsafe).}:
+          let res = opSideQuestion(session.bundle.rt,
+            payload{"question"}.getStr(payload{"text"}.getStr("")), abort = session.abort)
+          sendWorkerReply(req, if res.ok: replyOk(res.value)
+                               else: replyErr(statusForOpError(res.errorKind), res.error))
+
       of "goal_get":
         {.cast(gcsafe).}:
           sendWorkerReply(req, replyOk(%*{"goal": opGetGoal(session.bundle.rt)}))
@@ -626,6 +712,8 @@ proc sessionDescriptor(session: HttpSession): JsonNode =
     "model": m.modelId,
     "modelProvider": m.modelProvider,
     "thinkingLevel": m.thinkingLevel,
+    "securityMode": m.securityMode,
+    "planMode": m.planMode,
     "busy": session.busy.load(moAcquire),
     "messageCount": m.messageCount,
     "sessionPath": m.sessionPath
@@ -820,6 +908,29 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
       await respondJson(req, Http200, %*{"models": models})
       return
 
+    if path == "/v1/sessions/search" and req.reqMethod == HttpGet:
+      var q = ""
+      var allWs = true
+      var limit = 50
+      for key, val in decodeQuery(req.url.query):
+        case key
+        of "q", "query": q = val
+        of "all", "allWorkspaces": allWs = val.toLowerAscii() notin ["0", "false", "no"]
+        of "limit":
+          try: limit = max(1, min(200, parseInt(val)))
+          except ValueError: discard
+        else: discard
+      let preCfg = loadConfigBundle(state.opts.workspace, state.opts.agentDir,
+        projectTrusted = false, loadContext = false)
+      let sessionsRoot = resolveSessionsRoot(preCfg, "")
+      let hits = searchSessions(sessionsRoot, q,
+        cwdFilter = (if allWs: "" else: state.opts.workspace), limit = limit)
+      var arr = newJArray()
+      for hit in hits:
+        arr.add(searchHitToJson(hit))
+      await respondJson(req, Http200, %*{"sessions": arr})
+      return
+
     if path == "/v1/sessions" and req.reqMethod == HttpGet:
       var sessions = newJArray()
       for session in state.sessions.values:
@@ -895,9 +1006,6 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
           await respondError(req, Http400, "Invalid JSON body")
           return
       var text = body{"text"}.getStr()
-      if text.strip().len == 0:
-        await respondError(req, Http400, "text is required")
-        return
       var images = newJArray()
       let imageNodes = body{"images"}
       if not imageNodes.isNil and imageNodes.kind == JArray:
@@ -905,6 +1013,9 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
           if item{"data"}.getStr().len > 0:
             images.add(%*{"data": item{"data"}.getStr(),
               "mimeType": item{"mimeType"}.getStr("image/png")})
+      if text.strip().len == 0 and images.len == 0:
+        await respondError(req, Http400, "text or images is required")
+        return
       let turnId = $nowUnixMs()
       if session.busy.exchange(true, moAcquireRelease):
         await respondError(req, Http409, "Session is busy")
@@ -1019,6 +1130,77 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
           await respondError(req, Http400, "Invalid JSON body")
           return
       let reply = await callWorker(session, "set_thinking", body, requireIdle = true)
+      await respondRawJson(req, HttpCode(reply.status), reply.body)
+    of "mode":
+      if req.reqMethod != HttpPost:
+        await respondError(req, Http405, "Method not allowed")
+        return
+      let body = try: parseJson(req.body)
+        except CatchableError:
+          await respondError(req, Http400, "Invalid JSON body")
+          return
+      let reply = await callWorker(session, "set_mode", body, requireIdle = true)
+      await respondRawJson(req, HttpCode(reply.status), reply.body)
+    of "plan":
+      if parts.len == 5 and req.reqMethod == HttpGet:
+        let reply = await callWorker(session, "plan_get", requireIdle = true)
+        await respondRawJson(req, HttpCode(reply.status), reply.body)
+      elif parts.len == 5 and req.reqMethod == HttpPost:
+        let body = try: parseJson(req.body)
+          except CatchableError:
+            await respondError(req, Http400, "Invalid JSON body")
+            return
+        let reply = await callWorker(session, "plan_action", body, requireIdle = true)
+        await respondRawJson(req, HttpCode(reply.status), reply.body)
+      elif parts.len == 6 and req.reqMethod == HttpPost:
+        var body = if req.body.strip().len == 0: newJObject()
+          else:
+            try: parseJson(req.body)
+            except CatchableError:
+              await respondError(req, Http400, "Invalid JSON body")
+              return
+        body["action"] = %parts[5]
+        let reply = await callWorker(session, "plan_action", body, requireIdle = true)
+        await respondRawJson(req, HttpCode(reply.status), reply.body)
+      else:
+        await respondError(req, Http405, "Method not allowed")
+    of "tasks":
+      if parts.len == 5 and req.reqMethod == HttpGet:
+        let reply = await callWorker(session, "tasks_list")
+        await respondRawJson(req, HttpCode(reply.status), reply.body)
+      elif parts.len == 5 and req.reqMethod == HttpPost:
+        let body = try: parseJson(req.body)
+          except CatchableError:
+            await respondError(req, Http400, "Invalid JSON body")
+            return
+        let reply = await callWorker(session, "tasks_run", body, requireIdle = true)
+        await respondRawJson(req, HttpCode(reply.status), reply.body)
+      elif parts.len == 6 and req.reqMethod == HttpGet:
+        let taskId = try: parseInt(parts[5]) except ValueError: 0
+        let reply = await callWorker(session, "tasks_log", %*{"id": taskId})
+        await respondRawJson(req, HttpCode(reply.status), reply.body)
+      elif parts.len == 7 and parts[6] == "stop" and req.reqMethod == HttpPost:
+        let taskId = try: parseInt(parts[5]) except ValueError: 0
+        let reply = await callWorker(session, "tasks_stop", %*{"id": taskId})
+        await respondRawJson(req, HttpCode(reply.status), reply.body)
+      else:
+        await respondError(req, Http404, "Not found")
+    of "agents":
+      if parts.len == 7 and parts[6] in ["merge", "discard"] and req.reqMethod == HttpPost:
+        let reply = await callWorker(session, "agents_worktree",
+          %*{"id": parts[5], "action": parts[6]}, requireIdle = true)
+        await respondRawJson(req, HttpCode(reply.status), reply.body)
+      else:
+        await respondError(req, Http404, "Not found")
+    of "btw":
+      if req.reqMethod != HttpPost:
+        await respondError(req, Http405, "Method not allowed")
+        return
+      let body = try: parseJson(req.body)
+        except CatchableError:
+          await respondError(req, Http400, "Invalid JSON body")
+          return
+      let reply = await callWorker(session, "btw", body, requireIdle = true)
       await respondRawJson(req, HttpCode(reply.status), reply.body)
     of "compact":
       if req.reqMethod != HttpPost:
@@ -1160,6 +1342,8 @@ proc parseServeOptions(args: seq[string], ok: var bool): ServeOptions =
     of "--api-key": result.cliApiKey = optionValue(args, i)
     of "--security":
       result.security = some(securityOption(optionValue(args, i)))
+    of "--yolo":
+      result.security = some(smYolo)
     of "--sandbox":
       result.sandboxMode = sandboxOption(optionValue(args, i))
     of "--no-mcp": result.noMcp = true

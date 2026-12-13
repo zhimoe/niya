@@ -1,8 +1,8 @@
 # Non-TUI runtime construction shared by the CLI, SDK, ACP, and HTTP.
 
-import std/[options, tables]
+import std/[options, sets, tables]
 import ./[types, config, trust, provider, tools, mcp, session, agent, skills, sandbox,
-          subagents, subagent_profiles]
+          shell_tasks, subagents, subagent_profiles]
 
 type
   RuntimeBuildOptions* = object
@@ -73,6 +73,10 @@ proc buildRuntimeBundle*(opts: RuntimeBuildOptions, session: SessionManager,
     var toolRegistry: ToolRegistry
     (toolRegistry, mcpManager) = configureRuntimeTools(effectiveCfg, opts.toolOverrides,
       opts.noTools, opts.noMcp, security, extraTools)
+    if opts.askQuestion.isNil:
+      toolRegistry.activeNames.excl("ask_question")
+    if not opts.noTools:
+      toolRegistry.enableShellTaskParameters()
     let (skillList, promptTemplates, resourceDiagnostics) =
       discoverRuntimeResources(effectiveCfg, opts.overrides)
 
@@ -110,6 +114,7 @@ proc buildRuntimeBundle*(opts: RuntimeBuildOptions, session: SessionManager,
     rt.toolOverrides = opts.toolOverrides
     rt.noTools = opts.noTools
     rt.noMcp = opts.noMcp
+    rt.shellTasks = newShellTaskManager()
     rt.subagentsEnabled = opts.subagentsEnabled and not opts.noTools
     rt.subagentProfiles = discoveredProfiles.profiles
     rt.subagentProfileDiagnostics = discoveredProfiles.diagnostics

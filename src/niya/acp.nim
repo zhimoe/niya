@@ -10,7 +10,7 @@ const
   AcpProtocols = [1, 2]
   AcpUsage = """
 Usage: niya --acp [--agent-dir <dir>] [--model <provider/model>] [--provider <name>]
-                 [--api-key <key>] [--thinking <level>] [--security <mode>]
+                 [--api-key <key>] [--thinking <level>] [--security <mode>] [--yolo]
                  [--sandbox <mode>] [--tools <list>] [--no-mcp] [--subagents] [--max-turns <n>]
   """
 
@@ -56,6 +56,8 @@ proc parseAcpOptions(args: seq[string], ok: var bool): AcpOptions =
       result.thinking = some(parseThinkingLevel(raw))
     of "--security":
       result.security = some(securityOption(optionValue(args, i)))
+    of "--yolo":
+      result.security = some(smYolo)
     of "--sandbox":
       result.sandboxMode = sandboxOption(optionValue(args, i))
     of "--tools":
@@ -593,6 +595,16 @@ proc handleSetConfigOption(state: AcpState, id: JsonNode, params: JsonNode) =
     if not res.ok:
       sendError(id, -32602, res.error)
       return
+  elif option in ["security", "security_mode", "mode"] and value.kind == JString:
+    let res = opSetSecurityMode(state.session.rt, value.getStr())
+    if not res.ok:
+      sendError(id, -32602, res.error)
+      return
+  elif option in ["plan", "plan_mode"]:
+    let enabled = if value.kind == JBool: value.getBool()
+      elif value.kind == JString: value.getStr().toLowerAscii() in ["on", "true", "1", "yes"]
+      else: false
+    discard opSetPlanMode(state.session.rt, enabled)
   sendResult(id, newJObject())
 
 proc handleGoal(state: AcpState, id: JsonNode, params: JsonNode) =
@@ -625,6 +637,98 @@ proc handleGoal(state: AcpState, id: JsonNode, params: JsonNode) =
       sendResult(id, %*{"goal": res.value})
   else:
     sendError(id, -32602, "Unknown goal action: " & action)
+
+proc handleMode(state: AcpState, id: JsonNode, params: JsonNode) =
+  if state.session.isNil:
+    sendError(id, -32002, "No active session")
+    return
+  let rt = state.session.rt
+  let modeArg = params{"mode"}.getStr("")
+  if modeArg.len == 0:
+    let cur = if not rt.security.isNil: $rt.security.mode else: "auto"
+    sendResult(id, %*{"mode": cur})
+  else:
+    let res = opSetSecurityMode(rt, modeArg)
+    if not res.ok: sendError(id, -32602, res.error)
+    else: sendResult(id, %*{"mode": $res.value})
+
+proc handlePlan(state: AcpState, id: JsonNode, params: JsonNode) =
+  if state.session.isNil:
+    sendError(id, -32002, "No active session")
+    return
+  let rt = state.session.rt
+  let action = params{"action"}.getStr("get").toLowerAscii()
+  case action
+  of "get":
+    sendResult(id, %*{"plan": opGetPlan(rt)})
+  of "enter", "on":
+    sendResult(id, %*{"plan": opSetPlanMode(rt, true).value})
+  of "exit", "off":
+    sendResult(id, %*{"plan": opSetPlanMode(rt, false).value})
+  of "approve":
+    let res = opApprovePlan(rt)
+    if not res.ok: sendError(id, -32602, res.error)
+    else: sendResult(id, %*{"planText": res.value.planText, "version": res.value.version, "prompt": res.value.prompt})
+  of "handoff":
+    let res = opHandoffPlan(rt, params{"notes"}.getStr(""))
+    if not res.ok: sendError(id, -32602, res.error)
+    else: sendResult(id, %*{"sessionId": res.value.sessionId, "planText": res.value.planText, "prompt": res.value.handoffPrompt})
+  else:
+    sendError(id, -32602, "Unknown plan action: " & action)
+
+proc handleTasks(state: AcpState, id: JsonNode, params: JsonNode) =
+  if state.session.isNil:
+    sendError(id, -32002, "No active session")
+    return
+  let rt = state.session.rt
+  let action = params{"action"}.getStr("list").toLowerAscii()
+  case action
+  of "list":
+    sendResult(id, %*{"tasks": opListShellTasks(rt)})
+  of "run":
+    let res = opStartShellTask(rt, params{"command"}.getStr(""))
+    if not res.ok: sendError(id, -32602, res.error)
+    else: sendResult(id, res.value)
+  of "log":
+    let res = opReadShellTaskLog(rt, params{"id"}.getInt(0))
+    if not res.ok: sendError(id, -32602, res.error)
+    else: sendResult(id, res.value)
+  of "stop":
+    let res = opStopShellTask(rt, params{"id"}.getInt(0))
+    if not res.ok: sendError(id, -32602, res.error)
+    else: sendResult(id, res.value)
+  else:
+    sendError(id, -32602, "Unknown tasks action: " & action)
+
+proc handleAgentsWorktree(state: AcpState, id: JsonNode, params: JsonNode) =
+  if state.session.isNil:
+    sendError(id, -32002, "No active session")
+    return
+  let action = params{"action"}.getStr("").toLowerAscii()
+  let res = opManageAgentWorktree(state.session.rt, params{"id"}.getStr(""), action)
+  if not res.ok: sendError(id, -32602, res.error)
+  else: sendResult(id, res.value)
+
+proc handleBtw(state: AcpState, id: JsonNode, params: JsonNode) =
+  if state.session.isNil:
+    sendError(id, -32002, "No active session")
+    return
+  let res = opSideQuestion(state.session.rt, params{"question"}.getStr(params{"text"}.getStr("")))
+  if not res.ok: sendError(id, -32602, res.error)
+  else: sendResult(id, res.value)
+
+proc handleSearchSessions(state: AcpState, id: JsonNode, params: JsonNode) =
+  var cwd = params{"cwd"}.getStr("")
+  if cwd.len == 0: cwd = if state.cwd.len > 0: state.cwd else: getCurrentDir()
+  let preCfg = loadConfigBundle(cwd, state.opts.agentDir, projectTrusted = false, loadContext = false)
+  let sessionsRoot = resolveSessionsRoot(preCfg, "")
+  let allWs = params{"allWorkspaces"}.getBool(true)
+  let hits = searchSessions(sessionsRoot, params{"query"}.getStr(""),
+    cwdFilter = (if allWs: "" else: cwd), limit = params{"limit"}.getInt(50))
+  var arr = newJArray()
+  for hit in hits:
+    arr.add(searchHitToJson(hit))
+  sendResult(id, %*{"sessions": arr})
 
 proc handleRequest(state: AcpState, id: JsonNode, methodName: string, params: JsonNode) =
   if methodName == "initialize":
@@ -661,6 +765,18 @@ proc handleRequest(state: AcpState, id: JsonNode, methodName: string, params: Js
     sendResult(id, newJObject())
   of "_niya/goal":
     handleGoal(state, id, params)
+  of "_niya/mode":
+    handleMode(state, id, params)
+  of "_niya/plan":
+    handlePlan(state, id, params)
+  of "_niya/tasks":
+    handleTasks(state, id, params)
+  of "_niya/agents":
+    handleAgentsWorktree(state, id, params)
+  of "_niya/btw":
+    handleBtw(state, id, params)
+  of "_niya/search_sessions":
+    handleSearchSessions(state, id, params)
   of "authenticate", "auth/login", "auth/logout":
     sendError(id, -32601, "Authentication is not supported")
   else:

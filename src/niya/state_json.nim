@@ -29,6 +29,8 @@ proc buildRpcStateJson*(rt: AgentRuntime, isStreaming = false, isCompacting = fa
   result = %*{
     "model": modelToRpcJson(snap.model),
     "thinkingLevel": $snap.thinkingLevel,
+    "securityMode": $snap.securityMode,
+    "planMode": snap.planMode,
     "isStreaming": isStreaming,
     "isCompacting": isCompacting,
     "steeringMode": $modes.steering,

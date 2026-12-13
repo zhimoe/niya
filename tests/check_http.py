@@ -54,7 +54,12 @@ class Provider(http.server.BaseHTTPRequestHandler):
             users = [m["content"] for m in messages if m["role"] == "user"]
             last_user = max((i for i, m in enumerate(messages) if m["role"] == "user"), default=-1)
             results = [m["content"] for m in messages[last_user + 1:] if m["role"] == "tool"]
-            prompt = users[-1] if users else ""
+            raw_prompt = users[-1] if users else ""
+            if isinstance(raw_prompt, list):
+                has_img = any(isinstance(b, dict) and b.get("type") == "image_url" for b in raw_prompt)
+                self.send_stream("image ok" if has_img else "blocks ok")
+                return
+            prompt = raw_prompt
             if prompt in {"permission", "permission-continue", "permission-deny"}:
                 if not results:
                     path, content = {
@@ -444,6 +449,48 @@ def main():
 
             stop.set()
             reader.join(timeout=5)
+
+            # Multi-frontend parity: mode, plan, tasks, btw, cross-workspace search, image-only prompt.
+            status, mode_resp = request(port, "POST", f"/v1/sessions/{session_id}/mode",
+                                        token="test-token", body={"mode": "yolo"})
+            assert status == 200 and mode_resp["mode"] == "yolo", (status, mode_resp)
+            status, desc = request(port, "GET", f"/v1/sessions/{session_id}", token="test-token")
+            assert status == 200 and desc["securityMode"] == "yolo", (status, desc)
+            status, mode_resp = request(port, "POST", f"/v1/sessions/{session_id}/mode",
+                                        token="test-token", body={"mode": "auto"})
+            assert status == 200 and mode_resp["mode"] == "auto", (status, mode_resp)
+
+            status, plan_resp = request(port, "POST", f"/v1/sessions/{session_id}/plan/enter",
+                                        token="test-token")
+            assert status == 200 and plan_resp["plan"]["active"] is True, (status, plan_resp)
+            status, plan_resp = request(port, "POST", f"/v1/sessions/{session_id}/plan/exit",
+                                        token="test-token")
+            assert status == 200 and plan_resp["plan"]["active"] is False, (status, plan_resp)
+
+            status, task_resp = request(port, "POST", f"/v1/sessions/{session_id}/tasks",
+                                        token="test-token", body={"command": "echo http-task-ok"})
+            assert status == 201 and task_resp["id"] > 0, (status, task_resp)
+            tid = task_resp["id"]
+            status, tasks_list = request(port, "GET", f"/v1/sessions/{session_id}/tasks",
+                                         token="test-token")
+            assert status == 200 and any(t["id"] == tid for t in tasks_list["tasks"]), (status, tasks_list)
+
+            status, btw_resp = request(port, "POST", f"/v1/sessions/{session_id}/btw",
+                                       token="test-token", body={"question": "side check"})
+            assert status == 200 and "text" in btw_resp, (status, btw_resp)
+
+            status, search_resp = request(port, "GET", "/v1/sessions/search?q=", token="test-token")
+            assert status == 200 and len(search_resp["sessions"]) >= 1, (status, search_resp)
+
+            status, img_resp = request(port, "POST", f"/v1/sessions/{session_id}/prompt",
+                                       token="test-token",
+                                       body={"text": "", "images": [{"data": "iVBORw0KGgo=", "mimeType": "image/png"}]})
+            assert status == 202 and img_resp.get("turnId"), (status, img_resp)
+            for _ in range(50):
+                st, sd = request(port, "GET", f"/v1/sessions/{session_id}", token="test-token")
+                if st == 200 and not sd.get("busy"):
+                    break
+                time.sleep(0.05)
 
             status, _ = request(port, "POST", f"/v1/sessions/{session_id}/close",
                                 token="test-token")

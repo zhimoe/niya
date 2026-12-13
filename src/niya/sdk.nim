@@ -12,6 +12,8 @@ type
     thinking*: Option[ThinkingLevel]
     tools*: seq[string]
     security*: Option[SecurityMode]
+    permissionPrompt*: PermissionPromptCallback
+    askQuestion*: AskQuestionCallback
     sandbox*: SandboxMode
     sessionPath*: string
     resume*: bool
@@ -116,6 +118,8 @@ proc newNiyaAgent*(opts: NiyaAgentOptions): NiyaAgent =
     agentDir: agentDir,
     projectTrusted: opts.projectTrusted,
     overrides: RuntimeConfigOverrides(securityMode: opts.security),
+    securityPrompt: opts.permissionPrompt,
+    askQuestion: opts.askQuestion,
     sandboxMode: opts.sandbox,
     modelPattern: opts.model,
     providerOverride: opts.provider,
@@ -152,7 +156,7 @@ proc newNiyaAgent*(opts: NiyaAgentOptions): NiyaAgent =
     raise
 
 proc prompt*(a: NiyaAgent, text: string, onEvent: NiyaEventCallback = nil,
-             abort: AbortFlag = nil): AgentMessage =
+             abort: AbortFlag = nil, images: seq[ContentBlock] = @[]): AgentMessage =
   ## Run one blocking turn. `onEvent` runs on the calling thread.
   if a.isClosed():
     raise newException(IOError, "NiyaAgent is closed.")
@@ -181,7 +185,7 @@ proc prompt*(a: NiyaAgent, text: string, onEvent: NiyaEventCallback = nil,
     let mapped = mapEvent(ev)
     if mapped.isSome:
       onEvent(mapped.get)
-  runBundle.rt.runPrompt(text, onEvent = mapper, abort = runAbort, literalPrompt = true)
+  runBundle.rt.runPrompt(text, extraImages = images, onEvent = mapper, abort = runAbort, literalPrompt = true)
 
 proc interrupt*(a: NiyaAgent) =
   if a.isClosed():
@@ -333,3 +337,108 @@ proc rewind*(a: NiyaAgent, entryId: string, files = true, force = false): Rewind
     if not res.ok:
       return RewindResult(targetEntryId: entryId, errorMessage: res.error)
     return res.value
+
+proc securityMode*(a: NiyaAgent): SecurityMode =
+  if a.isNil: return smAuto
+  acquire(a.stateLock.raw)
+  defer: release(a.stateLock.raw)
+  if a.closed.load(moAcquire) or a.bundle.isNil or a.bundle.rt.security.isNil: smAuto
+  else: a.bundle.rt.security.mode
+
+proc setSecurityMode*(a: NiyaAgent, mode: SecurityMode) =
+  acquireIdleBundle(a, b):
+    let res = opSetSecurityMode(b.rt, $mode)
+    if not res.ok:
+      raise newException(ValueError, res.error)
+
+proc planMode*(a: NiyaAgent): bool =
+  if a.isNil: return false
+  acquire(a.stateLock.raw)
+  defer: release(a.stateLock.raw)
+  if a.closed.load(moAcquire) or a.bundle.isNil: false
+  else: a.bundle.rt.planMode
+
+proc setPlanMode*(a: NiyaAgent, enabled: bool): JsonNode =
+  acquireIdleBundle(a, b):
+    return opSetPlanMode(b.rt, enabled).value
+
+proc plan*(a: NiyaAgent): JsonNode =
+  if a.isNil: return newJNull()
+  acquire(a.stateLock.raw)
+  defer: release(a.stateLock.raw)
+  if a.closed.load(moAcquire) or a.bundle.isNil: return newJNull()
+  opGetPlan(a.bundle.rt)
+
+proc approvePlan*(a: NiyaAgent): tuple[planText: string, version: int, prompt: string] =
+  acquireIdleBundle(a, b):
+    let res = opApprovePlan(b.rt)
+    if not res.ok:
+      raise newException(IOError, res.error)
+    return res.value
+
+proc handoffPlan*(a: NiyaAgent, notes = ""): tuple[sessionId, planText, prompt: string] =
+  acquireIdleBundle(a, b):
+    let res = opHandoffPlan(b.rt, notes)
+    if not res.ok:
+      raise newException(IOError, res.error)
+    return (sessionId: res.value.sessionId, planText: res.value.planText, prompt: res.value.handoffPrompt)
+
+proc listShellTasks*(a: NiyaAgent): JsonNode =
+  if a.isNil: return newJArray()
+  acquire(a.stateLock.raw)
+  defer: release(a.stateLock.raw)
+  if a.closed.load(moAcquire) or a.bundle.isNil: return newJArray()
+  opListShellTasks(a.bundle.rt)
+
+proc startShellTask*(a: NiyaAgent, command: string): int =
+  acquireIdleBundle(a, b):
+    let res = opStartShellTask(b.rt, command)
+    if not res.ok:
+      raise newException(IOError, res.error)
+    return res.value{"id"}.getInt(0)
+
+proc readShellTaskLog*(a: NiyaAgent, id: int): JsonNode =
+  if a.isNil: raise newException(IOError, "NiyaAgent is closed.")
+  acquire(a.stateLock.raw)
+  defer: release(a.stateLock.raw)
+  if a.closed.load(moAcquire) or a.bundle.isNil:
+    raise newException(IOError, "NiyaAgent is closed.")
+  let res = opReadShellTaskLog(a.bundle.rt, id)
+  if not res.ok:
+    raise newException(IOError, res.error)
+  res.value
+
+proc stopShellTask*(a: NiyaAgent, id: int) =
+  if a.isNil: return
+  acquire(a.stateLock.raw)
+  defer: release(a.stateLock.raw)
+  if a.closed.load(moAcquire) or a.bundle.isNil: return
+  let res = opStopShellTask(a.bundle.rt, id)
+  if not res.ok:
+    raise newException(IOError, res.error)
+
+proc mergeAgentWorktree*(a: NiyaAgent, id: string): JsonNode =
+  acquireIdleBundle(a, b):
+    let res = opManageAgentWorktree(b.rt, id, "merge")
+    if not res.ok:
+      raise newException(IOError, res.error)
+    return res.value
+
+proc discardAgentWorktree*(a: NiyaAgent, id: string): JsonNode =
+  acquireIdleBundle(a, b):
+    let res = opManageAgentWorktree(b.rt, id, "discard")
+    if not res.ok:
+      raise newException(IOError, res.error)
+    return res.value
+
+proc askSideQuestion*(a: NiyaAgent, question: string, abort: AbortFlag = nil): AgentMessage =
+  acquireIdleBundle(a, b):
+    return b.rt.askSideQuestion(question, abort = abort)
+
+proc searchSessions*(a: NiyaAgent, query: string, allWorkspaces = true,
+                     limit = 50): seq[SessionSearchHit] =
+  if a.isNil: return @[]
+  acquire(a.stateLock.raw)
+  defer: release(a.stateLock.raw)
+  if a.closed.load(moAcquire) or a.bundle.isNil: return @[]
+  opSearchSessions(a.bundle.rt, query, allWorkspaces = allWorkspaces, limit = limit)

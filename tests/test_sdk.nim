@@ -68,3 +68,87 @@ suite "Embedding SDK":
     first.interrupt()
     expect IOError:
       discard first.prompt("after close")
+
+  test "SDK exposes mode switching, Plan Mode/handoff, shell tasks, btw, and image prompts":
+    let root = getTempDir() / ("niya_sdk_parity_" & $nowUnixMs())
+    let agentDir = root / "agent"
+    let ws = root / "ws"
+    createDir(agentDir)
+    createDir(ws)
+    defer: removeDir(root)
+    writeFile(agentDir / "models.json", """{"providers":{"local-test":{
+      "api":"openai-completions","apiKey":"test",
+      "baseUrl":"http://127.0.0.1:9/v1",
+      "models":[{"id":"sdk","contextWindow":6000,"input":["text","image"]}]}}}""")
+
+    var sawImage = false
+    var sawAskQuestionTool = false
+    let mockTransport: HttpStreamTransport = proc(
+      url, httpMethod: string,
+      headers: Table[string, string],
+      body, proxyUrl: string,
+      timeoutMs: int,
+      abort: AbortFlag,
+      onLine: HttpLineChunkCallback
+    ): HttpStreamResponse =
+      if "image_url" in body:
+        sawImage = true
+      if "\"ask_question\"" in body:
+        sawAskQuestionTool = true
+      onLine("""data: {"choices":[{"delta":{"content":"## Plan\n1. Step one"},"finish_reason":"stop"}]}""")
+      onLine("data: [DONE]")
+      HttpStreamResponse(statusCode: 200)
+
+    let agent = newNiyaAgent(NiyaAgentOptions(
+      cwd: ws,
+      agentDir: agentDir,
+      model: "local-test/sdk",
+      noMcp: true,
+      persist: true,
+      transport: mockTransport
+    ))
+    defer: agent.close()
+
+    # Without an askQuestion callback, ask_question must not be exposed to the model.
+    let imgReply = agent.prompt("", images = @[imageBlock("iVBORw0KGgo=", "image/png")])
+    check imgReply.stopReason == srStop
+    check sawImage
+    check not sawAskQuestionTool
+
+    # Security mode switching.
+    check agent.securityMode() == smAuto
+    agent.setSecurityMode(smYolo)
+    check agent.securityMode() == smYolo
+    agent.setSecurityMode(smAuto)
+    check agent.securityMode() == smAuto
+
+    # Plan Mode + draft capture + handoff.
+    discard agent.setPlanMode(true)
+    check agent.planMode()
+    discard agent.prompt("draft a plan")
+    check agent.plan(){"draftVersion"}.getInt(0) == 1
+    let oldSessId = agent.sessionId()
+    let handoff = agent.handoffPlan(notes = "keep it tight")
+    check handoff.sessionId != oldSessId
+    check not agent.planMode()
+    check "Step one" in handoff.prompt
+
+    # Side question (/btw).
+    let btw = agent.askSideQuestion("quick check")
+    check btw.stopReason == srStop
+    check "Step one" in collectText(btw.assistantBlocks)
+
+    # Background shell tasks.
+    let tid = agent.startShellTask("echo sdk-task-ok")
+    check tid > 0
+    for _ in 0 ..< 40:
+      let tasks = agent.listShellTasks()
+      if tasks.len > 0 and tasks[0]{"state"}.getStr() != "running":
+        break
+      sleep(50)
+    let logJson = agent.readShellTaskLog(tid)
+    check "sdk-task-ok" in logJson{"text"}.getStr()
+
+    # Cross-workspace session search.
+    let hits = agent.searchSessions("Step one", allWorkspaces = true)
+    check hits.len >= 1

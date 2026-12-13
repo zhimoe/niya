@@ -251,6 +251,44 @@ def main():
             response, _ = wait_response(client, 4)
             assert "result" in response, response
 
+            # Multi-frontend parity: security_mode, plan_mode, _niya/mode, _niya/plan, _niya/tasks, _niya/btw, _niya/search_sessions.
+            client.send({"jsonrpc": "2.0", "id": 40, "method": "session/set_config_option",
+                         "params": {"optionId": "security_mode", "value": "yolo"}})
+            response, _ = wait_response(client, 40)
+            assert "result" in response, response
+            client.send({"jsonrpc": "2.0", "id": 41, "method": "_niya/mode", "params": {}})
+            response, _ = wait_response(client, 41)
+            assert response["result"]["mode"] == "yolo", response
+            client.send({"jsonrpc": "2.0", "id": 42, "method": "_niya/mode", "params": {"mode": "auto"}})
+            response, _ = wait_response(client, 42)
+            assert response["result"]["mode"] == "auto", response
+
+            client.send({"jsonrpc": "2.0", "id": 43, "method": "_niya/plan", "params": {"action": "enter"}})
+            response, _ = wait_response(client, 43)
+            assert response["result"]["plan"]["active"] is True, response
+            client.send({"jsonrpc": "2.0", "id": 44, "method": "_niya/plan", "params": {"action": "exit"}})
+            response, _ = wait_response(client, 44)
+            assert response["result"]["plan"]["active"] is False, response
+
+            client.send({"jsonrpc": "2.0", "id": 45, "method": "_niya/tasks",
+                         "params": {"action": "run", "command": "echo acp-task-ok"}})
+            response, _ = wait_response(client, 45)
+            task_id = response["result"]["id"]
+            assert task_id > 0, response
+            client.send({"jsonrpc": "2.0", "id": 46, "method": "_niya/tasks", "params": {"action": "list"}})
+            response, _ = wait_response(client, 46)
+            assert any(t["id"] == task_id for t in response["result"]["tasks"]), response
+
+            client.send({"jsonrpc": "2.0", "id": 47, "method": "_niya/btw",
+                         "params": {"question": "quick side check"}})
+            response, _ = wait_response(client, 47)
+            assert "text" in response["result"], response
+
+            client.send({"jsonrpc": "2.0", "id": 48, "method": "_niya/search_sessions",
+                         "params": {"query": "hello", "allWorkspaces": True}})
+            response, _ = wait_response(client, 48)
+            assert len(response["result"]["sessions"]) >= 1, response
+
             client.send({"jsonrpc": "2.0", "id": 5, "method": "session/close",
                          "params": {"sessionId": session_id}})
             response, _ = wait_response(client, 5)

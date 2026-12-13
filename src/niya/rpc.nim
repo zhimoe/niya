@@ -1,7 +1,8 @@
 # Headless JSONL RPC mode (`niya --mode rpc`) compatible with Pi's stdin/stdout embedding protocol.
 
 import std/[atomics, deques, json, options, os, strutils]
-import ./[types, config, tools, skills, session, agent, event_json, state_json, rewind, utf8, taint, session_ops, turn_runner]
+import ./[types, config, trust, tools, skills, session, agent, event_json, state_json, rewind,
+          utf8, taint, session_ops, turn_runner, shell_tasks]
 
 type
   RpcInputKind = enum
@@ -72,6 +73,15 @@ proc rpcErr(reqId: JsonNode, command: string, message: string): JsonNode =
 
 proc runRpcMode*(rt: AgentRuntime): int =
   ## Dispatch JSONL commands and poll prompt controls while the model or a dialog is waiting.
+  let createdShellTasks = rt.shellTasks.isNil
+  if createdShellTasks:
+    rt.shellTasks = newShellTaskManager()
+    if not rt.noTools:
+      rt.toolRegistry.enableShellTaskParameters()
+  defer:
+    if createdShellTasks and not rt.shellTasks.isNil:
+      rt.shellTasks.close()
+      rt.shellTasks = nil
   let inputBox = cast[ptr RpcInputBox](allocShared0(sizeof(RpcInputBox)))
   inputBox.ch.open(64)
   inputBox.refs.store(2, moRelease)
@@ -196,10 +206,20 @@ proc runRpcMode*(rt: AgentRuntime): int =
     for q in questions:
       let reqUuid = "rpc_ui_" & genShortId()
       var opts = newJArray()
-      for opt in q.options: opts.add(%opt.label)
+      var optionItems = newJArray()
+      for opt in q.options:
+        opts.add(%opt.label)
+        optionItems.add(%*{"label": opt.label, "description": opt.description})
       writeRpcLine(%*{
-        "type": "extension_ui_request", "id": reqUuid, "method": "select",
-        "title": q.question, "options": opts
+        "type": "extension_ui_request",
+        "id": reqUuid,
+        "method": (if q.multiSelect: "multiselect" else: "select"),
+        "title": q.question,
+        "header": q.header,
+        "multiSelect": q.multiSelect,
+        "allowOther": q.allowOther,
+        "options": opts,
+        "optionItems": optionItems
       })
       var answer = AskQuestionAnswer(id: q.id, question: q.question, cancelled: true)
       while not inputClosed and (currentAbort.isNil or not currentAbort.aborted):
@@ -209,10 +229,20 @@ proc runRpcMode*(rt: AgentRuntime): int =
         let cmd = parsed.get
         if cmd.kind == "extension_ui_response" and cmd.id.getStr("") == reqUuid:
           answer.cancelled = cmd.payload{"cancelled"}.getBool(false)
-          let value = cmd.payload{"value"}.getStr("")
-          if not answer.cancelled and value.len > 0:
-            answer.selected = @[value]
-            answer.customText = value
+          if not answer.cancelled:
+            let valsNode = cmd.payload{"values"}
+            if not valsNode.isNil and valsNode.kind == JArray:
+              for v in valsNode.items:
+                if v.kind == JString and v.getStr().len > 0:
+                  answer.selected.add(v.getStr())
+            let value = cmd.payload{"value"}.getStr("")
+            if value.len > 0:
+              if answer.selected.len == 0:
+                answer.selected = @[value]
+              answer.customText = value
+            let custom = cmd.payload{"customText"}.getStr("")
+            if custom.len > 0:
+              answer.customText = custom
           break
         if not handlePromptControl(cmd):
           deferred.addLast(cmd)
@@ -220,7 +250,36 @@ proc runRpcMode*(rt: AgentRuntime): int =
       if answer.cancelled:
         break
 
+  proc askPermissionOverRpc(action: PermissionAction, target, reason: string): PermissionDecision =
+    let reqUuid = "rpc_perm_" & genShortId()
+    writeRpcLine(%*{
+      "type": "extension_ui_request",
+      "id": reqUuid,
+      "method": "confirm_permission",
+      "title": reason,
+      "action": $action,
+      "target": target,
+      "options": ["allow", "allow_session", "deny"]
+    })
+    while not inputClosed and (currentAbort.isNil or not currentAbort.aborted):
+      let parsed = decodeCommand(inputBox.ch.recv())
+      if parsed.isNone:
+        continue
+      let cmd = parsed.get
+      if cmd.kind == "extension_ui_response" and cmd.id.getStr("") == reqUuid:
+        if cmd.payload{"cancelled"}.getBool(false):
+          return pdDeny
+        let raw = cmd.payload{"value"}.getStr(cmd.payload{"decision"}.getStr("deny")).toLowerAscii()
+        return case raw
+          of "allow", "allow_once": pdAllow
+          of "allow_session", "allow_always": pdAllowSession
+          else: pdDeny
+      if not handlePromptControl(cmd):
+        deferred.addLast(cmd)
+    pdDeny
+
   let originalAsk = rt.askQuestion
+  let originalSecPrompt = if not rt.security.isNil: rt.security.prompt else: nil
 
   while deferred.len > 0 or not inputClosed:
     let parsed = if deferred.len > 0: some(deferred.popFirst()) else: decodeCommand(inputBox.ch.recv())
@@ -246,7 +305,8 @@ proc runRpcMode*(rt: AgentRuntime): int =
         prompt.text,
         extraImages = prompt.images,
         abort = currentAbort,
-        bridgeAsk = true
+        bridgeAsk = true,
+        bridgePermission = true
       )
       defer:
         currentAbort.aborted = true
@@ -260,10 +320,15 @@ proc runRpcMode*(rt: AgentRuntime): int =
           elif ev.kind == aekCompaction: compacting = false
           emitAgentEventJson(ev)
         let modal = runner.takeInteraction()
-        if not modal.isNil and modal.kind == tikAskQuestion:
-          let ans = if originalAsk.isNil: askOverRpc(modal.questions)
-            else: originalAsk(modal.questions)
-          runner.replyAsk(modal, ans)
+        if not modal.isNil:
+          if modal.kind == tikAskQuestion:
+            let ans = if originalAsk.isNil: askOverRpc(modal.questions)
+              else: originalAsk(modal.questions)
+            runner.replyAsk(modal, ans)
+          elif modal.kind == tikPermission:
+            let dec = if originalSecPrompt.isNil: askPermissionOverRpc(modal.action, modal.target, modal.reason)
+              else: originalSecPrompt(modal.action, modal.target, modal.reason)
+            runner.replyPermission(modal, dec)
         discard drainActiveInput()
         if runner.isFinished():
           for ev in runner.drainEvents():
@@ -533,6 +598,100 @@ proc runRpcMode*(rt: AgentRuntime): int =
         writeRpcLine(rpcErr(reqId, "export_html", res.error))
       else:
         writeRpcLine(rpcOk(reqId, "export_html", %*{ "path": res.value }))
+
+    of "set_security_mode":
+      let res = opSetSecurityMode(rt, cmdNode{"mode"}.getStr(""))
+      if not res.ok:
+        writeRpcLine(rpcErr(reqId, cmdType, res.error))
+      else:
+        writeRpcLine(rpcOk(reqId, cmdType, %*{"mode": $res.value}))
+
+    of "cycle_security_mode":
+      let res = opCycleSecurityMode(rt)
+      if not res.ok:
+        writeRpcLine(rpcErr(reqId, cmdType, res.error))
+      else:
+        writeRpcLine(rpcOk(reqId, cmdType, %*{"mode": $res.value}))
+
+    of "get_plan":
+      writeRpcLine(rpcOk(reqId, cmdType, opGetPlan(rt)))
+
+    of "set_plan_mode":
+      let res = opSetPlanMode(rt, cmdNode{"enabled"}.getBool(true))
+      writeRpcLine(rpcOk(reqId, cmdType, res.value))
+
+    of "approve_plan":
+      let res = opApprovePlan(rt)
+      if not res.ok:
+        writeRpcLine(rpcErr(reqId, cmdType, res.error))
+      else:
+        writeRpcLine(rpcOk(reqId, cmdType, %*{
+          "planText": res.value.planText,
+          "version": res.value.version,
+          "prompt": res.value.prompt
+        }))
+
+    of "handoff_plan":
+      let res = opHandoffPlan(rt, cmdNode{"notes"}.getStr(""))
+      if not res.ok:
+        writeRpcLine(rpcErr(reqId, cmdType, res.error))
+      else:
+        writeRpcLine(rpcOk(reqId, cmdType, %*{
+          "sessionId": res.value.sessionId,
+          "planText": res.value.planText,
+          "prompt": res.value.handoffPrompt
+        }))
+
+    of "list_tasks":
+      writeRpcLine(rpcOk(reqId, cmdType, %*{"tasks": opListShellTasks(rt)}))
+
+    of "run_task":
+      let permCb: PermissionPromptCallback = if originalSecPrompt.isNil:
+          proc(a: PermissionAction, t, r: string): PermissionDecision {.closure.} = askPermissionOverRpc(a, t, r)
+        else: originalSecPrompt
+      let res = opStartShellTask(rt, cmdNode{"command"}.getStr(""), permCb)
+      if not res.ok:
+        writeRpcLine(rpcErr(reqId, cmdType, res.error))
+      else:
+        writeRpcLine(rpcOk(reqId, cmdType, res.value))
+
+    of "task_log":
+      let res = opReadShellTaskLog(rt, cmdNode{"id"}.getInt(0))
+      if not res.ok:
+        writeRpcLine(rpcErr(reqId, cmdType, res.error))
+      else:
+        writeRpcLine(rpcOk(reqId, cmdType, res.value))
+
+    of "stop_task":
+      let res = opStopShellTask(rt, cmdNode{"id"}.getInt(0))
+      if not res.ok:
+        writeRpcLine(rpcErr(reqId, cmdType, res.error))
+      else:
+        writeRpcLine(rpcOk(reqId, cmdType, res.value))
+
+    of "merge_agent_worktree", "discard_agent_worktree":
+      let action = if cmdType == "merge_agent_worktree": "merge" else: "discard"
+      let res = opManageAgentWorktree(rt, cmdNode{"id"}.getStr(""), action)
+      if not res.ok:
+        writeRpcLine(rpcErr(reqId, cmdType, res.error))
+      else:
+        writeRpcLine(rpcOk(reqId, cmdType, res.value))
+
+    of "search_sessions":
+      let hits = opSearchSessions(rt, cmdNode{"query"}.getStr(""),
+        allWorkspaces = cmdNode{"allWorkspaces"}.getBool(true),
+        limit = cmdNode{"limit"}.getInt(50))
+      var arr = newJArray()
+      for hit in hits:
+        arr.add(searchHitToJson(hit))
+      writeRpcLine(rpcOk(reqId, cmdType, %*{"sessions": arr}))
+
+    of "btw":
+      let res = opSideQuestion(rt, cmdNode{"question"}.getStr(cmdNode{"message"}.getStr("")))
+      if not res.ok:
+        writeRpcLine(rpcErr(reqId, cmdType, res.error))
+      else:
+        writeRpcLine(rpcOk(reqId, cmdType, res.value))
 
     of "get_commands":
       var cArr = newJArray()

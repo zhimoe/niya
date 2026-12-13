@@ -1,7 +1,8 @@
 # Transport-neutral session and runtime domain operations shared by TUI, RPC, HTTP, ACP, and SDK.
 
 import std/[json, options, strutils, tables]
-import ./[types, config, trust, provider, session, agent, state_json, file_snapshots, rewind, goal, plan_state]
+import ./[types, config, trust, provider, session, agent, state_json, file_snapshots, rewind,
+          goal, plan_state, shell_tasks, subagents, tools]
 
 type
   SessionOpErrorKind* = enum
@@ -463,3 +464,133 @@ proc opHandoffPlan*(rt: AgentRuntime, extraNotes = ""):
     opOk((sessionId: rt.session.id, planText: sourcePlan, handoffPrompt: prompt))
   except CatchableError as e:
     opErr[tuple[sessionId, planText, handoffPrompt: string]](soekIoError, e.msg)
+
+proc opSetPlanMode*(rt: AgentRuntime, enabled: bool): SessionOpResult[JsonNode] =
+  if enabled:
+    rt.enterPlanMode()
+  else:
+    rt.exitPlanMode()
+  opOk(opGetPlan(rt))
+
+proc opApprovePlan*(rt: AgentRuntime):
+    SessionOpResult[tuple[planText: string, version: int, prompt: string]] =
+  let wasPlanMode = rt.planMode
+  let (planText, planVersion) = rt.approvePlanDraft()
+  if not wasPlanMode or planText.len == 0 or planVersion == 0:
+    return opErr[tuple[planText: string, version: int, prompt: string]](
+      soekNotFound, "No drafted plan found to approve.")
+  let prompt = "The implementation plan below has been approved. Exit planning and execute it now.\n" &
+    "Write tools are enabled. Implement all planned changes directly, verify them, and report the outcome.\n\n" &
+    "--- Approved Plan ---\n" & planText
+  opOk((planText: planText, version: planVersion, prompt: prompt))
+
+proc shellTaskInfoToJson*(task: ShellTaskInfo): JsonNode =
+  %*{
+    "id": task.id,
+    "command": task.command,
+    "logPath": task.logPath,
+    "state": $task.state,
+    "exitCode": task.exitCode,
+    "error": task.error
+  }
+
+proc opListShellTasks*(rt: AgentRuntime): JsonNode =
+  result = newJArray()
+  if rt.shellTasks.isNil:
+    return
+  for task in rt.shellTasks.list():
+    result.add(shellTaskInfoToJson(task))
+
+proc opStartShellTask*(rt: AgentRuntime, command: string,
+                       prompt: PermissionPromptCallback = nil): SessionOpResult[JsonNode] =
+  let cleaned = command.strip()
+  if cleaned.len == 0:
+    return opErr[JsonNode](soekInvalidArgs, "command is required")
+  if rt.planMode:
+    return opErr[JsonNode](soekConflict, "Background shell commands are disabled in read-only Plan Mode.")
+  if rt.shellTasks.isNil:
+    rt.shellTasks = newShellTaskManager()
+  try:
+    let effectivePrompt = if not prompt.isNil: prompt
+      elif not rt.security.isNil: rt.security.prompt
+      else: nil
+    let id = rt.shellTasks.startUserShellTask(cleaned, rt.cfg.cwd, rt.cfg.settings,
+      rt.security, effectivePrompt)
+    opOk(%*{"id": id, "status": "running"})
+  except CatchableError as e:
+    opErr[JsonNode](soekIoError, e.msg)
+
+proc opReadShellTaskLog*(rt: AgentRuntime, id: int): SessionOpResult[JsonNode] =
+  if id <= 0:
+    return opErr[JsonNode](soekInvalidArgs, "task id must be a positive integer")
+  if rt.shellTasks.isNil:
+    return opErr[JsonNode](soekNotFound, "Unknown shell task #" & $id)
+  let tail = rt.shellTasks.readTail(id)
+  if tail.error.len > 0:
+    return opErr[JsonNode](soekNotFound, tail.error)
+  opOk(%*{
+    "task": shellTaskInfoToJson(tail.task),
+    "text": tail.text,
+    "truncated": tail.truncated,
+    "diskCapped": tail.diskCapped
+  })
+
+proc opStopShellTask*(rt: AgentRuntime, id: int): SessionOpResult[JsonNode] =
+  if id <= 0:
+    return opErr[JsonNode](soekInvalidArgs, "task id must be a positive integer")
+  if rt.shellTasks.isNil:
+    return opErr[JsonNode](soekNotFound, "Unknown shell task #" & $id)
+  let err = rt.shellTasks.stop(id)
+  if err.len > 0:
+    let kind = if err.startsWith("Unknown"): soekNotFound else: soekConflict
+    return opErr[JsonNode](kind, err)
+  opOk(%*{"id": id, "stopping": true})
+
+proc opManageAgentWorktree*(rt: AgentRuntime, id, action: string): SessionOpResult[JsonNode] =
+  let cleanedId = id.strip()
+  if cleanedId.len == 0:
+    return opErr[JsonNode](soekInvalidArgs, "agent id is required")
+  if rt.planMode:
+    return opErr[JsonNode](soekConflict,
+      "worktree " & action & " is unavailable in read-only Plan Mode.")
+  let mgr = rt.getSubagentManager()
+  if mgr.isNil:
+    return opErr[JsonNode](soekNotFound, "No subagents have been started in this session.")
+  let reply = case action.toLowerAscii()
+    of "merge": mgr.mergeAgentWorktree(cleanedId)
+    of "discard": mgr.discardAgentWorktree(cleanedId)
+    else:
+      return opErr[JsonNode](soekInvalidArgs, "Unknown worktree action: " & action)
+  let text = collectText(reply.content)
+  if reply.isError:
+    let kind = if "Unknown" in text or "not found" in text.toLowerAscii(): soekNotFound else: soekConflict
+    return opErr[JsonNode](kind, text)
+  let parsed = try: parseJson(text) except CatchableError: %*{"message": text}
+  opOk(parsed)
+
+proc opSideQuestion*(rt: AgentRuntime, question: string,
+                     abort: AbortFlag = nil): SessionOpResult[JsonNode] =
+  let cleaned = question.strip()
+  if cleaned.len == 0:
+    return opErr[JsonNode](soekInvalidArgs, "question is required")
+  let reply = rt.askSideQuestion(cleaned, abort = abort)
+  if reply.stopReason == srAborted:
+    return opErr[JsonNode](soekConflict, "Side question aborted")
+  if reply.stopReason == srError:
+    return opErr[JsonNode](soekInternal, reply.errorMessage)
+  opOk(%*{
+    "text": collectText(reply.assistantBlocks),
+    "usage": reply.usage.toJson()
+  })
+
+proc searchHitToJson*(hit: SessionSearchHit): JsonNode =
+  %*{
+    "sessionId": hit.summary.id,
+    "filePath": hit.summary.filePath,
+    "cwd": hit.summary.cwd,
+    "displayName": hit.summary.displayName,
+    "timestamp": hit.summary.timestamp,
+    "messageCount": hit.summary.messageCount,
+    "snippet": hit.snippet,
+    "matchedInBody": hit.matchedInBody
+  }
