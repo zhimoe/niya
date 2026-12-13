@@ -1165,7 +1165,8 @@ proc execShellCommon(shellKind: string, exe: string, baseArgs: seq[string], args
     let env = buildChildEnv(ctx)
     if background:
       if ctx.abort.pollAbort(): return errorOutput("Command aborted by user")
-      let id = ctx.shellTasks.start(rawCmd, spawnExe, ctx.cwd, spawnArgs, env, timeoutSec)
+      let id = ctx.shellTasks.start(rawCmd, spawnExe, ctx.cwd, spawnArgs, env, timeoutSec,
+        redactSecrets = ctx.settings.safety.redactSecrets)
       return okTextOutput($(%*{"id": id, "status": "running"}))
     let spillDir = if not ctx.security.isNil and ctx.security.sandboxTempDir.len > 0:
         ctx.security.sandboxTempDir
@@ -1233,7 +1234,8 @@ proc startUserShellTask*(manager: ShellTaskManager, command, cwd: string, settin
   if deny.len > 0:
     raise newException(IOError, deny)
   let (exe, args) = prepareUserShell(command, cwd, settings, policy)
-  manager.start(command, exe, cwd, args, policy.processEnvironment())
+  manager.start(command, exe, cwd, args, policy.processEnvironment(),
+    redactSecrets = settings.safety.redactSecrets)
 
 proc runUserShell*(command, cwd: string, settings: NiyaSettings, policy: SecurityPolicy,
                    abort: AbortFlag, timeoutSec = 0.0,

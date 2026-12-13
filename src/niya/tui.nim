@@ -4,7 +4,7 @@ import std/[algorithm, atomics, base64, json, monotimes, options, os, osproc, se
 when not defined(windows):
   from std/posix import STDOUT_FILENO, SIGTERM, SIGHUP, write, exitnow, signal
 from std/unicode import toLower
-import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, event_json, terminal_io, keybindings, editor, markdown, viewport, utf8, release_info, herdr, program_status, workspace_diff, subagents, subagent_profiles, rewind, taint, goal, session_ops, turn_runner, jsonschema, shell_tasks]
+import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, event_json, terminal_io, keybindings, editor, markdown, viewport, utf8, release_info, herdr, program_status, workspace_diff, subagents, subagent_profiles, rewind, taint, goal, plan_state, session_ops, turn_runner, jsonschema, shell_tasks]
 
 type
   DraftImage = object
@@ -28,9 +28,9 @@ type
     contextPct: int
     activeTailLines*: seq[string]
     queuedShellCommands: seq[string]
-    shellTasksOpen, shellTaskLogOpen: bool
-    shellTaskIndex, drawnShellTaskCount: int
-    shellTaskNotice: string
+    shellTasksOpen*, shellTaskLogOpen*: bool
+    shellTaskIndex*, shellTaskSelectedId*, shellTaskLogScrollUp*, drawnShellTaskCount: int
+    shellTaskNotice*: string
     nextShellTaskPaint: MonoTime
     draftImages: seq[DraftImage]
     attachmentIndex: int
@@ -142,13 +142,14 @@ proc buildSlashCommandDefs*(rt: AgentRuntime): seq[SlashCommandDef] =
     SlashCommandDef(name: "thinking", argumentHint: "[level]", description: "Set reasoning level (off, low, medium, high, xhigh, max)", source: "builtin"),
     SlashCommandDef(name: "copy", argumentHint: "[last|code|diff|<N>]", description: "Copy last reply, fenced code block, or edit diff", source: "builtin"),
     SlashCommandDef(name: "diff", description: "Show staged, unstaged, and untracked workspace changes", source: "builtin"),
-    SlashCommandDef(name: "plan", argumentHint: "[task|approve|off]", description: "Toggle read-only Plan Mode or draft & approve an execution plan", source: "builtin"),
+    SlashCommandDef(name: "plan", argumentHint: "[task|approve|handoff|show|off]", description: "Read-only Plan Mode, approve, handoff to fresh session, or view saved plan", source: "builtin"),
+    SlashCommandDef(name: "btw", argumentHint: "<question>", description: "Ask a standalone side question without modifying session history", source: "builtin"),
     SlashCommandDef(name: "review", argumentHint: "[base-ref]", description: "Run read-only code review on current diff or base ref", source: "builtin"),
     SlashCommandDef(name: "expand", argumentHint: "[last|all|collapse]", description: "Expand or collapse transcript details (or press Ctrl+O)", source: "builtin"),
     SlashCommandDef(name: "paste", argumentHint: "[clear]", description: "Attach PNG image from OS clipboard (or press Ctrl+V)", source: "builtin"),
-    SlashCommandDef(name: "search", argumentHint: "[query]", description: "Search the full active conversation", source: "builtin"),
+    SlashCommandDef(name: "search", argumentHint: "[--all] [query]", description: "Search active conversation or all workspace sessions (--all)", source: "builtin"),
     SlashCommandDef(name: "new", description: "Start a brand-new session", source: "builtin"),
-    SlashCommandDef(name: "resume", description: "Select and resume a saved session", source: "builtin"),
+    SlashCommandDef(name: "resume", argumentHint: "[--all|query]", description: "Select and resume a saved session (add --all or query for cross-workspace)", source: "builtin"),
     SlashCommandDef(name: "tree", description: "Navigate session tree and switch branches", source: "builtin"),
     SlashCommandDef(name: "rewind", argumentHint: "[entryId]", description: "Rewind conversation and tracked files", source: "builtin"),
     SlashCommandDef(name: "goal", argumentHint: "[condition|cancel|pause|resume]", description: "Arm a verified completion goal", source: "builtin"),
@@ -478,29 +479,53 @@ proc shellTaskLogLines(tail: ShellTaskLog): seq[string] =
   else:
     result.add(stripAnsi(tail.text).strip(leading = false, chars = {'\n'}).split('\n'))
 
-proc renderShellTasks(vp: DockViewport, width, rows: int): seq[string] =
+proc resolveSelectedShellTaskIndex(vp: DockViewport, tasks: seq[ShellTaskInfo]): int =
+  if tasks.len == 0:
+    vp.shellTaskIndex = 0
+    vp.shellTaskSelectedId = 0
+    return -1
+  if vp.shellTaskSelectedId > 0:
+    for i, task in tasks:
+      if task.id == vp.shellTaskSelectedId:
+        vp.shellTaskIndex = i
+        return i
+  let idx = clamp(vp.shellTaskIndex, 0, tasks.high)
+  vp.shellTaskIndex = idx
+  vp.shellTaskSelectedId = tasks[idx].id
+  idx
+
+proc renderShellTasks*(vp: DockViewport, width, rows: int): seq[string] =
   let manager = vp.rt.shellTasks
   let tasks = manager.list()
-  let viewingLog = vp.shellTaskLogOpen and tasks.len > 0
-  let footer = if viewingLog: "Esc back · X stop · P copy log path"
+  let index = vp.resolveSelectedShellTaskIndex(tasks)
+  let viewingLog = vp.shellTaskLogOpen and index >= 0
+  var footer = if viewingLog: "↑/↓/PgUp/PgDn scroll · End tail · Esc back · X stop · P copy log path"
                else: "↑/↓ select · Enter output · X stop · Esc close"
   result = @[styleBold("  Shell tasks")]
   let bodyRows = max(0, rows - 2 - ord(vp.shellTaskNotice.len > 0))
-  if tasks.len == 0:
+  if index < 0:
     if bodyRows > 0: result.add(styleMuted("  /tasks run <command> starts a background task"))
   else:
-    let index = min(vp.shellTaskIndex, tasks.high)
     if viewingLog:
       let task = tasks[index]
       let tail = manager.readTail(task.id)
       if bodyRows > 0:
         result.add("  " & shellTaskRow(task))
       if bodyRows > 1:
-        result.add(styleMuted("  " & tail.task.logPath))
+        var meta = tail.task.logPath
+        if tail.diskCapped: meta.add("  [capped]")
+        elif tail.truncated: meta.add("  [tail]")
+        result.add(styleMuted("  " & meta))
       let lines = shellTaskLogLines(tail)
       let shown = max(0, bodyRows - 2)
-      for i in max(0, lines.len - shown) ..< lines.len:
+      let maxScroll = max(0, lines.len - shown)
+      vp.shellTaskLogScrollUp = clamp(vp.shellTaskLogScrollUp, 0, maxScroll)
+      let endIdx = lines.len - vp.shellTaskLogScrollUp
+      let startIdx = max(0, endIdx - shown)
+      for i in startIdx ..< endIdx:
         result.add("  " & lines[i])
+      if vp.shellTaskLogScrollUp > 0:
+        footer = "lines " & $(startIdx + 1) & "-" & $endIdx & "/" & $lines.len & " · " & footer
     else:
       let start = max(0, index - bodyRows + 1)
       for i in start ..< min(tasks.len, start + bodyRows):
@@ -514,22 +539,49 @@ proc renderShellTasks(vp: DockViewport, width, rows: int): seq[string] =
   for line in result.mitems:
     line = fitScreenRow(line, width)
 
-proc handleShellTaskKey(vp: DockViewport, ev: KeyEvent) =
+proc handleShellTaskKey*(vp: DockViewport, ev: KeyEvent) =
   let tasks = vp.rt.shellTasks.list()
+  let index = vp.resolveSelectedShellTaskIndex(tasks)
   vp.shellTaskNotice = ""
   case ev.kind
   of kkEscape, kkCtrlC:
-    if vp.shellTaskLogOpen: vp.shellTaskLogOpen = false
-    else: vp.shellTasksOpen = false
-  of kkUp, kkDown, kkScrollUp, kkScrollDown:
-    if not vp.shellTaskLogOpen and tasks.len > 0:
-      let step = if ev.kind in {kkUp, kkScrollUp}: -1 else: 1
-      vp.shellTaskIndex = clamp(vp.shellTaskIndex + step, 0, tasks.high)
+    if vp.shellTaskLogOpen:
+      vp.shellTaskLogOpen = false
+      vp.shellTaskLogScrollUp = 0
+    else:
+      vp.shellTasksOpen = false
+  of kkUp, kkDown, kkScrollUp, kkScrollDown, kkPageUp, kkPageDown, kkHome, kkEnd:
+    if index < 0: return
+    if vp.shellTaskLogOpen:
+      case ev.kind
+      of kkUp: vp.shellTaskLogScrollUp += 1
+      of kkDown: vp.shellTaskLogScrollUp = max(0, vp.shellTaskLogScrollUp - 1)
+      of kkScrollUp: vp.shellTaskLogScrollUp += 3
+      of kkScrollDown: vp.shellTaskLogScrollUp = max(0, vp.shellTaskLogScrollUp - 3)
+      of kkPageUp: vp.shellTaskLogScrollUp += 10
+      of kkPageDown: vp.shellTaskLogScrollUp = max(0, vp.shellTaskLogScrollUp - 10)
+      of kkHome: vp.shellTaskLogScrollUp = high(int) div 4
+      of kkEnd: vp.shellTaskLogScrollUp = 0
+      else: discard
+    else:
+      let step = case ev.kind
+        of kkUp, kkScrollUp: -1
+        of kkDown, kkScrollDown: 1
+        of kkPageUp: -5
+        of kkPageDown: 5
+        of kkHome: -tasks.len
+        of kkEnd: tasks.len
+        else: 0
+      let nextIdx = clamp(index + step, 0, tasks.high)
+      vp.shellTaskIndex = nextIdx
+      vp.shellTaskSelectedId = tasks[nextIdx].id
   of kkEnter:
-    if tasks.len > 0: vp.shellTaskLogOpen = true
+    if index >= 0:
+      vp.shellTaskLogOpen = true
+      vp.shellTaskLogScrollUp = 0
   of kkChar:
-    if tasks.len == 0: return
-    let task = tasks[min(vp.shellTaskIndex, tasks.high)]
+    if index < 0: return
+    let task = tasks[index]
     case ev.text.toLowerAscii()
     of "x":
       let error = vp.rt.shellTasks.stop(task.id)
@@ -1303,12 +1355,18 @@ proc showConversationMatch(vp: DockViewport, item: ConversationSearchItem, query
   vp.transcript.scrollToBottom()
   vp.printAboveDock(lines)
 
-proc pickSavedSession*(sessions: openArray[SessionSummaryInfo]): int =
+proc pickSavedSession*(sessions: openArray[SessionSummaryInfo],
+                       showWorkspace = false,
+                       title = "Resume session",
+                       initialQuery = ""): int =
   var options: seq[QuestionOption]
   for info in sessions:
+    let wsTag = if showWorkspace and info.cwd.len > 0:
+        "[" & lastPathPart(info.cwd) & "] "
+      else: ""
     options.add(QuestionOption(label: info.displayName,
-      description: info.id & " · " & $info.messageCount & " messages · " & info.timestamp))
-  selectSearchableOption("Resume session", options)
+      description: wsTag & info.id & " · " & $info.messageCount & " messages · " & info.timestamp))
+  selectSearchableOption(title, options, initialQuery)
 
 proc usageDelta(after, before: Usage): Usage =
   Usage(
@@ -1875,7 +1933,7 @@ const helpSections: seq[HelpSection] = @[
     ("/tree · /fork · /rewind", "Switch branch, fork the session, or rewind files"),
     ("/status · /session · /compact", "Show runtime status, tokens, memory, or compact context"),
     ("/name <title>", "Set display title for the current session"),
-    ("/search [query]", "Find text in this conversation"),
+    ("/search [--all] [query]", "Find text in this conversation or across all workspace sessions"),
     ("/export [path]", "Export as .html, .md, or .jsonl"),
   ]),
   ("Model", @[
@@ -1885,7 +1943,8 @@ const helpSections: seq[HelpSection] = @[
   ]),
   ("Work", @[
     ("/mode [auto|yolo]", "Switch permission mode (Shift+Tab toggles)"),
-    ("/plan [task|approve|off]", "Read-only plan mode. Approve before it runs"),
+    ("/plan [task|approve|handoff|show|off]", "Read-only plan mode; approve or hand off to a fresh session"),
+    ("/btw <question>", "Ask a quick side question without altering session history"),
     ("/review [base-ref]", "Read-only review of the workspace diff"),
     ("/goal · /agents", "Run a verified goal or manage subagents"),
     ("/tasks [run <command>]", "Start, view, or stop background shell tasks"),
@@ -3029,13 +3088,35 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           rt.exitPlanMode()
           vp.printAboveDock("  " & styleSuccess("✓ Exited Plan Mode (write tools restored)."))
           vp.redrawDock()
+        elif lowArg == "show":
+          let planText = if rt.lastPlanText.strip().len > 0: rt.lastPlanText.strip()
+            elif not rt.planStore.isNil: rt.planStore.currentPlanText()
+            else: ""
+          if planText.len == 0:
+            vp.printAboveDock("  " & styleMuted("No drafted or approved plan saved for this session."))
+          else:
+            let label = if rt.lastPlanText.strip().len > 0:
+                "Draft plan (v" & $rt.planDraftVersion & ")"
+              else:
+                "Approved plan (v" & $(if not rt.planStore.isNil: rt.planStore.state.approvedVersion else: 1) & ")"
+            vp.printAboveDock("  " & styleBrand(label))
+            for line in renderMarkdownText(planText, max(40, cols - 4)).split('\n'):
+              vp.printAboveDock("  " & line)
+        elif lowArg == "handoff" or lowArg.startsWith("handoff "):
+          let notes = if arg.len > 7: arg[7 .. ^1].strip() else: ""
+          let handoffRes = opHandoffPlan(rt, notes)
+          if not handoffRes.ok:
+            vp.printAboveDock("  " & styleWarning(handoffRes.error))
+          else:
+            vp.restoreTranscript()
+            vp.redrawDock()
+            vp.printAboveDock("  " & styleSuccess("✓ Handed off plan into fresh session ") &
+              styleBold(handoffRes.value.sessionId))
+            if vp.fullScreen: vp.beginUserTurn("/plan handoff", cols)
+            runTurn(handoffRes.value.handoffPrompt, literalPrompt = true, consumeDraftImages = false)
         elif lowArg == "approve":
-          let planText = rt.lastPlanText.strip()
-          let planVersion = rt.planDraftVersion
           let wasPlanMode = rt.planMode
-          rt.exitPlanMode()
-          rt.lastPlanText.setLen(0)
-          rt.planDraftVersion = 0
+          let (planText, planVersion) = rt.approvePlanDraft()
           vp.redrawDock()
           if not wasPlanMode or planText.len == 0 or planVersion == 0:
             vp.printAboveDock("  " & styleWarning("No drafted plan found; write tools are now restored."))
@@ -3044,8 +3125,6 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
             runTurn(planExecutionPrompt(planText), literalPrompt = true, consumeDraftImages = false)
         else:
           rt.enterPlanMode()
-          rt.lastPlanText.setLen(0)
-          rt.planDraftVersion = 0
           vp.redrawDock()
           if vp.fullScreen: vp.beginUserTurn("/plan " & arg, cols)
           runTurn("Create a concise, structured implementation plan for the following task (read-only exploration only):\n\n" & arg,
@@ -3059,7 +3138,8 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
                 header: "Plan Approval",
                 question: "How would you like to proceed with this plan?",
                 options: @[
-                  QuestionOption(label: "Approve & Execute", description: "Exit read-only Plan Mode and implement the approved plan"),
+                  QuestionOption(label: "Approve & Execute", description: "Exit read-only Plan Mode and implement in this session"),
+                  QuestionOption(label: "Approve & Handoff", description: "Start a fresh session with the approved plan and clean context"),
                   QuestionOption(label: "Keep Planning", description: "Stay in read-only Plan Mode to refine the plan"),
                   QuestionOption(label: "Exit Plan Mode", description: "Restore write tools without starting execution")
                 ],
@@ -3071,16 +3151,63 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
             if not choice.cancelled and choice.selected.len > 0:
               case choice.selected[0]
               of "Approve & Execute":
-                rt.exitPlanMode()
+                let (approvedText, _) = rt.approvePlanDraft()
                 vp.redrawDock()
                 if vp.fullScreen: vp.beginUserTurn("/plan approve", cols)
-                runTurn(planExecutionPrompt(planText), literalPrompt = true, consumeDraftImages = false)
+                runTurn(planExecutionPrompt(approvedText), literalPrompt = true, consumeDraftImages = false)
+              of "Approve & Handoff":
+                let handoffRes = opHandoffPlan(rt)
+                if handoffRes.ok:
+                  vp.restoreTranscript()
+                  vp.redrawDock()
+                  vp.printAboveDock("  " & styleSuccess("✓ Handed off plan into fresh session ") &
+                    styleBold(handoffRes.value.sessionId))
+                  if vp.fullScreen: vp.beginUserTurn("/plan handoff", cols)
+                  runTurn(handoffRes.value.handoffPrompt, literalPrompt = true, consumeDraftImages = false)
+                else:
+                  vp.printAboveDock("  " & styleError(handoffRes.error))
               of "Exit Plan Mode":
                 rt.exitPlanMode()
                 vp.printAboveDock("  " & styleSuccess("✓ Exited Plan Mode."))
                 vp.redrawDock()
               else:
-                vp.printAboveDock("  " & styleMuted("Staying in read-only Plan Mode. Run `/plan approve` when ready."))
+                vp.printAboveDock("  " & styleMuted("Staying in read-only Plan Mode. Run `/plan approve` or `/plan handoff` when ready."))
+      of "/btw":
+        if arg.len == 0:
+          vp.printAboveDock("  " & styleBrand("Usage: /btw <question>"))
+        else:
+          reporter.report(hsWorking)
+          defer: reporter.report(hsIdle)
+          vp.workingStarted = getMonoTime()
+          vp.setWorkingStatus("Side question", "answering without modifying session")
+          vp.redrawDock()
+          vp.flushPaint(immediate = true)
+          let btwAbort = newAbortFlag()
+          var deferredBtw = ""
+          btwAbort.onIdle = proc(): bool =
+            var shouldAbort = sigintAbortRequested.load(moAcquire) or sigintExitRequested.load(moAcquire)
+            if vp.fullScreen:
+              if pollKeysDuringCommand(vp, deferredBtw):
+                shouldAbort = true
+            vp.refreshWorkingPaint()
+            shouldAbort
+          defer: btwAbort.onIdle = nil
+          let reply = rt.askSideQuestion(arg, abort = btwAbort)
+          vp.setWorkingStatus()
+          if btwAbort.aborted or reply.stopReason == srAborted:
+            vp.printAboveDock("  " & styleWarning("Side question cancelled."))
+          elif reply.stopReason == srError:
+            vp.printAboveDock("  " & styleError("Side question failed: " & reply.errorMessage))
+          else:
+            let answer = collectText(reply.assistantBlocks).strip()
+            vp.printAboveDock("  " & styleMuted("[btw] ") & styleBold(oneLine(arg)))
+            if answer.len == 0:
+              vp.printAboveDock("  " & styleMuted("(empty reply)"))
+            else:
+              for line in renderMarkdownText(answer, max(40, cols - 4)).split('\n'):
+                vp.printAboveDock("  " & line)
+          if deferredBtw.strip().len > 0:
+            runDeferredInput(deferredBtw, cols)
       of "/review":
         let baseRef = arg.strip()
         var sections: seq[WorkspaceDiffSection] = @[]
@@ -3139,6 +3266,45 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
             vp.printAboveDock("  " & styleSuccess("Attached clipboard image"))
         vp.redrawDock()
       of "/search":
+        let trimmedSearch = arg.strip()
+        let lowSearch = trimmedSearch.toLowerAscii()
+        if lowSearch == "--all" or lowSearch.startsWith("--all ") or
+            lowSearch == "--sessions" or lowSearch.startsWith("--sessions "):
+          let crossQuery = if lowSearch.startsWith("--sessions"):
+              (if trimmedSearch.len > 10: trimmedSearch[10 .. ^1].strip() else: "")
+            else:
+              (if trimmedSearch.len > 5: trimmedSearch[5 .. ^1].strip() else: "")
+          let hits = opSearchSessions(rt, crossQuery, allWorkspaces = true, limit = 50)
+          if hits.len == 0:
+            vp.printAboveDock("  " & styleMuted("No matching sessions found across workspaces."))
+          elif not supportsAnsiOutput():
+            for hit in hits:
+              let wsTag = if hit.summary.cwd.len > 0: "[" & lastPathPart(hit.summary.cwd) & "] " else: ""
+              vp.printAboveDock("  • " & styleBold(hit.summary.id) & " " & styleMuted(wsTag) & hit.snippet)
+          else:
+            var options: seq[QuestionOption] = @[]
+            for hit in hits:
+              let wsTag = if hit.summary.cwd.len > 0: "[" & lastPathPart(hit.summary.cwd) & "] " else: ""
+              options.add(QuestionOption(
+                label: hit.summary.displayName,
+                description: wsTag & hit.summary.id & " · " & hit.snippet
+              ))
+            suspendEditor()
+            let chosen = try:
+              selectSearchableOption("Search all workspace sessions", options)
+            finally:
+              resumeEditor()
+            if chosen >= 0:
+              let swRes = opSwitchSession(rt, hits[chosen].summary.filePath)
+              if swRes.ok:
+                vp.restoreTranscript()
+                vp.printAboveDock("  " & styleSuccess("✓ Resumed session ") & rt.session.id &
+                  (if hits[chosen].summary.cwd.len > 0: styleMuted(" (" & hits[chosen].summary.cwd & ")") else: ""))
+                for diagnostic in swRes.value:
+                  vp.printAboveDock("  " & styleWarning(diagnostic))
+              else:
+                vp.printAboveDock("  " & styleError(swRes.error))
+          continue
         let items = conversationSearchItems(rt.session)
         if items.len == 0:
           vp.printAboveDock("  " & styleMuted("No searchable conversation messages yet."))
@@ -3244,24 +3410,53 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
             let res = opSetThinkingLevel(rt, rawLv)
             vp.printAboveDock("  " & styleSuccess("✓ Thinking level: ") & styleBold($res.value))
       of "/login":
-        let prov = if arg.len > 0: arg else: rt.currentModel.provider
+        let loginParts = arg.splitWhitespace()
+        let prov = if loginParts.len > 0: loginParts[0] else: rt.currentModel.provider
+        let forceApiKey = loginParts.len > 1 and loginParts[1].toLowerAscii() in ["--api-key", "apikey", "key"]
         suspendEditor()
         var savedMsg = ""
         var loginStatus = psError
         try:
-          stdout.write("  " & styleBrand("Enter API key for '" & prov & "' (or !command / $ENV_VAR): "))
-          stdout.flushFile()
-          var k = ""
           programStatus.report(psWaitAuth)
-          if readSecretTerminalLine(k) and k.strip().len > 0:
-            saveApiKeyCredential(rt.cfg.agentDir, prov, k.strip())
-            rt.cfg.auth = loadAuthFile(rt.cfg.agentDir / "auth.json", rt.cfg.diagnostics)
-            rt.refreshStatusSnapshot()
-            ed.modelItems = buildModelAutocompleteItems(rt)
-            savedMsg = "  " & styleSuccess("✓ Saved credential for '" & prov & "' in " & (rt.cfg.agentDir / "auth.json"))
-            loginStatus = psDone
+          if supportsNativeOAuthLogin(prov) and not forceApiKey:
+            let device = requestKimiDeviceCode(rt.cfg)
+            if device.error.len > 0:
+              savedMsg = "  " & styleError(device.error)
+            else:
+              let url = if device.verificationUriComplete.len > 0: device.verificationUriComplete
+                else: device.verificationUri
+              stdout.writeLine("  " & styleBrand("Open this URL to sign in to '" & prov & "':"))
+              stdout.writeLine("    " & url)
+              if device.userCode.len > 0:
+                stdout.writeLine("  " & styleBrand("Code: ") & styleBold(device.userCode))
+              stdout.writeLine("  " & styleMuted("Waiting for browser authorization (Ctrl+C to cancel)..."))
+              stdout.flushFile()
+              let oauthAbort = newAbortFlag()
+              oauthAbort.onIdle = proc(): bool =
+                sigintAbortRequested.load(moAcquire) or sigintExitRequested.load(moAcquire)
+              let pollErr = pollKimiDeviceToken(rt.cfg, device, abort = oauthAbort)
+              if pollErr.isSome:
+                savedMsg = "  " & styleError(pollErr.get)
+                loginStatus = if oauthAbort.aborted: psIdle else: psError
+              else:
+                rt.cfg.auth = loadAuthFile(rt.cfg.agentDir / "auth.json", rt.cfg.diagnostics)
+                rt.refreshStatusSnapshot()
+                ed.modelItems = buildModelAutocompleteItems(rt)
+                savedMsg = "  " & styleSuccess("✓ Saved OAuth credential for '" & prov & "' in " & (rt.cfg.agentDir / "auth.json"))
+                loginStatus = psDone
           else:
-            loginStatus = psIdle
+            stdout.write("  " & styleBrand("Enter API key for '" & prov & "' (or !command / $ENV_VAR): "))
+            stdout.flushFile()
+            var k = ""
+            if readSecretTerminalLine(k) and k.strip().len > 0:
+              saveApiKeyCredential(rt.cfg.agentDir, prov, k.strip())
+              rt.cfg.auth = loadAuthFile(rt.cfg.agentDir / "auth.json", rt.cfg.diagnostics)
+              rt.refreshStatusSnapshot()
+              ed.modelItems = buildModelAutocompleteItems(rt)
+              savedMsg = "  " & styleSuccess("✓ Saved credential for '" & prov & "' in " & (rt.cfg.agentDir / "auth.json"))
+              loginStatus = psDone
+            else:
+              loginStatus = psIdle
         finally:
           programStatus.report(loginStatus)
           resumeEditor()
@@ -3622,6 +3817,8 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
             vp.shellTasksOpen = true
             vp.shellTaskLogOpen = false
             vp.shellTaskIndex = 0
+            vp.shellTaskSelectedId = 0
+            vp.shellTaskLogScrollUp = 0
             vp.shellTaskNotice = ""
             vp.mouseSelection = none(ScreenSelection)
             vp.redrawDock()
@@ -3708,13 +3905,26 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         else:
           vp.printAboveDock("  " & styleError("Failed to export session: " & expRes.error))
       of "/resume":
-        let sessions = opListSessions(rt)
+        let resumeArg = arg.strip()
+        let lowResume = resumeArg.toLowerAscii()
+        let crossWs = lowResume == "all" or lowResume == "--all" or resumeArg.len > 0
+        var sessions: seq[SessionSummaryInfo] = @[]
+        if lowResume == "all" or lowResume == "--all":
+          sessions = opListSessions(rt, allWorkspaces = true)
+        elif resumeArg.len > 0:
+          for hit in opSearchSessions(rt, resumeArg, allWorkspaces = true, limit = 50):
+            sessions.add(hit.summary)
+        else:
+          sessions = opListSessions(rt)
         if sessions.len == 0:
-          vp.printAboveDock("  " & styleBrand("No saved sessions found for this workspace."))
+          vp.printAboveDock("  " & styleBrand(
+            if crossWs: "No saved sessions matched across workspaces."
+            else: "No saved sessions found for this workspace."))
         else:
           suspendEditor()
           let chosen = try:
-            pickSavedSession(sessions)
+            pickSavedSession(sessions, showWorkspace = crossWs,
+              title = (if crossWs: "Resume session (all workspaces)" else: "Resume session"))
           finally:
             resumeEditor()
           if chosen >= 0:

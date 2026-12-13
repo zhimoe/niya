@@ -1057,6 +1057,121 @@ proc listSessions*(sessionsRoot: string, cwdFilter = ""): seq[SessionSummaryInfo
 
   result.sort(proc(a, b: SessionSummaryInfo): int = cmp(b.modifiedTime, a.modifiedTime))
 
+type
+  SessionSearchHit* = object
+    summary*: SessionSummaryInfo
+    snippet*: string
+    matchedInBody*: bool
+
+proc extractSessionLineText(line: string): string =
+  if line.len == 0: return ""
+  try:
+    let node = parseJson(replaceInvalidUtf8(stripUtf8Bom(line)))
+    if node.kind != JObject or node{"type"}.getStr("") != "message":
+      return ""
+    let msg = node{"message"}
+    if msg.isNil or msg.kind != JObject:
+      return ""
+    let content = msg{"content"}
+    if content.isNil: return ""
+    if content.kind == JString:
+      return content.getStr("")
+    if content.kind == JArray:
+      var parts: seq[string] = @[]
+      for item in content.items:
+        if item.kind == JObject and item{"type"}.getStr("") == "text":
+          let t = item{"text"}.getStr("")
+          if t.len > 0: parts.add(t)
+      return parts.join(" ")
+  except CatchableError:
+    discard
+
+proc makeSearchSnippet(text, firstTerm: string, maxLen = 120): string =
+  let collapsed = text.replace("\r\n", " ").replace("\n", " ").strip()
+  if collapsed.len <= maxLen:
+    return collapsed
+  let low = collapsed.toLowerAscii()
+  let pos = if firstTerm.len > 0: low.find(firstTerm) else: 0
+  let startPos = if pos < 0: 0 else: max(0, pos - 30)
+  let alignedStart = if startPos > 0: utf8BoundaryAfter(collapsed, startPos) else: 0
+  let endPos = min(collapsed.len, alignedStart + maxLen)
+  let alignedEnd = utf8BoundaryBefore(collapsed, endPos)
+  let prefix = if alignedStart > 0: "…" else: ""
+  let suffix = if alignedEnd < collapsed.len: "…" else: ""
+  prefix & collapsed[alignedStart ..< max(alignedStart, alignedEnd)] & suffix
+
+proc searchSessions*(sessionsRoot, query: string, cwdFilter = "",
+                     limit = 50): seq[SessionSearchHit] =
+  ## Search saved sessions across one workspace (`cwdFilter`) or all workspaces (`cwdFilter == ""`).
+  let sessions = listSessions(sessionsRoot, cwdFilter)
+  var terms: seq[string] = @[]
+  for tok in query.strip().toLowerAscii().splitWhitespace():
+    if tok.len > 0:
+      terms.add(tok)
+  let maxResults = max(1, limit)
+  if terms.len == 0:
+    for info in sessions:
+      result.add(SessionSearchHit(summary: info, snippet: info.displayName, matchedInBody: false))
+      if result.len >= maxResults:
+        break
+    return
+
+  const MaxBodyScanBytes = 512 * 1024
+  for info in sessions:
+    let metaLower = (info.displayName & " " & info.cwd & " " & info.id).toLowerAscii()
+    var allInMeta = true
+    for t in terms:
+      if t notin metaLower:
+        allInMeta = false
+        break
+    if allInMeta:
+      result.add(SessionSearchHit(
+        summary: info,
+        snippet: makeSearchSnippet(info.displayName, terms[0]),
+        matchedInBody: false
+      ))
+      if result.len >= maxResults:
+        break
+      continue
+
+    # Stream message text from the JSONL file up to MaxBodyScanBytes.
+    let nativePath = storagePath(info.filePath)
+    if not fileExists(nativePath):
+      continue
+    var remaining = terms
+    var matchedSnippet = ""
+    try:
+      let f = open(nativePath)
+      defer: f.close()
+      var scanned = 0
+      var line: string
+      while scanned < MaxBodyScanBytes and f.readLine(line):
+        scanned += line.len + 1
+        let text = extractSessionLineText(line)
+        if text.len == 0:
+          continue
+        let lowerText = text.toLowerAscii()
+        var nextRemaining: seq[string] = @[]
+        for t in remaining:
+          if t in metaLower or t in lowerText:
+            if matchedSnippet.len == 0 and t in lowerText:
+              matchedSnippet = makeSearchSnippet(text, t)
+          else:
+            nextRemaining.add(t)
+        remaining = nextRemaining
+        if remaining.len == 0:
+          break
+    except CatchableError:
+      continue
+    if remaining.len == 0:
+      result.add(SessionSearchHit(
+        summary: info,
+        snippet: (if matchedSnippet.len > 0: matchedSnippet else: info.displayName),
+        matchedInBody: true
+      ))
+      if result.len >= maxResults:
+        break
+
 proc findSessionByExactId*(sessionsRoot, cwd, id: string): Option[string] =
   ## Read session headers in the current workspace. Prefer the newest log if an
   ## older version created multiple files with the same ID.

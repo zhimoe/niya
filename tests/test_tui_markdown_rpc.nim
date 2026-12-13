@@ -1,7 +1,7 @@
 # Comprehensive unit & E2E tests for TUI width/wrapping, InputEditor, Markdown/Syntax renderer, Gemini SSE, Prompt Templates, Fuzzy Edit, Session Tree/Export, and `--mode rpc`.
 
 import std/[json, options, os, osproc, sequtils, streams, strutils, tables, unittest]
-import ../src/niya/[amber_theme, types, config, trust, provider, tools, skills, mcp, session, agent, subagents, terminal_io, keybindings, editor, markdown, viewport, tui, session_ops, rewind, workspace_diff, prompt]
+import ../src/niya/[amber_theme, types, config, trust, provider, tools, skills, mcp, session, agent, subagents, shell_tasks, terminal_io, keybindings, editor, markdown, viewport, tui, session_ops, rewind, workspace_diff, prompt]
 
 proc readRpcOutput(stream: Stream): string =
   ## Windows pipes can return a short read between two JSONL responses.
@@ -1458,3 +1458,58 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     vp.clearDraftImages()
     vp.restoreTranscript()
     check vp.transcript.lines.len == 0
+
+  test "shell tasks overlay tracks selection by task ID and scrolls log output":
+    let py = findExe("python3")
+    if py.len == 0:
+      skip()
+    else:
+      let tmp = getTempDir() / ("niya_tasks_ui_" & $nowUnixMs())
+      let agentDir = tmp / "agent"
+      createDir(agentDir)
+      defer: removeDir(tmp)
+      let cfg = loadConfigBundle(tmp, agentDir, projectTrusted = false, loadContext = false)
+      let reg = newProviderRegistry(cfg)
+      let (model, _) = reg.resolveModel(cfg, "openai/gpt-4o", "", "")
+      let sess = newSessionManager(tmp, tmp / "sessions", persist = false)
+      defer: sess.close()
+      let rt = newAgentRuntime(cfg, reg, newToolRegistry(DefaultBuiltInTools), nil, @[],
+        newSecurityPolicy(tmp, agentDir, smAuto), sess, model, tlOff)
+      defer: rt.close()
+      rt.shellTasks = newShellTaskManager()
+
+      let id1 = rt.shellTasks.start("task-one", py, tmp,
+        @["-c", "for i in range(1, 31): print(f'row-{i:02d}')"], env = nil, timeout = 10.0)
+      for _ in 0 ..< 60:
+        let items = rt.shellTasks.list()
+        if items.len > 0 and items[0].state != stsRunning: break
+        sleep(50)
+
+      let vp = DockViewport(rt: rt, ed: newInputEditor(), transcript: newTranscript(),
+        fullScreen: true, suspended: true, shellTasksOpen: true)
+      discard vp.renderShellTasks(80, 10)
+      check vp.shellTaskSelectedId == id1
+
+      # Starting a second task shifts list indices, but selection must stay locked to id1.
+      let id2 = rt.shellTasks.start("task-two", py, tmp,
+        @["-c", "print('second')"], env = nil, timeout = 10.0)
+      check id2 != id1
+      discard vp.renderShellTasks(80, 10)
+      check vp.shellTaskSelectedId == id1
+      check vp.shellTaskIndex == 1
+
+      # Open log view for id1 and scroll up/down/home/end.
+      vp.handleShellTaskKey(KeyEvent(kind: kkEnter))
+      check vp.shellTaskLogOpen
+      let tailFrame = vp.renderShellTasks(80, 10).mapIt(stripAnsi(it)).join("\n")
+      check "row-30" in tailFrame
+      check "row-01" notin tailFrame
+
+      vp.handleShellTaskKey(KeyEvent(kind: kkHome))
+      let topFrame = vp.renderShellTasks(80, 10).mapIt(stripAnsi(it)).join("\n")
+      check "row-01" in topFrame
+      check "row-30" notin topFrame
+
+      vp.handleShellTaskKey(KeyEvent(kind: kkEnd))
+      let backToTail = vp.renderShellTasks(80, 10).mapIt(stripAnsi(it)).join("\n")
+      check "row-30" in backToTail

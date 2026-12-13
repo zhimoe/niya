@@ -1003,3 +1003,40 @@ while True:
     }, delCtx)
     check not delRes.isError
     check readFile(delFile) == "second\n"
+
+  test "ShellTaskManager redacts secrets and enforces disk log cap without stalling child":
+    let ws = getTempDir() / ("niya_shell_task_cap_" & $nowUnixMs())
+    createDir(ws)
+    defer: removeDir(ws)
+    let mgr = newShellTaskManager()
+    defer: mgr.close()
+    let py = findExe("python3")
+    if py.len == 0:
+      skip()
+    else:
+      let id = mgr.start(
+        "secret + large output",
+        py,
+        ws,
+        @["-c", "print('token=sk-proj-1234567890abcdefghij'); print('A' * 4096)"],
+        env = nil,
+        timeout = 10.0,
+        redactSecrets = true,
+        maxLogBytes = 512
+      )
+      var done = false
+      for _ in 0 ..< 100:
+        let items = mgr.list()
+        if items.len > 0 and items[0].id == id and items[0].state != stsRunning:
+          done = true
+          break
+        sleep(50)
+      check done
+      let tail = mgr.readTail(id)
+      check tail.error.len == 0
+      check tail.task.state == stsExited
+      check tail.task.exitCode == 0
+      check tail.diskCapped
+      check "sk-proj-1234567890abcdefghij" notin tail.text
+      check "[REDACTED" in tail.text
+      check "shell task log capped" in tail.text

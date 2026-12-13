@@ -124,6 +124,25 @@ proc runAuthSubcommand(args: seq[string]): int =
       stderr.writeLine("Usage: niya auth login <provider> [--api-key <key>]")
       return 1
     var keyVal = explicitKey.strip()
+    if keyVal.len == 0 and supportsNativeOAuthLogin(providerId):
+      let device = requestKimiDeviceCode(cfg)
+      if device.error.len > 0:
+        stderr.writeLine("Error: " & device.error)
+        return 1
+      let url = if device.verificationUriComplete.len > 0: device.verificationUriComplete
+        else: device.verificationUri
+      stdout.writeLine("Open this URL to sign in to '" & providerId & "':")
+      stdout.writeLine("  " & url)
+      if device.userCode.len > 0:
+        stdout.writeLine("Verification code: " & device.userCode)
+      stdout.writeLine("Waiting for authorization...")
+      stdout.flushFile()
+      let pollErr = pollKimiDeviceToken(cfg, device)
+      if pollErr.isSome:
+        stderr.writeLine("Error: " & pollErr.get)
+        return 1
+      stdout.writeLine("Saved OAuth credentials for '" & providerId & "' in " & (cfg.agentDir / "auth.json"))
+      return 0
     if keyVal.len == 0:
       stdout.write("API key for '" & providerId & "': ")
       stdout.flushFile()

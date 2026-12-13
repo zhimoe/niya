@@ -1,7 +1,7 @@
 # Transport-neutral session and runtime domain operations shared by TUI, RPC, HTTP, ACP, and SDK.
 
 import std/[json, options, strutils, tables]
-import ./[types, config, trust, provider, session, agent, state_json, file_snapshots, rewind, goal]
+import ./[types, config, trust, provider, session, agent, state_json, file_snapshots, rewind, goal, plan_state]
 
 type
   SessionOpErrorKind* = enum
@@ -292,8 +292,13 @@ proc opExportSession*(rt: AgentRuntime, outPath = ""): SessionOpResult[string] =
   except CatchableError as e:
     opErr[string](soekIoError, e.msg)
 
-proc opListSessions*(rt: AgentRuntime): seq[SessionSummaryInfo] =
-  listSessions(rt.sessionsRoot, rt.cfg.cwd)
+proc opListSessions*(rt: AgentRuntime, allWorkspaces = false): seq[SessionSummaryInfo] =
+  listSessions(rt.sessionsRoot, if allWorkspaces: "" else: rt.cfg.cwd)
+
+proc opSearchSessions*(rt: AgentRuntime, query: string, allWorkspaces = true,
+                       limit = 50): seq[SessionSearchHit] =
+  searchSessions(rt.sessionsRoot, query,
+    cwdFilter = (if allWorkspaces: "" else: rt.cfg.cwd), limit = limit)
 
 proc opGetRewindPlan*(rt: AgentRuntime, entryId: string): SessionOpResult[RewindPlan] =
   if entryId.len == 0:
@@ -396,3 +401,65 @@ proc opUpdateGoal*(rt: AgentRuntime, action: string): SessionOpResult[JsonNode] 
   else:
     return opErr[JsonNode](soekInvalidArgs, "Unknown goal action: " & action)
   opOk(rt.goalStore.state.goalToJson())
+
+proc opGetPlan*(rt: AgentRuntime): JsonNode =
+  if rt.planStore.isNil:
+    return %*{"active": rt.planMode, "status": (if rt.planMode: "drafting" else: "idle"),
+      "draftVersion": rt.planDraftVersion, "draftText": rt.lastPlanText,
+      "approvedVersion": 0, "approvedText": ""}
+  var state = rt.planStore.state
+  state.active = rt.planMode
+  if rt.lastPlanText.len > 0:
+    state.draftText = rt.lastPlanText
+    state.draftVersion = rt.planDraftVersion
+  planToJson(state)
+
+proc buildPlanHandoffPrompt*(planText: string, parentSessionId: string,
+                             readFiles, modifiedFiles: seq[string],
+                             extraNotes = ""): string =
+  result = "Implement the approved plan below in this fresh session (write tools are enabled).\n" &
+    "Work through the steps directly, verify your changes, and report the outcome.\n"
+  if parentSessionId.len > 0:
+    result.add("\nSource planning session: `" & parentSessionId & "`\n")
+  if modifiedFiles.len > 0:
+    result.add("\nFiles previously modified:\n")
+    for p in modifiedFiles:
+      result.add("- `" & p & "`\n")
+  if readFiles.len > 0:
+    result.add("\nKey files already explored:\n")
+    for p in readFiles:
+      result.add("- `" & p & "`\n")
+  if extraNotes.strip().len > 0:
+    result.add("\nAdditional handoff notes:\n" & extraNotes.strip() & "\n")
+  result.add("\n--- Approved Plan ---\n" & planText.strip())
+
+proc opHandoffPlan*(rt: AgentRuntime, extraNotes = ""):
+    SessionOpResult[tuple[sessionId, planText, handoffPrompt: string]] =
+  ## Approve the active (or previously approved) plan and hand off execution into
+  ## a fresh child session with clean context.
+  let sourcePlan = if rt.lastPlanText.strip().len > 0: rt.lastPlanText.strip()
+    elif not rt.planStore.isNil: rt.planStore.currentPlanText()
+    else: ""
+  if sourcePlan.len == 0:
+    return opErr[tuple[sessionId, planText, handoffPrompt: string]](
+      soekNotFound, "No drafted or approved plan found to hand off.")
+  let sourceVersion = if rt.planDraftVersion > 0: rt.planDraftVersion
+    elif not rt.planStore.isNil and rt.planStore.state.approvedVersion > 0: rt.planStore.state.approvedVersion
+    else: 1
+  let parentId = rt.session.id
+  let parentPath = rt.session.filePath
+  let (readFiles, modifiedFiles) = rt.collectSessionTouchedFiles()
+  if rt.planMode:
+    discard rt.approvePlanDraft()
+  elif not rt.planStore.isNil:
+    rt.planStore.recordPlanApproved(sourcePlan, sourceVersion)
+  try:
+    let nextSess = newSessionManager(rt.cfg.cwd, rt.sessionsRoot,
+      persist = rt.session.persist, parentSessionPath = parentPath)
+    rt.switchSession(nextSess)
+    if not rt.planStore.isNil:
+      rt.planStore.recordPlanApproved(sourcePlan, sourceVersion)
+    let prompt = buildPlanHandoffPrompt(sourcePlan, parentId, readFiles, modifiedFiles, extraNotes)
+    opOk((sessionId: rt.session.id, planText: sourcePlan, handoffPrompt: prompt))
+  except CatchableError as e:
+    opErr[tuple[sessionId, planText, handoffPrompt: string]](soekIoError, e.msg)

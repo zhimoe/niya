@@ -1,8 +1,8 @@
 # Unit and integration tests for LLM providers (SSE streaming, DeepSeek reasoning_content, OpenAI Responses), sessions, and Agent loop.
 
-import std/[json, options, os, sets, strutils, tables, tempfiles, unittest]
-import ../src/niya/[types, config, trust, provider, tools, mcp, session, agent, loopguard, file_snapshots, rewind, sha256,
-                 storage_paths, turn_runner, tui, event_json]
+import std/[json, options, os, osproc, sets, strutils, tables, tempfiles, unittest]
+import ../src/niya/[types, config, trust, provider, tools, mcp, session, session_ops, plan_state, agent,
+                 loopguard, file_snapshots, rewind, sha256, storage_paths, turn_runner, tui, event_json]
 
 suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
   test "OpenAI Completions SSE streaming with DeepSeek reasoning_content & multi-chunk tool_calls":
@@ -1397,3 +1397,261 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check respMsg.usage.outputTokens == 100
     check respMsg.usage.totalTokens == 1100
     check abs(respMsg.usage.costTotal - 0.0048) < 1e-9
+
+  test "askSideQuestion (/btw) answers from context without mutating session or Plan Mode draft":
+    let tmp = getTempDir() / ("niya_btw_" & $nowUnixMs())
+    let ws = tmp / "ws"
+    let agentDir = tmp / "agent"
+    createDir(ws)
+    createDir(agentDir)
+    defer: removeDir(tmp)
+    writeFile(agentDir / "models.json", """{
+      "providers": {
+        "local": {
+          "baseUrl": "http://127.0.0.1:1/v1",
+          "api": "openai-completions",
+          "apiKey": "k",
+          "models": [{"id": "m"}]
+        }
+      }
+    }""")
+    var sawTools = true
+    var sawPriorContext = false
+    let transport: HttpStreamTransport = proc(
+      url, httpMethod: string, headers: Table[string, string],
+      body, proxyUrl: string, timeoutMs: int, abort: AbortFlag,
+      onLine: HttpLineChunkCallback
+    ): HttpStreamResponse =
+      let j = parseJson(body)
+      sawTools = j.hasKey("tools") and j["tools"].len > 0
+      sawPriorContext = "main-topic-42" in body and "quick side question" in body
+      onLine("""data: {"choices":[{"delta":{"content":"Side answer: 42"},"finish_reason":"stop"}]}""")
+      onLine("data: [DONE]")
+      HttpStreamResponse(statusCode: 200)
+    let cfg = loadConfigBundle(ws, agentDir, projectTrusted = true, loadContext = false)
+    let reg = newProviderRegistry(cfg, transport)
+    let (model, _) = reg.resolveModel(cfg, "local/m", "", "")
+    let sess = newSessionManager(ws, tmp / "sessions", persist = true)
+    defer: sess.close()
+    discard sess.appendMessage(newUserMessage("Discussing main-topic-42"))
+    let rt = newAgentRuntime(cfg, reg, newToolRegistry(DefaultBuiltInTools), nil, @[],
+      newSecurityPolicy(ws, agentDir, smAuto), sess, model, tlOff)
+    defer: rt.close()
+    rt.enterPlanMode()
+    rt.lastPlanText = "Keep this draft"
+    rt.planDraftVersion = 1
+
+    let entriesBefore = rt.session.entries.len
+    let leafBefore = rt.session.leafId
+    let reply = rt.askSideQuestion("quick side question")
+    check reply.stopReason == srStop
+    check collectText(reply.assistantBlocks) == "Side answer: 42"
+    check not sawTools
+    check sawPriorContext
+    check rt.session.entries.len == entriesBefore
+    check rt.session.leafId == leafBefore
+    check rt.lastPlanText == "Keep this draft"
+    check rt.planDraftVersion == 1
+
+  test "Plan sidecar persists across session reload and opHandoffPlan starts a fresh session":
+    let tmp = getTempDir() / ("niya_plan_persist_" & $nowUnixMs())
+    let ws = tmp / "ws"
+    let agentDir = tmp / "agent"
+    let sessionsRoot = tmp / "sessions"
+    createDir(ws)
+    createDir(agentDir)
+    defer: removeDir(tmp)
+    writeFile(agentDir / "models.json", """{
+      "providers": {
+        "local": {
+          "baseUrl": "http://127.0.0.1:1/v1",
+          "api": "openai-completions",
+          "apiKey": "k",
+          "models": [{"id": "m"}]
+        }
+      }
+    }""")
+    let transport: HttpStreamTransport = proc(
+      url, httpMethod: string, headers: Table[string, string],
+      body, proxyUrl: string, timeoutMs: int, abort: AbortFlag,
+      onLine: HttpLineChunkCallback
+    ): HttpStreamResponse =
+      onLine("""data: {"choices":[{"delta":{"content":"## Plan\n1. Update module A\n2. Run tests"},"finish_reason":"stop"}]}""")
+      onLine("data: [DONE]")
+      HttpStreamResponse(statusCode: 200)
+    let cfg = loadConfigBundle(ws, agentDir, projectTrusted = true, loadContext = false)
+    let reg = newProviderRegistry(cfg, transport)
+    let (model, _) = reg.resolveModel(cfg, "local/m", "", "")
+    let sess = newSessionManager(ws, sessionsRoot, persist = true)
+    let sessPath = sess.filePath
+    let rt = newAgentRuntime(cfg, reg, newToolRegistry(DefaultBuiltInTools), nil, @[],
+      newSecurityPolicy(ws, agentDir, smAuto), sess, model, tlOff)
+    rt.sessionsRoot = sessionsRoot
+    rt.enterPlanMode()
+    discard rt.runPrompt("Plan module A")
+    check rt.planDraftVersion == 1
+    check fileExists(sessPath & ".plan")
+    rt.close()
+    sess.close()
+
+    # Reopen the same session and verify Plan Mode and draft text are restored from sidecar.
+    let reopened = loadSessionFile(sessPath, persist = true)
+    let rt2 = newAgentRuntime(cfg, reg, newToolRegistry(DefaultBuiltInTools), nil, @[],
+      newSecurityPolicy(ws, agentDir, smAuto), reopened, model, tlOff)
+    defer:
+      rt2.close()
+      rt2.session.close()
+    rt2.sessionsRoot = sessionsRoot
+    check rt2.planMode
+    check rt2.planDraftVersion == 1
+    check "Update module A" in rt2.lastPlanText
+
+    # Hand off plan into a fresh child session with write tools restored and approved plan persisted.
+    let oldSessionId = rt2.session.id
+    let handoff = opHandoffPlan(rt2, extraNotes = "Focus on edge cases")
+    check handoff.ok
+    check handoff.value.sessionId != oldSessionId
+    check not rt2.planMode
+    check "write" in rt2.toolRegistry.activeNames
+    check "Update module A" in handoff.value.handoffPrompt
+    check "Focus on edge cases" in handoff.value.handoffPrompt
+    check rt2.planStore.state.status == psApproved
+    check "Update module A" in rt2.planStore.state.approvedText
+
+  test "searchSessions finds matches across multiple workspace buckets (metadata and body)":
+    let tmp = getTempDir() / ("niya_cross_search_" & $nowUnixMs())
+    let sessionsRoot = tmp / "sessions"
+    let wsA = tmp / "alpha-project"
+    let wsB = tmp / "beta-project"
+    createDir(wsA)
+    createDir(wsB)
+    defer: removeDir(tmp)
+
+    let sA = newSessionManager(wsA, sessionsRoot, persist = true)
+    discard sA.appendMessage(newUserMessage("Setup billing invoice webhook"))
+    discard sA.appendMessage(AgentMessage(role: mrAssistant, stopReason: srStop,
+      assistantBlocks: @[textBlock("Configured stripe-signature verification in billing.nim")]))
+    sA.close()
+
+    let sB = newSessionManager(wsB, sessionsRoot, persist = true)
+    discard sB.appendMessage(newUserMessage("Investigate tmux scroll flicker"))
+    discard sB.appendMessage(AgentMessage(role: mrAssistant, stopReason: srStop,
+      assistantBlocks: @[textBlock("Fixed DECSTBM boundary handling")]))
+    sB.close()
+
+    let bodyHits = searchSessions(sessionsRoot, "stripe-signature", cwdFilter = "")
+    check bodyHits.len == 1
+    check bodyHits[0].summary.cwd == wsA
+    check bodyHits[0].matchedInBody
+    check "stripe-signature" in bodyHits[0].snippet
+
+    let wsHits = searchSessions(sessionsRoot, "beta-project", cwdFilter = "")
+    check wsHits.len == 1
+    check wsHits[0].summary.cwd == wsB
+
+    let allHits = searchSessions(sessionsRoot, "", cwdFilter = "")
+    check allHits.len == 2
+
+  test "OAuth token refreshes during retry/401 and Kimi device-flow login saves credentials":
+    let py = findExe("python3")
+    if py.len == 0:
+      skip()
+    else:
+      let tmp = getTempDir() / ("niya_oauth_refresh_" & $nowUnixMs())
+      let agentDir = tmp / "agent"
+      let ws = tmp / "ws"
+      createDir(agentDir)
+      createDir(ws)
+      defer: removeDir(tmp)
+
+      let serverScript = tmp / "mock_oauth.py"
+      let portFile = tmp / "port.txt"
+      writeFile(serverScript, """
+import http.server, json, socketserver, sys, urllib.parse
+port_file = sys.argv[1]
+polls = 0
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_POST(self):
+        global polls
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length).decode("utf-8")
+        form = urllib.parse.parse_qs(body)
+        if self.path == "/api/oauth/device_authorization":
+            out = {"device_code": "dev-123", "user_code": "ABCD-1234",
+                   "verification_uri": "http://127.0.0.1/verify", "expires_in": 60, "interval": 1}
+            self.send_response(200)
+        elif self.path == "/api/oauth/token":
+            gt = form.get("grant_type", [""])[0]
+            if gt == "refresh_token":
+                out = {"access_token": "tok-refreshed-2", "refresh_token": "ref-2", "expires_in": 3600}
+                self.send_response(200)
+            else:
+                polls += 1
+                if polls == 1:
+                    out = {"error": "authorization_pending"}
+                    self.send_response(400)
+                else:
+                    out = {"access_token": "tok-device-1", "refresh_token": "ref-device-1", "expires_in": 3600}
+                    self.send_response(200)
+        else:
+            out = {"error": "not_found"}
+            self.send_response(404)
+        payload = json.dumps(out).encode("utf-8")
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
+    with open(port_file, "w") as f:
+        f.write(str(httpd.server_address[1]))
+    httpd.serve_forever()
+""")
+      let procObj = startProcess(py, args = [serverScript, portFile], options = {})
+      defer:
+        try: procObj.kill() except CatchableError: discard
+        try: discard procObj.waitForExit(timeout = 1000) except CatchableError: discard
+        try: procObj.close() except CatchableError: discard
+      var port = ""
+      for _ in 0 ..< 60:
+        if fileExists(portFile):
+          port = readFile(portFile).strip()
+          if port.len > 0: break
+        sleep(50)
+      check port.len > 0
+      let prevHost = getEnv("KIMI_CODE_OAUTH_HOST")
+      putEnv("KIMI_CODE_OAUTH_HOST", "http://127.0.0.1:" & port)
+      defer: putEnv("KIMI_CODE_OAUTH_HOST", prevHost)
+
+      let cfg = loadConfigBundle(ws, agentDir, projectTrusted = true, loadContext = false)
+      # 1. Native Kimi device flow login saves OAuth token to auth.json.
+      let dev = requestKimiDeviceCode(cfg)
+      check dev.error.len == 0
+      check dev.userCode == "ABCD-1234"
+      let pollErr = pollKimiDeviceToken(cfg, dev)
+      check pollErr.isNone
+      check cfg.auth["kimi-coding"].rawKeyOrToken == "tok-device-1"
+
+      # 2. Forced OAuth refresh on 401 inside streamCompletion updates Authorization and succeeds.
+      var seenAuth: seq[string] = @[]
+      let transport: HttpStreamTransport = proc(
+        url, httpMethod: string, headers: Table[string, string],
+        body, proxyUrl: string, timeoutMs: int, abort: AbortFlag,
+        onLine: HttpLineChunkCallback
+      ): HttpStreamResponse =
+        let authVal = headers.getOrDefault("Authorization", headers.getOrDefault("x-api-key", ""))
+        seenAuth.add(authVal)
+        if seenAuth.len == 1:
+          return HttpStreamResponse(statusCode: 401, errorBody: """{"error":{"message":"invalid_token"}}""")
+        onLine("""data: {"choices":[{"delta":{"content":"refreshed-ok"},"finish_reason":"stop"}]}""")
+        onLine("data: [DONE]")
+        HttpStreamResponse(statusCode: 200)
+      let reg = newProviderRegistry(cfg, transport)
+      let (kimiModel, _) = reg.resolveModel(cfg, "kimi-coding/k3", "", "")
+      let res = reg.streamCompletion(cfg, kimiModel, "sys", @[newUserMessage("hi")],
+        newSeq[ToolSchemaDef](), tlOff)
+      check res.stopReason == srStop
+      check collectText(res.assistantBlocks) == "refreshed-ok"
+      check seenAuth.len == 2
+      check "tok-device-1" in seenAuth[0]
+      check "tok-refreshed-2" in seenAuth[1]

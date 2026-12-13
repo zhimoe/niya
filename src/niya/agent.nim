@@ -2,7 +2,7 @@
 
 import std/[algorithm, atomics, base64, hashes, json, locks, monotimes, options, os, sets, strutils, tables, times]
 import ./[types, config, trust, provider, tools, skills, mcp, session, prompt, subagents,
-          subagent_profiles, loopguard, file_snapshots, utf8, taint, hooks, goal,
+          subagent_profiles, loopguard, file_snapshots, utf8, taint, hooks, goal, plan_state,
           workspace_diff, jsonschema, redaction, lsp, shell_tasks]
 
 const MaxAgentTurnsPerRun* = 0 # No default turn limit for the primary agent.
@@ -156,6 +156,7 @@ type
     agentDepth*: int
     maxAgentDepth*: int
     goalStore*: GoalStore
+    planStore*: PlanStore
 
 proc loadRuntimeConfig*(cwd, agentDir: string, projectTrusted: bool,
                         overrides: RuntimeConfigOverrides): ConfigBundle =
@@ -751,13 +752,18 @@ proc runtimeSystemPrompt*(rt: AgentRuntime): string =
       "Inspect the codebase using read-only tools and output a concise, actionable Markdown implementation plan " &
       "covering: (1) Goal & Scope, (2) Exact Files & Changes, (3) Risks & Edge Cases, and (4) Verification Plan.")
 
-proc enterPlanMode*(rt: AgentRuntime) =
+proc enterPlanMode*(rt: AgentRuntime, preserveDraft = false) =
   ## Lock the runtime to read-only exploration tools for planning.
   if rt.isNil or rt.planMode:
     return
   rt.planMode = true
-  rt.lastPlanText = ""
-  rt.planDraftVersion = 0
+  if not preserveDraft:
+    rt.lastPlanText = ""
+    rt.planDraftVersion = 0
+    if not rt.planStore.isNil:
+      rt.planStore.clearPlanDraft()
+  if not rt.planStore.isNil:
+    rt.planStore.setPlanActive(true)
   rt.prePlanActiveTools = rt.toolRegistry.activeNames
   var allowed = initHashSet[string]()
   for name in rt.toolRegistry.activeNames:
@@ -790,11 +796,30 @@ proc exitPlanMode*(rt: AgentRuntime) =
   rt.planMode = false
   rt.lastPlanText = ""
   rt.planDraftVersion = 0
+  if not rt.planStore.isNil:
+    rt.planStore.clearPlanDraft()
+    rt.planStore.setPlanActive(false)
   rt.toolRegistry.activeNames = rt.prePlanActiveTools
   rt.prePlanActiveTools.clear()
   if not rt.security.isNil:
     rt.security.workspaceReadsOnly = rt.prePlanWorkspaceReadsOnly
   rt.refreshStatusSnapshot()
+
+proc approvePlanDraft*(rt: AgentRuntime): tuple[text: string, version: int] =
+  ## Approve the current drafted plan, persist approval in the plan sidecar, and exit Plan Mode.
+  if rt.isNil: return ("", 0)
+  let text = rt.lastPlanText.strip()
+  let version = rt.planDraftVersion
+  if rt.planMode:
+    rt.exitPlanMode()
+  else:
+    rt.lastPlanText = ""
+    rt.planDraftVersion = 0
+  if text.len > 0 and version > 0:
+    if not rt.planStore.isNil:
+      rt.planStore.recordPlanApproved(text, version)
+    return (text, version)
+  ("", 0)
 
 proc promptIdentityHash*(rt: AgentRuntime): string =
   ## Hash everything that forms the provider cache prefix: system prompt and
@@ -958,6 +983,16 @@ proc restoreSessionState*(rt: AgentRuntime, keepModel = false, keepThinking = fa
   rt.lastDiff = ""
   rt.lastPlanText = ""
   rt.planDraftVersion = 0
+  rt.planStore = openPlanStore(rt.session)
+  if not rt.planStore.isNil and rt.planStore.path.len > 0:
+    if rt.planStore.state.draftText.strip().len > 0 and rt.planStore.state.draftVersion > 0:
+      rt.lastPlanText = rt.planStore.state.draftText
+      rt.planDraftVersion = rt.planStore.state.draftVersion
+    if rt.planStore.state.active:
+      if not rt.planMode:
+        rt.enterPlanMode(preserveDraft = true)
+    elif rt.planMode:
+      rt.exitPlanMode()
   let entries = rt.session.activeBranchEntries()
   for i in countdown(entries.high, 0):
     if entries[i].kind != sekMessage: continue
@@ -1021,6 +1056,7 @@ proc switchSession*(rt: AgentRuntime, session: SessionManager) =
     rt.session.close()
     rt.session = session
     rt.goalStore = openGoalStore(session)
+    rt.planStore = openPlanStore(session)
   rt.restoreSessionState()
 
 proc newAgentRuntime*(
@@ -1070,6 +1106,7 @@ proc newAgentRuntime*(
   result.subagentProfileDiagnostics = discoveredProfiles.diagnostics
   result.maxAgentDepth = SubagentMaxDepth
   result.goalStore = openGoalStore(session)
+  result.planStore = openPlanStore(session)
   if not security.isNil and security.rules.allow.len == 0 and security.rules.ask.len == 0 and security.rules.deny.len == 0:
     security.rules = cfg.settings.permissions
   result.lspManager = newLspManager(cfg.cwd, cfg.settings.lsp, security)
@@ -1527,6 +1564,8 @@ proc runPrompt*(
           assistantMsg.stopReason == srStop and not hasToolCalls:
         rt.lastPlanText = txt
         inc rt.planDraftVersion
+        if not rt.planStore.isNil:
+          rt.planStore.recordPlanDraft(txt, rt.planDraftVersion)
 
     # Persist assistant turn unless completely empty error
     let assistantEntryId = if assistantMsg.assistantBlocks.len > 0 or assistantMsg.stopReason == srError:
@@ -1950,3 +1989,36 @@ proc runPrompt*(
       if entry.kind == sekMessage: messages.add(entry.message)
     onEvent(AgentEvent(kind: aekRunEnd, finalMessage: lastAssistant, totalTurns: turns, runMessages: messages))
   lastAssistant
+
+proc collectSessionTouchedFiles*(rt: AgentRuntime): tuple[readFiles, modifiedFiles: seq[string]] =
+  ## Collect normalized paths read or modified on the active session branch.
+  if rt.isNil or rt.session.isNil:
+    return
+  let entries = rt.session.activeBranchEntries()
+  let carry = collectCompactionCarry("", entries, rt.cfg.cwd)
+  (carry.readFiles, carry.modifiedFiles)
+
+proc askSideQuestion*(
+  rt: AgentRuntime,
+  question: string,
+  onStream: StreamCallback = nil,
+  abort: AbortFlag = nil
+): AgentMessage =
+  ## Answer a standalone side question (`/btw`) using the current session context
+  ## without modifying the JSONL session, branch cursor, or Plan Mode draft.
+  let cleaned = question.strip()
+  if cleaned.len == 0:
+    return AgentMessage(role: mrAssistant, provider: rt.currentModel.provider,
+      model: rt.currentModel.id, stopReason: srError, errorMessage: "Question is empty")
+  let (contextMsgs, _, _) = rt.session.buildActiveContext()
+  var msgs = contextMsgs
+  msgs.add(newUserMessage(cleaned))
+  let sysPrompt = rt.runtimeSystemPrompt() &
+    "\n\n## Side Question (/btw)\n" &
+    "Answer the user's side question directly and concisely using the conversation context. " &
+    "Tools are disabled for this side question; do not attempt or emit tool calls."
+  let runAbort = if abort.isNil: newAbortFlag() else: abort
+  rt.providerRegistry.streamCompletion(
+    rt.cfg, rt.currentModel, sysPrompt, msgs, newSeq[ToolSchemaDef](),
+    rt.thinkingLevel, rt.cliApiKey, onEvent = onStream, abort = runAbort
+  )

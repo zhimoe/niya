@@ -2463,12 +2463,14 @@ proc kimiOAuthHost(): string =
 proc oauthTokenFresh(cred: StoredCredential): bool =
   cred.expiresMs == 0 or nowUnixMs() < cred.expiresMs - OAuthRefreshSkewMs
 
-proc refreshOAuthIfNeeded*(cfg: ConfigBundle, providerId: string): Option[string] =
-  ## Refresh an expired Kimi Code OAuth token and save it to auth.json; returns an error message on failure.
+proc refreshOAuthIfNeeded*(cfg: ConfigBundle, providerId: string,
+                           force = false, failedAccessToken = ""): Option[string] =
+  ## Refresh an expired (or rejected) Kimi Code OAuth token and save it to auth.json;
+  ## returns an error message on failure.
   if providerId != "kimi-coding" or not cfg.auth.hasKey(providerId):
     return none(string)
   var cred = cfg.auth[providerId]
-  if cred.kind != ckOAuth or oauthTokenFresh(cred):
+  if cred.kind != ckOAuth or (not force and oauthTokenFresh(cred)):
     return none(string)
 
   # Serialize rotating refresh-token exchanges across concurrent Niya / Pi processes.
@@ -2497,10 +2499,13 @@ proc refreshOAuthIfNeeded*(cfg: ConfigBundle, providerId: string): Option[string
   if onDisk.hasKey(providerId) and onDisk[providerId].kind == ckOAuth:
     cred = onDisk[providerId]
     cfg.auth[providerId] = cred
-    if oauthTokenFresh(cred):
+    if not force and oauthTokenFresh(cred):
+      return none(string)
+    if force and failedAccessToken.len > 0 and cred.rawKeyOrToken != failedAccessToken and
+        oauthTokenFresh(cred):
       return none(string)
   if cred.refreshToken.len == 0:
-    return some("Kimi Code OAuth token expired and no refresh token is stored. Run `pi`, then /login kimi-coding.")
+    return some("Kimi Code OAuth token expired and no refresh token is stored. Run `niya auth login kimi-coding` or `/login kimi-coding`.")
 
   let tokenUrl = kimiOAuthHost() & "/api/oauth/token"
   let proxyUrl = resolveEffectiveProxy(tokenUrl, cfg.settings.httpProxy)
@@ -2530,7 +2535,7 @@ proc refreshOAuthIfNeeded*(cfg: ConfigBundle, providerId: string): Option[string
     if resp.code.int div 100 != 2 or access.len == 0 or refresh.len == 0 or expiresIn <= 0:
       let detail = j{"error_description"}.getStr(j{"error"}.getStr(raw.strip()))
       return some("Kimi Code OAuth token refresh failed (HTTP " & $resp.code.int & "): " & detail &
-                  ". Run `pi`, then /login kimi-coding.")
+                  ". Run `niya auth login kimi-coding` or `/login kimi-coding`.")
     let expiresMs = nowUnixMs() + int64(expiresIn * 1000.0)
     saveOAuthCredential(cfg.agentDir, providerId, access, refresh, expiresMs)
     cfg.auth[providerId] = StoredCredential(kind: ckOAuth, rawKeyOrToken: access, env: cred.env,
@@ -2538,6 +2543,117 @@ proc refreshOAuthIfNeeded*(cfg: ConfigBundle, providerId: string): Option[string
     none(string)
   except CatchableError as e:
     some("Kimi Code OAuth token refresh failed: " & e.msg)
+
+type
+  KimiDeviceCodeResult* = object
+    deviceCode*: string
+    userCode*: string
+    verificationUri*: string
+    verificationUriComplete*: string
+    expiresIn*: int
+    intervalSec*: int
+    error*: string
+
+proc supportsNativeOAuthLogin*(providerId: string): bool =
+  providerId == "kimi-coding"
+
+proc requestKimiDeviceCode*(cfg: ConfigBundle): KimiDeviceCodeResult =
+  ## Start RFC 8628 device authorization flow for Kimi Code OAuth.
+  let authUrl = kimiOAuthHost() & "/api/oauth/device_authorization"
+  let proxyUrl = resolveEffectiveProxy(authUrl, cfg.settings.httpProxy)
+  try:
+    let client = when defined(ssl):
+      newHttpClient(timeout = 15_000,
+        sslContext = acquireThreadSslContext(authUrl, proxyUrl),
+        proxy = (if proxyUrl.len > 0: newProxy(proxyUrl) else: nil))
+    else:
+      newHttpClient(timeout = 15_000, proxy = (if proxyUrl.len > 0: newProxy(proxyUrl) else: nil))
+    defer: client.close()
+    client.headers = newHttpHeaders({
+      "Content-Type": "application/x-www-form-urlencoded",
+      "Accept": "application/json"
+    })
+    let form = encodeQuery({"client_id": KimiOAuthClientId})
+    let resp = client.request(authUrl, httpMethod = HttpPost, body = form)
+    let raw = resp.body
+    let j = try: parseJson(raw) except CatchableError: newJObject()
+    result.deviceCode = j{"device_code"}.getStr("")
+    result.userCode = j{"user_code"}.getStr("")
+    result.verificationUri = j{"verification_uri"}.getStr("")
+    result.verificationUriComplete = j{"verification_uri_complete"}.getStr("")
+    result.expiresIn = max(60, j{"expires_in"}.getInt(600))
+    result.intervalSec = max(1, j{"interval"}.getInt(5))
+    if resp.code.int div 100 != 2 or result.deviceCode.len == 0 or
+        (result.verificationUri.len == 0 and result.verificationUriComplete.len == 0):
+      let detail = j{"error_description"}.getStr(j{"error"}.getStr(raw.strip()))
+      result.error = "Device authorization request failed (HTTP " & $resp.code.int & "): " & detail
+  except CatchableError as e:
+    result.error = "Device authorization request failed: " & e.msg
+
+proc pollKimiDeviceToken*(cfg: ConfigBundle, device: KimiDeviceCodeResult,
+                          abort: AbortFlag = nil): Option[string] =
+  ## Poll Kimi Code OAuth token endpoint until authorization succeeds, expires, or is aborted.
+  if device.error.len > 0:
+    return some(device.error)
+  if device.deviceCode.len == 0:
+    return some("Missing device_code")
+  let tokenUrl = kimiOAuthHost() & "/api/oauth/token"
+  let proxyUrl = resolveEffectiveProxy(tokenUrl, cfg.settings.httpProxy)
+  var intervalMs = max(50, device.intervalSec * 1000)
+  let deadline = getMonoTime() + initDuration(seconds = max(5, device.expiresIn))
+  let runAbort = if abort.isNil: newAbortFlag() else: abort
+  while getMonoTime() < deadline:
+    if runAbort.pollAbort():
+      return some("OAuth login cancelled.")
+    try:
+      let client = when defined(ssl):
+        newHttpClient(timeout = 15_000,
+          sslContext = acquireThreadSslContext(tokenUrl, proxyUrl),
+          proxy = (if proxyUrl.len > 0: newProxy(proxyUrl) else: nil))
+      else:
+        newHttpClient(timeout = 15_000, proxy = (if proxyUrl.len > 0: newProxy(proxyUrl) else: nil))
+      defer: client.close()
+      client.headers = newHttpHeaders({
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "application/json"
+      })
+      let form = encodeQuery({
+        "client_id": KimiOAuthClientId,
+        "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+        "device_code": device.deviceCode
+      })
+      let resp = client.request(tokenUrl, httpMethod = HttpPost, body = form)
+      let raw = resp.body
+      let j = try: parseJson(raw) except CatchableError: newJObject()
+      let access = j{"access_token"}.getStr("")
+      let refresh = j{"refresh_token"}.getStr("")
+      let expiresIn = j{"expires_in"}.getFloat(0.0)
+      if resp.code.int div 100 == 2 and access.len > 0:
+        let expiresMs = if expiresIn > 0: nowUnixMs() + int64(expiresIn * 1000.0) else: 0'i64
+        saveOAuthCredential(cfg.agentDir, "kimi-coding", access, refresh, expiresMs)
+        var extraEnv = initTable[string, string]()
+        if cfg.auth.hasKey("kimi-coding"):
+          extraEnv = cfg.auth["kimi-coding"].env
+        cfg.auth["kimi-coding"] = StoredCredential(
+          kind: ckOAuth, rawKeyOrToken: access, env: extraEnv,
+          refreshToken: refresh, expiresMs: expiresMs)
+        return none(string)
+      let errCode = j{"error"}.getStr("")
+      if errCode == "authorization_pending":
+        discard
+      elif errCode == "slow_down":
+        intervalMs += 5000
+      else:
+        let detail = j{"error_description"}.getStr(if errCode.len > 0: errCode else: raw.strip())
+        return some("Kimi Code OAuth login failed (HTTP " & $resp.code.int & "): " & detail)
+    except CatchableError as e:
+      return some("Kimi Code OAuth login failed: " & e.msg)
+    let waitUntil = min(deadline, getMonoTime() + initDuration(milliseconds = intervalMs))
+    while getMonoTime() < waitUntil:
+      if runAbort.pollAbort():
+        return some("OAuth login cancelled.")
+      sleep(max(1, min(100, (waitUntil - getMonoTime()).inMilliseconds.int)))
+  some("Kimi Code OAuth device code expired before authorization completed.")
 
 proc resolveHeaders*(reg: ProviderRegistry, cfg: ConfigBundle, model: ModelConfig): Table[string, string] =
   ## Merge and interpolate provider-level and model-level HTTP headers.
@@ -2868,7 +2984,7 @@ proc streamCompletion*(
 
   let apiName = if model.api.len > 0: model.api else: "openai-completions"
   let adapter = reg.adapters.getOrDefault(apiName, openAICompletionsAdapter)
-  let req = ProviderRequest(
+  var req = ProviderRequest(
     model: model,
     apiKey: access.apiKey,
     headers: access.headers,
@@ -2890,6 +3006,7 @@ proc streamCompletion*(
   let delayCap = if patient: cfg.settings.retry.patientMaxDelayMs
     else: cfg.settings.retry.maxDelayMs
   var attempt = 0
+  var forcedOAuthRefresh = false
   proc finishRetry(msg: AgentMessage): AgentMessage =
     if attempt > 1 and not onEvent.isNil:
       onEvent(StreamEvent(kind: sekRetryEnd, retryAttempt: attempt,
@@ -2900,6 +3017,14 @@ proc streamCompletion*(
     if runAbort.pollAbort():
       return finishRetry(AgentMessage(role: mrAssistant, provider: model.provider, model: model.id,
         stopReason: srAborted, errorMessage: "Request aborted"))
+    if attempt > 1 and cliApiKey.len == 0 and cfg.auth.hasKey(model.provider) and
+        cfg.auth[model.provider].kind == ckOAuth:
+      let refreshErr = refreshOAuthIfNeeded(cfg, model.provider)
+      if refreshErr.isSome:
+        return finishRetry(AgentMessage(role: mrAssistant, provider: model.provider, model: model.id,
+          stopReason: srError, errorMessage: refreshErr.get))
+      req.apiKey = cfg.auth[model.provider].rawKeyOrToken
+      req.headers = reg.resolveHeaders(cfg, model)
     var streamedContent = false
     var pendingError = none(StreamEvent)
     let attemptOnEvent = proc(ev: StreamEvent) =
@@ -2919,6 +3044,16 @@ proc streamCompletion*(
         onEvent(pendingError.get)
       return finishRetry(msg)
     let kind = classifyProviderError(msg)
+    if not streamedContent and kind == pekAuth and not forcedOAuthRefresh and
+        cliApiKey.len == 0 and cfg.auth.hasKey(model.provider) and
+        cfg.auth[model.provider].kind == ckOAuth and cfg.auth[model.provider].refreshToken.len > 0:
+      forcedOAuthRefresh = true
+      let refreshErr = refreshOAuthIfNeeded(cfg, model.provider, force = true,
+        failedAccessToken = req.apiKey)
+      if refreshErr.isNone:
+        req.apiKey = cfg.auth[model.provider].rawKeyOrToken
+        req.headers = reg.resolveHeaders(cfg, model)
+        continue
     if streamedContent or not retryableError(kind, patient) or attempt >= maxAttempts:
       if pendingError.isSome and not onEvent.isNil:
         onEvent(pendingError.get)

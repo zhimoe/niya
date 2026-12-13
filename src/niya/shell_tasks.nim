@@ -1,12 +1,13 @@
 # Session-scoped shell processes. Workers stream output to disk independently of turns.
 
 import std/[atomics, locks, os, strtabs, strutils, tempfiles]
-import ./[process_io, types, utf8]
+import ./[process_io, redaction, types, utf8]
 
 const
   MaxRunningShellTasks* = 8
   MaxShellTasks = 32
   ShellTaskTailBytes* = 16 * 1024
+  ShellTaskMaxLogBytes* = 64 * 1024 * 1024
 
 type
   ShellTaskState* = enum
@@ -27,7 +28,7 @@ type
   ShellTaskLog* = object
     task*: ShellTaskInfo
     text*, error*: string
-    truncated*: bool
+    truncated*, diskCapped*: bool
 
   ShellTask = ref object
     id: int
@@ -35,8 +36,11 @@ type
     args: seq[string]
     env: StringTableRef
     timeout: float
+    redactSecrets: bool
+    maxLogBytes: int
     abort: AbortFlag
     done: Atomic[bool]
+    diskCapped: Atomic[bool]
     state: ShellTaskState
     exitCode: int
     error: string
@@ -59,12 +63,32 @@ proc runTask(job: ShellTask) {.thread.} =
       return
     let log = open(job.logPath, fmWrite)
     defer: log.close()
+    var writtenBytes = 0
+    let maxBytes = if job.maxLogBytes > 0: job.maxLogBytes else: ShellTaskMaxLogBytes
     let outcome = block:
       # The worker owns the process and log; this callback never reaches the UI.
       {.cast(gcsafe).}:
         runProcessCapture(job.exe, job.args, job.cwd, job.env, job.timeout, job.abort,
           onOutput = proc(chunk: string) =
-            log.write(chunk)
+            if job.diskCapped.load(moRelaxed):
+              return
+            let text = if job.redactSecrets: redactSecrets(chunk).text else: chunk
+            let remaining = maxBytes - writtenBytes
+            if remaining <= 0:
+              job.diskCapped.store(true, moRelease)
+              log.write("\n[shell task log capped at " & $maxBytes & " bytes]\n")
+              log.flushFile()
+              return
+            if text.len <= remaining:
+              log.write(text)
+              writtenBytes += text.len
+            else:
+              let cut = utf8BoundaryBefore(text, remaining)
+              if cut > 0:
+                log.write(text[0 ..< cut])
+                writtenBytes += cut
+              job.diskCapped.store(true, moRelease)
+              log.write("\n[shell task log capped at " & $maxBytes & " bytes]\n")
             log.flushFile(),
           captureOutput = false)
     job.exitCode = outcome.exitCode
@@ -108,7 +132,8 @@ proc list*(m: ShellTaskManager): seq[ShellTaskInfo] =
       result.add(m.jobs[i].info())
 
 proc start*(m: ShellTaskManager, command, exe, cwd: string, args: seq[string],
-            env: StringTableRef, timeout = 0.0): int =
+            env: StringTableRef, timeout = 0.0, redactSecrets = true,
+            maxLogBytes = ShellTaskMaxLogBytes): int =
   withLock m.lock:
     if m.runningCountLocked() >= MaxRunningShellTasks:
       raise newException(IOError, "Too many running shell tasks (limit " & $MaxRunningShellTasks & ")")
@@ -126,7 +151,8 @@ proc start*(m: ShellTaskManager, command, exe, cwd: string, args: seq[string],
     log.close()
     let preview = command[0 ..< utf8BoundaryBefore(command, 512)]
     let job = ShellTask(id: id, command: preview, logPath: path, exe: exe, cwd: cwd,
-      args: args, env: env, timeout: timeout, abort: newAbortFlag())
+      args: args, env: env, timeout: timeout, redactSecrets: redactSecrets,
+      maxLogBytes: maxLogBytes, abort: newAbortFlag())
     try:
       createThread(job.thread, runTask, job)
     except CatchableError:
@@ -169,7 +195,11 @@ proc readTail*(m: ShellTaskManager, id: int): ShellTaskLog =
         if data.len > 0:
           data.setLen(log.readBuffer(addr data[0], data.len))
         let first = if offset > 0: utf8BoundaryAfter(data, 0) else: 0
-        result.text = replaceInvalidUtf8(data[first .. ^1]).replace("\r\n", "\n")
+        var cleaned = replaceInvalidUtf8(data[first .. ^1]).replace("\r\n", "\n")
+        if job.redactSecrets:
+          cleaned = redactSecrets(cleaned).text
+        result.text = cleaned
+        result.diskCapped = job.diskCapped.load(moAcquire)
       except CatchableError as e:
         result.error = e.msg
       return
