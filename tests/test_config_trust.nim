@@ -388,3 +388,28 @@ suite "Config, Auth, Models, and Trust Security":
     expect IOError:
       policy.commitFileMutation(permit, "stale-new-content")
     check readFile(target) == "concurrent-content"
+
+  when defined(posix):
+    test "POSIX commitFileMutation inherits umask for new workspace files while keeping sensitive files private":
+      let root = makeTempTestDir("posix_umask")
+      defer: removeDir(root)
+      let agentDir = root / "agent"
+      let ws = root / "ws"
+      createDir(agentDir)
+      createDir(ws)
+      let policy = newSecurityPolicy(ws, agentDir, smAuto)
+
+      let regularPath = ws / "created.txt"
+      let permit = policy.beginFileMutation(regularPath, isEdit = false)
+      check permit.error.len == 0
+      policy.commitFileMutation(permit, "hello\n")
+      check getFilePermissions(regularPath) == defaultNewFilePermissions()
+
+      # Sensitive files (like .env) must remain 0600 even when umask allows group/other read.
+      let envPath = ws / ".env"
+      let envPolicy = newSecurityPolicy(ws, agentDir, smAuto,
+        prompt = proc(a: PermissionAction, t, r: string): PermissionDecision = pdAllow)
+      let envPermit = envPolicy.beginFileMutation(envPath, isEdit = false)
+      check envPermit.error.len == 0
+      envPolicy.commitFileMutation(envPermit, "SECRET=1\n")
+      check getFilePermissions(envPath) == {fpUserRead, fpUserWrite}

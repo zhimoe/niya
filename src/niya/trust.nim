@@ -3,6 +3,8 @@
 import std/[json, options, os, strutils, strtabs, tables, algorithm, tempfiles]
 when defined(windows):
   import std/winlean
+when defined(posix):
+  import std/[locks, posix]
 import ./[types, config]
 
 const ProtectedProjectEntries = [
@@ -602,6 +604,36 @@ proc checkFileMutation*(policy: SecurityPolicy, targetPath: string, isEdit: bool
   var permit = policy.beginFileMutation(targetPath, isEdit)
   policy.confirmFileMutation(permit)
 
+when defined(posix):
+  var umaskProbeLock: Lock
+  initLock(umaskProbeLock)
+
+  proc currentProcessUmask(): int =
+    when defined(linux):
+      try:
+        for line in readFile("/proc/self/status").splitLines():
+          if line.startsWith("Umask:"):
+            let oct = line[6 .. ^1].strip()
+            if oct.len > 0:
+              return parseOctInt(oct)
+      except CatchableError:
+        discard
+    acquire(umaskProbeLock)
+    defer: release(umaskProbeLock)
+    let m = posix.umask(0)
+    discard posix.umask(m)
+    int(m)
+
+  proc defaultNewFilePermissions*(): set[FilePermission] =
+    ## Compute default permissions for a newly created regular file (`0666 & ~umask`).
+    let mode = 0o666 and (not currentProcessUmask())
+    if (mode and 0o400) != 0: result.incl(fpUserRead)
+    if (mode and 0o200) != 0: result.incl(fpUserWrite)
+    if (mode and 0o040) != 0: result.incl(fpGroupRead)
+    if (mode and 0o020) != 0: result.incl(fpGroupWrite)
+    if (mode and 0o004) != 0: result.incl(fpOthersRead)
+    if (mode and 0o002) != 0: result.incl(fpOthersWrite)
+
 proc commitFileMutation*(policy: SecurityPolicy, permit: FileWritePermit, content: string,
                          expectedContent = none(string)) =
   template checkExpectedContent(path: string) =
@@ -628,6 +660,12 @@ proc commitFileMutation*(policy: SecurityPolicy, permit: FileWritePermit, conten
     raise newException(IOError, "Could not write all bytes to " & path)
   if permit.existed:
     setFilePermissions(temp, permit.permissions)
+  else:
+    when defined(posix):
+      let keepPrivate = policy.isSensitivePath(path).sensitive or
+        (policy.agentDir.len > 0 and isPathWithinDir(policy.agentDir, path))
+      if not keepPrivate:
+        setFilePermissions(temp, defaultNewFilePermissions())
   if symlinkExists(permit.original) or safeCanonicalPath(permit.original) != path or
       (permit.directoryGrant.len > 0 and getFileInfo(parent).id != permit.parentIdentity):
     raise newException(IOError, "Target changed before write. Review its current version: " & path)
