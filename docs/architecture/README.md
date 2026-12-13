@@ -33,7 +33,7 @@ The interactive runtime owns a shell task manager. Each task drains stdout and s
 
 The subagent manager launches a worker through a private JSONL pipe. Profiles narrow the inherited tool list and permissions. A worker starts from a task or a forked context, can persist a linked session, and can accept follow-ups on the same workspace. `spawn_agent` also accepts a batch `tasks` array, validated as a unit against the four-running/12-per-run limits. `send_agent(mode: "steer")` writes a `{"type":"steer","run":N}` frame; the worker drains it at turn boundaries, enqueues it as a literal steering prompt, and acknowledges with `steer_ack`. Every worker also gets `ask_parent`: it sends a `question` frame and blocks until the parent writes a matching `answer`; `wait_agent` returns early while a question is pending, and `answer_agent` answers it. The child-only `ask_parent` tool is injected regardless of the profile tool list. Nested spawning is opt-in per profile and depth is capped. Background jobs report to the owning runtime, which closes its worker processes on shutdown.
 
-Git worktree isolation starts from the parent's committed `HEAD`. Niya removes unchanged worktrees and reports changed ones with their branch and diff summary for review. Structured reports are validated against the profile's JSON Schema subset. See the [subagent commands and profiles](../../README.md#5-subagents-goal-mode-hooks--mcp).
+Git worktree isolation starts from the parent's committed `HEAD`. Niya removes unchanged worktrees and reports changed ones with their branch and diff summary for review. After review, `/agents merge <id>` merges the committed branch with `--no-ff` when both the parent and worktree are clean, and `/agents discard <id>` removes the worktree and branch; both refuse running jobs. Structured reports are validated against the profile's JSON Schema subset. See the [subagent commands and profiles](../../README.md#5-subagents-goal-mode-hooks--mcp).
 
 ## Clients and extension points
 
@@ -52,7 +52,7 @@ Git worktree isolation starts from the parent's committed `HEAD`. Niya removes u
 | `src/niya/trust.nim` | Resolve project trust and enforce workspace and command permissions. |
 | `src/niya/types.nim` | Define messages, content blocks, stream events, and Pi v3 JSON codecs. |
 | `src/niya/provider.nim` | Register provider adapters, stream SSE responses, resolve credentials, and retry eligible requests. |
-| `src/niya/tools.nim` | Register workspace tools and handle file edits, shell execution, search, and deferred tool discovery. `write`/`edit` return raw before/after mutations for snapshots; foreground shell output spills to a private file with a bounded preview. |
+| `src/niya/tools.nim` | Register workspace tools and handle file edits, shell execution, search, and deferred tool discovery. `write`/`edit` return raw before/after mutations for snapshots; `edit` accepts `files` for atomic multi-file precheck and rollback; foreground shell output spills to a private file with a bounded preview. |
 | `src/niya/process_io.nim` | Spawn subprocesses, drain their pipes, apply cancellation and timeouts, and support streamed capture without retaining the full output. |
 | `src/niya/shell_tasks.nim` | Own interactive background Shell jobs, stream logs to disk, and expose live tails and exit status. |
 | `src/niya/file_snapshots.nim` | Store content-addressed before/after file snapshots beside a session JSONL; maintain the change index and rewind journal. |
@@ -68,10 +68,10 @@ Git worktree isolation starts from the parent's committed `HEAD`. Niya removes u
 | `src/niya/acp.nim` | ACP v1/v2 stdio adapter with per-connection version negotiation. |
 | `src/niya/serve.nim` | Loopback HTTP API, SSE fan-out, and per-session worker threads. |
 | `src/niya/subagent_profiles.nim` | Discover and validate Markdown agent profiles; narrow parent tools and permissions. |
-| `src/niya/subagents.nim` | Supervisor for foreground/background workers, batch spawn, follow-up and steer frames, child questions, nested workers, worktrees, reports, and the spawn/send/list/wait/answer/cancel tools. |
+| `src/niya/subagents.nim` | Supervisor for foreground/background workers, batch spawn, follow-up and steer frames, child questions, nested workers, worktrees, reports, worktree merge/discard, and the spawn/send/list/wait/answer/cancel tools. |
 | `src/niya/subagent_worker.nim` | Private child entry point: profile tools, `ask_parent`, optional persisted session, sandbox, context fork, structured report validation, follow-up/steer/answer routing, and run-generation tracking. |
 | `src/niya/jsonschema.nim` | Validate headless output and structured sub-agent reports against a JSON Schema subset, enforce `const`, and report unsupported validation keywords. |
-| `src/niya/worktree.nim` | Create, summarize, keep, and remove isolated Git worktrees. |
+| `src/niya/worktree.nim` | Create, summarize, keep, merge, and remove isolated Git worktrees. |
 | `src/niya/redaction.nim` | Detect known token formats and redact complete credentials from external text and structured reports. |
 | `src/niya/taint.nim` | Frame external tool output for provider requests without changing stored session text. |
 | `src/niya/hooks.nim` | Run user-scoped shell hooks for prompts, tool calls, and run-stop decisions. |

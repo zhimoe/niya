@@ -10,7 +10,7 @@ Niya 已具备 Skills 和 stdio MCP 入口。可先用 Skill 调用本机安装�
 
 Codex CLI 的参考点是独立线程、并发上限和状态管理。子 Agent 继承父任务的沙箱与审批设置，启动、发送任务、等待和中断各有入口，启动时可选择继承的上下文。 [Codex 子 Agent 文档](https://learn.chatgpt.com/docs/agent-configuration/subagents?surface=cli) · [Codex 启动处理器](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs)
 
-oi 的事件树、文件快照、checkpoint 与子 Agent 相互关联。Niya 的设计取舍是把文件快照留在 Pi JSONL 外的 sidecar，使用独立子进程执行子任务，并将改变过的 worktree 留作审查。父会话的回退和跨 worktree 的结果整合是各自的状态问题。 [oi 设计](https://github.com/egoist/oi/blob/main/DESIGN.md) · [oi 架构](https://github.com/egoist/oi/blob/main/docs/architecture.md) · [oi Rewind](https://github.com/egoist/oi/blob/main/docs/rewind.md) · [oi Sub-agents](https://github.com/egoist/oi/blob/main/docs/subagents.md) · [Niya 架构](../architecture/README.md#child-processes)
+oi 的事件树、文件快照、checkpoint 与子 Agent 相互关联。Niya 的设计取舍是把文件快照留在 Pi JSONL 外的 sidecar，使用独立子进程执行子任务，并将改变过的 worktree 留作审查。父会话可用 `/agents merge <id>` 把已提交的 worktree 变更以 `--no-ff` 合并回父仓库，或用 `/agents discard <id>` 丢弃；两者都要求子 Agent 已结束，合并还要求父仓库和 worktree 没有未提交改动。父会话的回退和跨 worktree 的结果整合是各自的状态问题。 [oi 设计](https://github.com/egoist/oi/blob/main/DESIGN.md) · [oi 架构](https://github.com/egoist/oi/blob/main/docs/architecture.md) · [oi Rewind](https://github.com/egoist/oi/blob/main/docs/rewind.md) · [oi Sub-agents](https://github.com/egoist/oi/blob/main/docs/subagents.md) · [Niya 架构](../architecture/README.md#child-processes)
 
 ## Computer Use
 
