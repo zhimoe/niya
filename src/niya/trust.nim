@@ -50,6 +50,7 @@ type
 
   SecurityPolicy* = ref object
     cwd*: string
+    additionalWorkspaces*: seq[string]
     agentDir*: string
     mode*: SecurityMode
     prompt*: PermissionPromptCallback
@@ -279,12 +280,45 @@ proc evaluatePermissionRules*(policy: SecurityPolicy, toolKind, target: string):
       return (prdAllow, r)
   (prdNone, "")
 
+proc isWithinWorkspace*(policy: SecurityPolicy, path: string): bool =
+  ## Return true when `path` is inside the primary `cwd` or any authorized additional workspace root.
+  if policy.isNil: return true
+  if isPathWithinDir(policy.cwd, path):
+    return true
+  for extra in policy.additionalWorkspaces:
+    if isPathWithinDir(extra, path):
+      return true
+  false
+
+proc addWorkspaceDir*(policy: SecurityPolicy, rawDir: string): tuple[ok: bool, path, error: string] =
+  ## Validate and register an additional workspace root directory.
+  if policy.isNil:
+    return (false, "", "Security policy is unavailable")
+  let trimmed = rawDir.strip()
+  if trimmed.len == 0:
+    return (false, "", "Directory path is required")
+  let resolved = safeCanonicalPath(resolvePathFrom(trimmed, policy.cwd))
+  if not dirExists(resolved):
+    return (false, "", "Directory does not exist: " & resolved)
+  if policy.agentDir.len > 0 and isPathWithinDir(policy.agentDir, resolved):
+    return (false, "", "Cannot add agent configuration directory as a workspace root: " & resolved)
+  let (sensitive, why) = policy.isSensitivePath(resolved)
+  if sensitive:
+    return (false, "", "Cannot add sensitive directory as a workspace root: " & why)
+  if isPathWithinDir(policy.cwd, resolved) and cmpPaths(policy.cwd, resolved) == 0:
+    return (true, resolved, "")
+  for existing in policy.additionalWorkspaces:
+    if cmpPaths(existing, resolved) == 0:
+      return (true, resolved, "")
+  policy.additionalWorkspaces.add(resolved)
+  (true, resolved, "")
+
 proc checkFileRead*(policy: SecurityPolicy, path: string,
                     promptOverride: PermissionPromptCallback = nil): string =
   if policy.isNil:
     return ""
   if policy.sandboxMode != sandboxOff or policy.workspaceReadsOnly:
-    let inWorkspace = isPathWithinDir(policy.cwd, path)
+    let inWorkspace = policy.isWithinWorkspace(path)
     let inSandboxTemp = policy.sandboxTempDir.len > 0 and
       isPathWithinDir(policy.sandboxTempDir, path)
     if (not inWorkspace and not inSandboxTemp) or
@@ -560,7 +594,7 @@ proc beginFileMutation*(policy: SecurityPolicy, targetPath: string, isEdit: bool
       return
     if rule == prdAllow or policy.mode == smYolo:
       return
-    if isPathWithinDir(policy.cwd, path):
+    if policy.isWithinWorkspace(path):
       return
     if not result.existed and systemTempPath(path):
       return

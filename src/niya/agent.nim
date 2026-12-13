@@ -738,6 +738,7 @@ proc runtimeSystemPrompt*(rt: AgentRuntime): string =
     return rt.exactSystemPrompt
   result = buildSystemPrompt(PromptBuildInput(
     cwd: rt.cfg.cwd,
+    additionalWorkspaces: (if not rt.security.isNil: rt.security.additionalWorkspaces else: @[]),
     customSystemPrompt: rt.cfg.customSystemPrompt,
     appendSystemPrompt: rt.cfg.appendSystemPrompt,
     cliAppendPrompts: rt.cliAppendPrompts,

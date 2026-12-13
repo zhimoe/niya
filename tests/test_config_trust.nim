@@ -413,3 +413,37 @@ suite "Config, Auth, Models, and Trust Security":
       check envPermit.error.len == 0
       envPolicy.commitFileMutation(envPermit, "SECRET=1\n")
       check getFilePermissions(envPath) == {fpUserRead, fpUserWrite}
+
+  test "Multi-root workspaces authorize additional directories while blocking agentDir and sensitive dirs":
+    let root = makeTempTestDir("multi_root_ws")
+    defer: removeDir(root)
+    let agentDir = root / "agent"
+    let ws1 = root / "ws1"
+    let ws2 = root / "ws2"
+    let outside = root / "outside"
+    createDir(agentDir)
+    createDir(ws1)
+    createDir(ws2)
+    createDir(outside)
+    writeFile(ws2 / "extra.txt", "from-ws2\n")
+    writeFile(outside / "nope.txt", "outside\n")
+
+    let policy = newSecurityPolicy(ws1, agentDir, smAuto)
+    # Before adding ws2, writing to ws2 requires outside-workspace approval.
+    let beforePermit = policy.beginFileMutation(ws2 / "extra.txt", isEdit = true)
+    check beforePermit.needsConfirmation()
+
+    # Refuses agentDir as an additional workspace root.
+    check not policy.addWorkspaceDir(agentDir).ok
+
+    # After adding ws2, reads & writes in ws2 are authorized while outside remains blocked.
+    let added = policy.addWorkspaceDir(ws2)
+    check added.ok
+    check policy.isWithinWorkspace(ws2 / "extra.txt")
+    check not policy.isWithinWorkspace(outside / "nope.txt")
+    let afterPermit = policy.beginFileMutation(ws2 / "extra.txt", isEdit = true)
+    check not afterPermit.needsConfirmation()
+    check afterPermit.error.len == 0
+    # Sensitive files inside ws2 (like .env) still require approval.
+    let envPermit = policy.beginFileMutation(ws2 / ".env", isEdit = false)
+    check envPermit.error.len > 0

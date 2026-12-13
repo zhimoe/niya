@@ -7,6 +7,7 @@ import ./[types, config, trust, provider, tools, mcp, session, agent, skills, sa
 type
   RuntimeBuildOptions* = object
     cwd*, agentDir*: string
+    additionalDirs*: seq[string]
     projectTrusted*: bool
     overrides*: RuntimeConfigOverrides
     securityPrompt*: PermissionPromptCallback
@@ -58,6 +59,8 @@ proc buildRuntimeBundle*(opts: RuntimeBuildOptions, session: SessionManager,
   let security = newSecurityPolicy(effectiveCfg.cwd, effectiveCfg.agentDir,
     effectiveCfg.settings.securityMode, opts.securityPrompt)
   security.rules = effectiveCfg.settings.permissions
+  for rawDir in effectiveCfg.settings.additionalDirs & opts.additionalDirs:
+    discard security.addWorkspaceDir(rawDir)
   var sandboxConfigured = false
   var mcpManager: McpManager = nil
   var rt: AgentRuntime = nil

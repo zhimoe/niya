@@ -13,6 +13,14 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
       else: absolutePath(policy.agentDir)
     if agentDir.len > 0 and isPathWithinDir(agentDir, workspace):
       raise newException(IOError, "The sandbox workspace cannot be inside the agent configuration directory")
+    var allWorkspaces = @[workspace]
+    for rawExtra in policy.additionalWorkspaces:
+      if rawExtra.len == 0 or not dirExists(rawExtra): continue
+      let extra = expandFilename(rawExtra)
+      if agentDir.len > 0 and isPathWithinDir(agentDir, extra):
+        raise newException(IOError, "Additional workspace cannot be inside the agent configuration directory: " & extra)
+      if extra notin allWorkspaces:
+        allWorkspaces.add(extra)
     when defined(macosx):
       let sandboxExe = "/usr/bin/sandbox-exec"
       if not fileExists(sandboxExe):
@@ -44,8 +52,6 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
         if dirExists(p):
           try: sensitiveReadDirs.add(expandFilename(p))
           except OSError: sensitiveReadDirs.add(p)
-    let gitHooksDir = workspace / ".git" / "hooks"
-    let gitConfigFile = workspace / ".git" / "config"
     when defined(macosx):
       policy.sandboxKind = sbSeatbelt
       # Seatbelt uses last-match-wins: deny $HOME reads broadly first, then selectively
@@ -67,7 +73,8 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
             if parent == cur:
               break
             cur = parent
-        addHomeAncestors(workspace)
+        for wsRoot in allWorkspaces:
+          addHomeAncestors(wsRoot)
         addHomeAncestors(scratch)
         for tdir in allowedHomeToolDirs:
           addHomeAncestors(tdir)
@@ -75,18 +82,23 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
           profile.add("(allow file-read-metadata (literal " & escapeJson(adir) & ")) ")
         for tdir in allowedHomeToolDirs:
           profile.add("(allow file-read* (subpath " & escapeJson(tdir) & ")) ")
-      profile.add("(allow file-read* (subpath " & escapeJson(workspace) & ")) ")
+      for wsRoot in allWorkspaces:
+        profile.add("(allow file-read* (subpath " & escapeJson(wsRoot) & ")) ")
       profile.add("(allow file-read* (subpath " & escapeJson(scratch) & ")) ")
       profile.add("(allow file-write-data (literal \"/dev/null\")) ")
       profile.add("(allow file-write* (subpath " & escapeJson(scratch) & ")) ")
       if mode == sandboxWorkspaceWrite:
-        profile.add("(allow file-write* (subpath " & escapeJson(workspace) & ")) ")
-        profile.add("(deny file-write* (subpath " & escapeJson(gitHooksDir) & ")) ")
-        profile.add("(deny file-write* (literal " & escapeJson(gitConfigFile) & ")) ")
+        for wsRoot in allWorkspaces:
+          profile.add("(allow file-write* (subpath " & escapeJson(wsRoot) & ")) ")
+          profile.add("(deny file-write* (subpath " & escapeJson(wsRoot / ".git" / "hooks") & ")) ")
+          profile.add("(deny file-write* (literal " & escapeJson(wsRoot / ".git" / "config") & ")) ")
       if agentDir.len > 0:
         profile.add("(deny file-read* file-write* (subpath " & escapeJson(agentDir) & ")) ")
       for sdir in sensitiveReadDirs:
-        if not isPathWithinDir(sdir, workspace):
+        var insideAny = false
+        for wsRoot in allWorkspaces:
+          if isPathWithinDir(sdir, wsRoot): insideAny = true
+        if not insideAny:
           profile.add("(deny file-read* file-write* (subpath " & escapeJson(sdir) & ")) ")
       if homeDir.len > 0 and fileExists(homeDir / ".netrc"):
         let netrc = try: expandFilename(homeDir / ".netrc") except OSError: homeDir / ".netrc"
@@ -107,12 +119,15 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
           for tdir in allowedHomeToolDirs:
             if dirExists(tdir):
               wrap.add(["--ro-bind", tdir, tdir])
-        wrap.add([(if mode == sandboxReadOnly: "--ro-bind" else: "--bind"), workspace, workspace])
-        if mode == sandboxWorkspaceWrite:
-          if dirExists(gitHooksDir):
-            wrap.add(["--ro-bind", gitHooksDir, gitHooksDir])
-          if fileExists(gitConfigFile):
-            wrap.add(["--ro-bind", gitConfigFile, gitConfigFile])
+        for wsRoot in allWorkspaces:
+          wrap.add([(if mode == sandboxReadOnly: "--ro-bind" else: "--bind"), wsRoot, wsRoot])
+          if mode == sandboxWorkspaceWrite:
+            let wsGitHooks = wsRoot / ".git" / "hooks"
+            let wsGitConfig = wsRoot / ".git" / "config"
+            if dirExists(wsGitHooks):
+              wrap.add(["--ro-bind", wsGitHooks, wsGitHooks])
+            if fileExists(wsGitConfig):
+              wrap.add(["--ro-bind", wsGitConfig, wsGitConfig])
         wrap.add(["--bind", scratch, scratch])
         if agentDir.len > 0 and dirExists(agentDir) and (not maskHome or not isPathWithinDir(homeDir, agentDir) or isPathWithinDir(workspace, agentDir)):
           wrap.add(["--tmpfs", agentDir, "--remount-ro", agentDir])

@@ -6,6 +6,7 @@ import ./[types, config, tools, skills, mcp]
 type
   PromptBuildInput* = object
     cwd*: string
+    additionalWorkspaces*: seq[string]
     customSystemPrompt*: string
     appendSystemPrompt*: string
     cliAppendPrompts*: seq[string]
@@ -88,4 +89,9 @@ proc buildSystemPrompt*(input: PromptBuildInput): string =
     "</untrusted_data_policy>")
 
   sections.add("<cwd>\n" & input.cwd.replace('\\', '/') & "\n</cwd>")
+  if input.additionalWorkspaces.len > 0:
+    var extraLines: seq[string] = @[]
+    for d in input.additionalWorkspaces:
+      extraLines.add("- " & d.replace('\\', '/'))
+    sections.add("<additional_workspaces>\n" & extraLines.join("\n") & "\n</additional_workspaces>")
   sections.join("\n\n")

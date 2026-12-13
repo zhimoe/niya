@@ -58,6 +58,7 @@ Options:
   -na, --no-approve                Ignore project .pi / .agents configuration for this run
       --security <mode>            Security policy: auto (default), yolo
       --sandbox <mode>             Process sandbox: off (default), read-only, workspace-write
+      --add-dir <dir>              Authorize an additional workspace root directory (repeatable)
       --yolo                       Alias for --security yolo
       --agent-dir <dir>            Override ~/.pi/agent directory
   -v, --version                    Print version and exit
@@ -778,6 +779,7 @@ proc main(): int =
   var trustOverride = none(bool)
   var securityOv = none(SecurityMode)
   var sandboxMode = sandboxOff
+  var extraWorkspaceDirs: seq[string] = @[]
   var agentDirOv = ""
   var explicitFiles: seq[string] = @[]
   var promptWords: seq[string] = @[]
@@ -902,6 +904,8 @@ proc main(): int =
       securityOv = some(smYolo)
     of "--sandbox":
       sandboxMode = sandboxOption(optionValue(rawArgs, i))
+    of "--add-dir":
+      extraWorkspaceDirs.add(optionValue(rawArgs, i))
     of "--agent-dir":
       agentDirOv = optionValue(rawArgs, i)
     else:
@@ -979,6 +983,11 @@ proc main(): int =
     cwd, agentDir, cfg.settings.securityMode,
     (if isInteractive: interactiveSecurityPrompt else: nil)
   )
+  for rawDir in cfg.settings.additionalDirs & extraWorkspaceDirs:
+    let added = secPolicy.addWorkspaceDir(rawDir)
+    if not added.ok and rawDir in extraWorkspaceDirs:
+      stderr.writeLine("Error: " & added.error)
+      return 1
   secPolicy.configureSandbox(sandboxMode)
   defer: secPolicy.closeSandbox()
 

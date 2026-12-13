@@ -108,6 +108,7 @@ type
     shellCommandPrefix*: string
     skills*: seq[string]
     prompts*: seq[string]
+    additionalDirs*: seq[string]
     enableSkillCommands*: bool
     securityMode*: SecurityMode
 
@@ -597,6 +598,7 @@ proc mergeSettingsNode*(s: var NiyaSettings, node: JsonNode, baseDir: string, is
 
   mergeResolvedPathList(node, "skills", baseDir, s.skills)
   mergeResolvedPathList(node, "prompts", baseDir, s.prompts)
+  mergeResolvedPathList(node, "additionalDirs", baseDir, s.additionalDirs)
   assignBool(node, "enableSkillCommands", s.enableSkillCommands)
 
   if isUserScope and node.hasKey("securityMode") and node["securityMode"].kind == JString:
