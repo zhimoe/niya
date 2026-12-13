@@ -93,6 +93,8 @@ type
     started: MonoTime
     completedAt: MonoTime
     timeoutSeconds: int
+    questionWaitStarted: Option[MonoTime]
+    questionWaitDuration: Duration
     pending: string
     turns: int
     usage: Usage
@@ -251,8 +253,16 @@ proc writeChildFrame(m: SubagentManager, job: SubagentJob, frame: JsonNode): boo
 proc finalizeWorktree(job: SubagentJob) =
   if job.worktreeFinalized:
     return
-  job.worktreeFinalized = true
-  if job.worktree.ok:
+  if not job.worktree.ok:
+    job.worktreeFinalized = true
+    return
+  if job.worktreeSummary.merged:
+    var summary = finalizeWorktree(job.repoCwd, job.worktree, keepIfChanged = false)
+    summary.merged = true
+    job.worktreeSummary = summary
+    job.worktreeFinalized = summary.removed
+  else:
+    job.worktreeFinalized = true
     job.worktreeSummary = finalizeWorktree(job.repoCwd, job.worktree)
 
 proc usageDelta(current, previous: Usage): Usage =
@@ -294,6 +304,15 @@ proc queueReport(m: SubagentManager, job: SubagentJob) =
     worktreePath: (if job.worktree.ok: job.worktree.path else: "")
   ))
 
+proc finishQuestionWait(job: SubagentJob) =
+  if job.questionWaitStarted.isSome:
+    job.questionWaitDuration = job.questionWaitDuration + (getMonoTime() - job.questionWaitStarted.get)
+    job.questionWaitStarted = none(MonoTime)
+
+proc resetQuestionWait(job: SubagentJob) =
+  job.questionWaitStarted = none(MonoTime)
+  job.questionWaitDuration = DurationZero
+
 proc stop(m: SubagentManager, job: SubagentJob, state: SubagentState, reason: string) =
   job.state = state
   job.completedAt = getMonoTime()
@@ -303,6 +322,7 @@ proc stop(m: SubagentManager, job: SubagentJob, state: SubagentState, reason: st
   acquire(m.questionLock)
   job.pendingQuestions.clear()
   release(m.questionLock)
+  job.finishQuestionWait()
   m.closeChild(job, terminate = true)
   job.finalizeWorktree()
   if job.background:
@@ -348,8 +368,20 @@ proc readWorkerOutput(m: SubagentManager, job: SubagentJob) =
             questionText = questionText[0 ..< utf8BoundaryBefore(questionText, SubagentMaxQuestionBytes)] & "…"
           if questionText.len > 0:
             acquire(m.questionLock)
+            let wasEmpty = job.pendingQuestions.len == 0
             job.pendingQuestions[frame{"id"}.getInt()] = questionText
             release(m.questionLock)
+            if wasEmpty and job.questionWaitStarted.isNone:
+              job.questionWaitStarted = some(getMonoTime())
+      of "question_closed":
+        let qid = frame{"id"}.getInt(-1)
+        acquire(m.questionLock)
+        if qid >= 0:
+          job.pendingQuestions.del(qid)
+        let nowEmpty = job.pendingQuestions.len == 0
+        release(m.questionLock)
+        if nowEmpty:
+          job.finishQuestionWait()
       of "steer_ack":
         acquire(m.questionLock)
         job.steersApplied += max(0, frame{"count"}.getInt(0))
@@ -358,6 +390,7 @@ proc readWorkerOutput(m: SubagentManager, job: SubagentJob) =
         acquire(m.questionLock)
         job.pendingQuestions.clear()
         release(m.questionLock)
+        job.finishQuestionWait()
         var outputText = frame{"output"}.getStr()
         var errorText = frame{"error"}.getStr()
         var schemaError = frame{"schemaError"}.getStr()
@@ -409,6 +442,7 @@ proc finishRun(m: SubagentManager, job: SubagentJob) =
       job.schemaError = ""
       job.structured = newJNull()
       job.started = getMonoTime()
+      job.resetQuestionWait()
       continue
     job.state = case job.stopReason
       of $srStop: saCompleted
@@ -424,10 +458,7 @@ proc finishRun(m: SubagentManager, job: SubagentJob) =
       m.queueReport(job)
     break
 
-proc evictIdleWorkers*(m: SubagentManager) =
-  ## Reclaim completed idle subagent worker processes that exceeded the TTL or idle pool cap.
-  if m.isNil:
-    return
+proc evictIdleWorkersLocked(m: SubagentManager) =
   let now = getMonoTime()
   let maxIdle = max(0, m.maxIdleWorkers)
   let ttlSecs = max(0, m.idleTimeoutSeconds)
@@ -452,10 +483,20 @@ proc evictIdleWorkers*(m: SubagentManager) =
     if not victim.worktreeFinalized:
       victim.finalizeWorktree()
 
+proc evictIdleWorkers*(m: SubagentManager) =
+  ## Reclaim completed idle subagent worker processes that exceeded the TTL or idle pool cap.
+  if m.isNil:
+    return
+  acquire(m.pollLock)
+  defer: release(m.pollLock)
+  m.evictIdleWorkersLocked()
+
 proc drainUnreportedUsage*(m: SubagentManager): Usage =
   ## Collect any subagent token/cost usage not yet accounted on the parent session.
   if m.isNil:
     return
+  acquire(m.pollLock)
+  defer: release(m.pollLock)
   for job in m.jobs.values:
     let delta = usageDelta(job.usage, job.reportedUsage)
     if delta.totalTokens > 0 or delta.inputTokens > 0 or delta.outputTokens > 0 or delta.costTotal > 0:
@@ -467,9 +508,7 @@ proc drainUnreportedUsage*(m: SubagentManager): Usage =
       result.totalTokens += delta.totalTokens
       result.costTotal += delta.costTotal
 
-proc poll*(m: SubagentManager) =
-  acquire(m.pollLock)
-  defer: release(m.pollLock)
+proc pollLocked(m: SubagentManager) =
   for job in m.jobs.values:
     if job.child.isNil: continue
     try:
@@ -486,22 +525,45 @@ proc poll*(m: SubagentManager) =
           job.error = "Subagent process exited without a result (exit code " & $code & ")"
           job.runsOutstanding = 0
           job.results.setLen(0)
+          acquire(m.questionLock)
+          job.pendingQuestions.clear()
+          release(m.questionLock)
+          job.finishQuestionWait()
           if job.background:
             m.queueReport(job)
         job.finalizeWorktree()
-      elif job.state == saRunning and
-          (getMonoTime() - job.started).inSeconds >= job.timeoutSeconds:
-        m.stop(job, saTimedOut, "Subagent exceeded its runtime limit")
+      elif job.state == saRunning:
+        let now = getMonoTime()
+        if job.questionWaitStarted.isSome:
+          if (now - job.questionWaitStarted.get).inSeconds >= SubagentQuestionTimeoutSeconds + 15:
+            m.stop(job, saTimedOut, "Subagent question wait exceeded its runtime limit")
+        elif (now - job.started - job.questionWaitDuration).inSeconds >= job.timeoutSeconds:
+          m.stop(job, saTimedOut, "Subagent exceeded its runtime limit")
     except CatchableError:
       m.stop(job, saFailed, "Could not read the subagent result")
-  m.evictIdleWorkers()
+  m.evictIdleWorkersLocked()
+
+proc poll*(m: SubagentManager) =
+  if m.isNil:
+    return
+  acquire(m.pollLock)
+  defer: release(m.pollLock)
+  m.pollLocked()
 
 proc beginRun*(m: SubagentManager) =
+  if m.isNil:
+    return
+  acquire(m.pollLock)
+  defer: release(m.pollLock)
   m.runSpawnCount = 0
-  m.poll()
+  m.pollLocked()
 
 proc endRun*(m: SubagentManager, keepForeground = true) =
-  m.poll()
+  if m.isNil:
+    return
+  acquire(m.pollLock)
+  defer: release(m.pollLock)
+  m.pollLocked()
   for job in m.jobs.values:
     if job.state == saRunning and not job.background:
       if keepForeground:
@@ -510,17 +572,25 @@ proc endRun*(m: SubagentManager, keepForeground = true) =
         m.stop(job, saCancelled, "Parent run ended")
 
 proc takeReports*(m: SubagentManager): seq[SubagentReport] =
-  m.poll()
+  if m.isNil:
+    return
+  acquire(m.pollLock)
+  defer: release(m.pollLock)
+  m.pollLocked()
   result = m.pendingReports
   m.pendingReports.setLen(0)
 
 proc close*(m: SubagentManager) =
-  if m.isNil or m.closed:
+  if m.isNil:
     return
   acquire(m.ioLock)
+  let alreadyClosed = m.closed
   m.closed = true
   release(m.ioLock)
-  m.poll()
+  if alreadyClosed:
+    return
+  acquire(m.pollLock)
+  m.pollLocked()
   for job in m.jobs.values:
     if not job.child.isNil:
       if job.state == saRunning:
@@ -531,6 +601,7 @@ proc close*(m: SubagentManager) =
           job.finalizeWorktree()
     elif not job.worktreeFinalized:
       job.finalizeWorktree()
+  release(m.pollLock)
   m.pollLock.deinitLock()
   m.questionLock.deinitLock()
   m.ioLock.deinitLock()
@@ -541,14 +612,24 @@ proc spawn*(m: SubagentManager, profile: AgentProfile, task, description: string
             prepare: proc(profile: AgentProfile): SubagentRequest {.closure.}): ToolOutput =
   if task.len == 0 or task.len > SubagentMaxTaskBytes:
     return subagentToolError("Provide a nonempty task under " & $SubagentMaxTaskBytes & " bytes.")
-  m.poll()
+  var id = ""
+  acquire(m.pollLock)
+  m.pollLocked()
+  if m.closed:
+    release(m.pollLock)
+    return subagentToolError("Subagent manager is closed.")
   if m.runSpawnCount >= SubagentMaxPerRun:
+    release(m.pollLock)
     return subagentToolError("Reached the subagent task limit for this run.")
   var running = 0
   for job in m.jobs.values:
     if job.state == saRunning: inc running
   if running >= SubagentMaxConcurrent:
+    release(m.pollLock)
     return subagentToolError("All " & $SubagentMaxConcurrent & " subagent slots are in use. Wait for or cancel a running subagent.")
+  inc m.nextId
+  id = "agent-" & $m.nextId
+  release(m.pollLock)
 
   var request = prepare(profile)
   if request.access.error.len > 0: return subagentToolError(request.access.error)
@@ -561,8 +642,6 @@ proc spawn*(m: SubagentManager, profile: AgentProfile, task, description: string
   if request.timeoutSeconds <= 0:
     request.timeoutSeconds = SubagentRunSeconds
 
-  inc m.nextId
-  let id = "agent-" & $m.nextId
   var jobCwd = m.cwd
   var worktreeInfo = WorktreeInfo()
   if isolation == siWorktree:
@@ -621,9 +700,17 @@ proc spawn*(m: SubagentManager, profile: AgentProfile, task, description: string
     job.finalizeWorktree()
     return subagentToolError("Could not send the task to the subagent.")
   release(m.ioLock)
+  acquire(m.pollLock)
+  if m.closed:
+    release(m.pollLock)
+    m.closeChild(job, terminate = true)
+    job.finalizeWorktree()
+    return subagentToolError("Subagent manager is closed.")
   inc m.runSpawnCount
   m.jobs[id] = job
-  toolReply(subagentJobJson(m, id, job))
+  let replyNode = subagentJobJson(m, id, job)
+  release(m.pollLock)
+  toolReply(replyNode)
 
 proc resolveSpawnPlan(profiles: seq[AgentProfile], item: JsonNode):
     tuple[plan: SpawnPlan, error: string] =
@@ -711,12 +798,14 @@ proc spawnFromArgs*(m: SubagentManager, profiles: seq[AgentProfile], args: JsonN
       return subagentToolError(error)
     requests.add(request)
 
-  m.poll()
+  acquire(m.pollLock)
+  m.pollLocked()
   var running = 0
   for job in m.jobs.values:
     if job.state == saRunning:
       inc running
   let capacity = min(SubagentMaxConcurrent - running, SubagentMaxPerRun - m.runSpawnCount)
+  release(m.pollLock)
   if plans.len > capacity:
     let message = "Cannot start " & $plans.len & " subagent(s); " &
       $max(0, capacity) & " slot(s) available."
@@ -754,7 +843,9 @@ proc spawnFromArgs*(m: SubagentManager, profiles: seq[AgentProfile], args: JsonN
 proc sendFollowup*(m: SubagentManager, id, task: string): ToolOutput =
   if task.len == 0 or task.len > SubagentMaxTaskBytes:
     return subagentToolError("Provide a nonempty follow-up under " & $SubagentMaxTaskBytes & " bytes.")
-  m.poll()
+  acquire(m.pollLock)
+  defer: release(m.pollLock)
+  m.pollLocked()
   if not m.jobs.hasKey(id):
     return subagentToolError("Unknown subagent ID: " & id)
   let job = m.jobs[id]
@@ -768,6 +859,7 @@ proc sendFollowup*(m: SubagentManager, id, task: string): ToolOutput =
     # The worker is already on a task; the frame is consumed after that result.
     inc job.runsOutstanding
     job.started = getMonoTime()
+    job.resetQuestionWait()
   else:
     job.state = saRunning
     job.receivedResult = false
@@ -781,6 +873,7 @@ proc sendFollowup*(m: SubagentManager, id, task: string): ToolOutput =
     job.turns = 0
     job.reportQueued = false
     job.started = getMonoTime()
+    job.resetQuestionWait()
   let preview = if task.len <= 240: task else: task[0 ..< utf8BoundaryBefore(task, 240)] & "…"
   let frame = %*{"type": "followup", "task": task}
   if not m.writeChildFrame(job, frame):
@@ -798,7 +891,9 @@ proc pendingQuestionCount(m: SubagentManager, job: SubagentJob): int =
 proc sendSteer(m: SubagentManager, id, task: string): ToolOutput =
   if task.len == 0 or task.len > SubagentMaxTaskBytes:
     return subagentToolError("Provide a nonempty steer task under " & $SubagentMaxTaskBytes & " bytes.")
-  m.poll()
+  acquire(m.pollLock)
+  defer: release(m.pollLock)
+  m.pollLocked()
   if not m.jobs.hasKey(id):
     return subagentToolError("Unknown subagent ID: " & id)
   let job = m.jobs[id]
@@ -821,7 +916,9 @@ proc answerQuestion(m: SubagentManager, id: string, requestedId: int,
                     hasId: bool, text: string): ToolOutput =
   if text.len == 0 or text.len > SubagentMaxTaskBytes:
     return subagentToolError("Provide a nonempty answer under " & $SubagentMaxTaskBytes & " bytes.")
-  m.poll()
+  acquire(m.pollLock)
+  defer: release(m.pollLock)
+  m.pollLocked()
   if not m.jobs.hasKey(id):
     return subagentToolError("Unknown subagent ID: " & id)
   let job = m.jobs[id]
@@ -845,7 +942,10 @@ proc answerQuestion(m: SubagentManager, id: string, requestedId: int,
     return subagentToolError("Could not answer the subagent question.")
   acquire(m.questionLock)
   job.pendingQuestions.del(questionId)
+  let nowEmpty = job.pendingQuestions.len == 0
   release(m.questionLock)
+  if nowEmpty:
+    job.finishQuestionWait()
   var reply = subagentJobJson(m, id, job)
   reply["answeredQuestion"] = %questionId
   toolReply(reply)
@@ -867,7 +967,9 @@ proc worktreeResultReply(id: string, summary: WorktreeSummary): ToolOutput =
 
 proc mergeAgentWorktree*(m: SubagentManager, id: string): ToolOutput =
   ## Integrate a completed worktree subagent's committed changes into the parent.
-  m.poll()
+  acquire(m.pollLock)
+  defer: release(m.pollLock)
+  m.pollLocked()
   if not m.jobs.hasKey(id):
     return subagentToolError("Unknown subagent ID: " & id)
   let job = m.jobs[id]
@@ -880,15 +982,20 @@ proc mergeAgentWorktree*(m: SubagentManager, id: string): ToolOutput =
     return subagentToolError("Subagent " & id & "'s worktree has already been merged.")
   if job.worktreeSummary.removed:
     return subagentToolError("Subagent " & id & "'s worktree has already been removed.")
-  let summary = mergeWorktree(job.repoCwd, job.worktree)
+  let summary = mergeWorktree(job.repoCwd, job.worktree,
+    beforeRemove = proc() = m.closeChild(job, terminate = false))
   job.worktreeSummary = summary
-  if summary.merged or summary.removed:
+  if summary.removed:
     job.worktreeFinalized = true
   worktreeResultReply(id, summary)
 
 proc discardAgentWorktree*(m: SubagentManager, id: string): ToolOutput =
   ## Remove a completed worktree subagent's changes without merging them.
-  m.poll()
+  ## Also permits retrying cleanup when a prior merge succeeded but worktree
+  ## removal failed.
+  acquire(m.pollLock)
+  defer: release(m.pollLock)
+  m.pollLocked()
   if not m.jobs.hasKey(id):
     return subagentToolError("Unknown subagent ID: " & id)
   let job = m.jobs[id]
@@ -897,20 +1004,26 @@ proc discardAgentWorktree*(m: SubagentManager, id: string): ToolOutput =
       " is still running; wait for it or cancel it before discarding.")
   if not job.worktree.ok:
     return subagentToolError("Subagent " & id & " does not have an isolated worktree.")
-  if job.worktreeSummary.merged:
-    return subagentToolError("Subagent " & id & "'s worktree has already been merged.")
   if job.worktreeSummary.removed:
+    if job.worktreeSummary.merged:
+      return subagentToolError("Subagent " & id & "'s worktree has already been merged.")
     return subagentToolError("Subagent " & id & "'s worktree has already been removed.")
-  let summary = discardWorktree(job.repoCwd, job.worktree)
+  let wasMerged = job.worktreeSummary.merged
+  var summary = discardWorktree(job.repoCwd, job.worktree,
+    beforeRemove = proc() = m.closeChild(job, terminate = false))
+  if wasMerged:
+    summary.merged = true
   job.worktreeSummary = summary
   if summary.removed:
     job.worktreeFinalized = true
   worktreeResultReply(id, summary)
 
 proc manage*(m: SubagentManager, name: string, args: JsonNode, abort: AbortFlag): ToolOutput =
-  m.poll()
   case name
   of "list_agents":
+    acquire(m.pollLock)
+    defer: release(m.pollLock)
+    m.pollLocked()
     var agents = newJArray()
     for id, job in m.jobs.pairs:
       agents.add(subagentJobJson(m, id, job))
@@ -928,6 +1041,9 @@ proc manage*(m: SubagentManager, name: string, args: JsonNode, abort: AbortFlag)
     return m.answerQuestion(args{"to"}.getStr(), args{"id"}.getInt(0),
       args.hasKey("id") and args{"id"}.kind == JInt, args{"text"}.getStr())
   of "cancel_agent":
+    acquire(m.pollLock)
+    defer: release(m.pollLock)
+    m.pollLocked()
     let id = args{"id"}.getStr()
     if not m.jobs.hasKey(id): return subagentToolError("Unknown subagent ID: " & id)
     let job = m.jobs[id]
@@ -935,6 +1051,9 @@ proc manage*(m: SubagentManager, name: string, args: JsonNode, abort: AbortFlag)
       m.stop(job, saCancelled, "Subagent cancelled")
     return toolReply(subagentJobJson(m, id, job, includeOutput = true, includeQuestions = true))
   of "get_agent":
+    acquire(m.pollLock)
+    defer: release(m.pollLock)
+    m.pollLocked()
     let id = args{"id"}.getStr()
     if not m.jobs.hasKey(id): return subagentToolError("Unknown subagent ID: " & id)
     return toolReply(subagentJobJson(m, id, m.jobs[id], includeOutput = true, includeQuestions = true))
@@ -943,15 +1062,21 @@ proc manage*(m: SubagentManager, name: string, args: JsonNode, abort: AbortFlag)
     if requested.isNil or requested.kind != JArray or requested.len == 0:
       return subagentToolError("Provide an array of one or more subagent IDs.")
     var ids: seq[string]
+    acquire(m.pollLock)
+    m.pollLocked()
     for item in requested:
       let id = item.getStr()
-      if not m.jobs.hasKey(id): return subagentToolError("Unknown subagent ID: " & id)
+      if not m.jobs.hasKey(id):
+        release(m.pollLock)
+        return subagentToolError("Unknown subagent ID: " & id)
       if id notin ids: ids.add(id)
+    release(m.pollLock)
     let timeoutMs = clamp(args{"timeoutMs"}.getInt(SubagentMaxWaitMs), 0, SubagentMaxWaitMs)
     let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
     while true:
       if abort.pollAbort(): return subagentToolError("Waiting for subagents was cancelled.")
-      m.poll()
+      acquire(m.pollLock)
+      m.pollLocked()
       var allDone = true
       var hasQuestions = false
       for id in ids:
@@ -963,7 +1088,9 @@ proc manage*(m: SubagentManager, name: string, args: JsonNode, abort: AbortFlag)
         var agents = newJArray()
         for id in ids:
           agents.add(subagentJobJson(m, id, m.jobs[id], includeOutput = true, includeQuestions = true))
+        release(m.pollLock)
         return toolReply(%*{"agents": agents, "allDone": allDone})
+      release(m.pollLock)
       sleep(30)
   else:
     return subagentToolError("Unknown subagent tool: " & name)

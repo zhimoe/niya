@@ -63,9 +63,9 @@ proc parseToolList(raw: string): seq[string] =
 proc parseProfileMode(raw: string): Option[ProfileMode] =
   case raw.strip().toLowerAscii()
   of "", "inherit": some(pmInherit)
-  of "read-only", "readonly", "read_only": some(pmReadOnly)
-  of "auto": some(pmAuto)
-  of "yolo": some(pmYolo)
+  of "read-only", "readonly", "read_only", "strict", "ask": some(pmReadOnly)
+  of "auto", "balanced": some(pmAuto)
+  of "yolo", "permissive": some(pmYolo)
   else: none(ProfileMode)
 
 proc parseContextMode*(raw: string): Option[SubagentContext] =
@@ -353,10 +353,15 @@ proc toolAllowedByProfile*(profile: AgentProfile, tool: string): bool =
     if p.endsWith("*") and tool.startsWith(p[0 ..< p.len - 1]):
       return true
 
-proc effectiveTools*(profile: AgentProfile, parentTools: HashSet[string]): seq[string] =
+proc effectiveTools*(profile: AgentProfile, parentTools: HashSet[string],
+                     readOnly = false): seq[string] =
   ## Parent's active built-ins narrowed by the profile; control/MCP tools are excluded.
+  ## Read-only profiles and inherited read-only contexts never receive `write` or `edit`.
+  let enforceReadOnly = readOnly or profile.mode == pmReadOnly
   for tool in parentTools:
     if tool notin SubagentBuiltinTools:
+      continue
+    if enforceReadOnly and tool in ["write", "edit"]:
       continue
     if profile.toolAllowedByProfile(tool):
       result.add(tool)
@@ -376,9 +381,11 @@ proc effectiveSecurityMode*(profile: AgentProfile, parent: SecurityMode): Securi
   of pmReadOnly, pmAuto: stricterMode(parent, smAuto)
   of pmYolo: stricterMode(parent, smYolo)
 
-proc effectiveReadOnly*(profile: AgentProfile, parent: SecurityMode): bool =
-  ## Read-only profiles restrict the worker to read-only workspace tools and sandbox.
-  profile.mode == pmReadOnly
+proc effectiveReadOnly*(profile: AgentProfile, parent: SecurityMode,
+                        parentReadOnly = false): bool =
+  ## Read-only profiles and read-only parent contexts restrict the worker to
+  ## read-only workspace tools and sandbox.
+  profile.mode == pmReadOnly or parentReadOnly
 
 proc effectiveMaxTurns*(profile: AgentProfile, parentRemaining: int): int =
   let wanted = if profile.maxTurns > 0: profile.maxTurns else: SubagentDefaultMaxTurns

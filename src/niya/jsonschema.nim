@@ -160,7 +160,7 @@ proc validateNode(schema, value: JsonNode, path: string, depth: int, errors: var
       errors.add(errorAt(path, "has more items than allowed"))
     if schema.hasKey("items"):
       let items = schema["items"]
-      if items.kind == JObject:
+      if items.kind in {JObject, JBool}:
         for index, child in value.elems:
           validateNode(items, child, path & "[" & $index & "]", depth + 1, errors)
       elif items.kind == JArray:
@@ -235,14 +235,25 @@ proc collectUnsupportedKeywords(schema: JsonNode, path: string, depth: int,
       if typeNode.getStr() notin AllowedTypeNames:
         found.add(errorAt(path & ".type", "unknown type '" & typeNode.getStr() & "'"))
     elif typeNode.kind == JArray:
-      for index, item in typeNode.elems:
-        if item.kind != JString or item.getStr() notin AllowedTypeNames:
-          found.add(errorAt(path & ".type[" & $index & "]", "must be a supported type name"))
+      if typeNode.len == 0:
+        found.add(errorAt(path & ".type", "must contain at least one type"))
+      else:
+        var seenTypes = initHashSet[string]()
+        for index, item in typeNode.elems:
+          if item.kind != JString or item.getStr() notin AllowedTypeNames:
+            found.add(errorAt(path & ".type[" & $index & "]", "must be a supported type name"))
+          elif item.getStr() in seenTypes:
+            found.add(errorAt(path & ".type[" & $index & "]", "duplicate type '" & item.getStr() & "'"))
+          else:
+            seenTypes.incl(item.getStr())
     else:
       found.add(errorAt(path & ".type", "must be a string or an array of strings"))
 
-  if schema.hasKey("enum") and schema["enum"].kind != JArray:
-    found.add(errorAt(path & ".enum", "must be an array"))
+  if schema.hasKey("enum"):
+    if schema["enum"].kind != JArray:
+      found.add(errorAt(path & ".enum", "must be an array"))
+    elif schema["enum"].len == 0:
+      found.add(errorAt(path & ".enum", "must contain at least one value"))
 
   for key in ["anyOf", "allOf"]:
     if schema.hasKey(key):
@@ -299,17 +310,20 @@ proc collectUnsupportedKeywords(schema: JsonNode, path: string, depth: int,
     let items = schema["items"]
     if items.kind == JObject:
       collectUnsupportedKeywords(items, path & ".items", depth + 1, found)
-    elif items.kind == JArray:
-      for index, child in items.elems:
-        if not isSchemaNode(child):
-          found.add(errorAt(path & ".items[" & $index & "]",
-            "must be an object or boolean schema"))
-        else:
-          collectUnsupportedKeywords(child, path & ".items[" & $index & "]", depth + 1, found)
     elif items.kind == JBool:
-      found.add(errorAt(path & ".items", "boolean form is not supported"))
+      discard
+    elif items.kind == JArray:
+      if items.len == 0:
+        found.add(errorAt(path & ".items", "must contain at least one schema"))
+      else:
+        for index, child in items.elems:
+          if not isSchemaNode(child):
+            found.add(errorAt(path & ".items[" & $index & "]",
+              "must be an object or boolean schema"))
+          else:
+            collectUnsupportedKeywords(child, path & ".items[" & $index & "]", depth + 1, found)
     else:
-      found.add(errorAt(path & ".items", "must be a schema object or an array of schemas"))
+      found.add(errorAt(path & ".items", "must be a schema object, boolean, or array of schemas"))
 
   for key in ["minItems", "maxItems", "minLength", "maxLength"]:
     if schema.hasKey(key) and not isNonNegativeInteger(schema[key]):

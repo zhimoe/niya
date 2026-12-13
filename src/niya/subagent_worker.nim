@@ -15,6 +15,9 @@ var steerInbox: Channel[string]
 var answerInbox: Channel[string]
 var parentClosed: Atomic[bool]
 var nextQuestionId = 0
+var deferredSteers: seq[JsonNode] = @[]
+var waitingForParentAnswer = false
+var questionWaitTotal: Duration
 
 proc feedInput() {.thread.} =
   # Own stdin with raw reads so a follow-up line is never swallowed by a
@@ -76,20 +79,47 @@ proc clip(text: string): string =
   text[0 ..< utf8BoundaryBefore(text, SubagentMaxResultBytes)] & "\n[Subagent output truncated]"
 
 proc drainSteers(rt: AgentRuntime, run: int): int =
+  var kept: seq[JsonNode] = @[]
+  template handleSteerFrame(frame: JsonNode) =
+    if frame.kind == JObject:
+      let targetRun = frame{"run"}.getInt(1)
+      if targetRun == run:
+        let task = frame{"task"}.getStr()
+        if task.len > 0:
+          rt.enqueueSteering(QueuedPrompt(text: task, literal: true))
+          inc result
+      elif targetRun > run:
+        kept.add(frame)
+
+  for frame in deferredSteers:
+    handleSteerFrame(frame)
+  deferredSteers.setLen(0)
+  while true:
+    let (available, line) = steerInbox.tryRecv()
+    if not available:
+      break
+    try:
+      handleSteerFrame(parseJson(line))
+    except CatchableError:
+      discard
+  deferredSteers = kept
+
+proc discardStaleSteers(finishedRun: int) =
+  var kept: seq[JsonNode] = @[]
+  for frame in deferredSteers:
+    if frame.kind == JObject and frame{"run"}.getInt(1) > finishedRun:
+      kept.add(frame)
   while true:
     let (available, line) = steerInbox.tryRecv()
     if not available:
       break
     try:
       let frame = parseJson(line)
-      if frame.kind != JObject: continue
-      if frame{"run"}.getInt(1) != run: continue
-      let task = frame{"task"}.getStr()
-      if task.len == 0: continue
-      rt.enqueueSteering(QueuedPrompt(text: task, literal: true))
-      inc result
+      if frame.kind == JObject and frame{"run"}.getInt(1) > finishedRun:
+        kept.add(frame)
     except CatchableError:
       discard
+  deferredSteers = kept
 
 proc questionError(message: string): ToolOutput =
   ToolOutput(content: @[textBlock(message)], isError: true)
@@ -117,7 +147,12 @@ proc askParentTool(): AgentTool =
       inc nextQuestionId
       let questionId = nextQuestionId
       sendFrame(%*{"type": "question", "id": questionId, "question": question})
-      let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
+      let waitStarted = getMonoTime()
+      let deadline = waitStarted + initDuration(milliseconds = timeoutMs)
+      waitingForParentAnswer = true
+      defer:
+        waitingForParentAnswer = false
+        questionWaitTotal = questionWaitTotal + (getMonoTime() - waitStarted)
       while true:
         while true:
           let (available, line) = answerInbox.tryRecv()
@@ -133,8 +168,10 @@ proc askParentTool(): AgentTool =
         if parentClosed.load(moAcquire):
           return questionError("Parent session closed while waiting for an answer.")
         if not ctx.abort.isNil and ctx.abort.pollAbort():
+          sendFrame(%*{"type": "question_closed", "id": questionId})
           return questionError("Waiting for a parent answer was cancelled.")
         if getMonoTime() >= deadline:
+          sendFrame(%*{"type": "question_closed", "id": questionId})
           return questionError("No answer from the parent before the timeout. " &
             "Proceed with the safest assumption or stop and report the blocker.")
         sleep(20)
@@ -313,12 +350,14 @@ proc runSubagentWorker*(): int =
     let abort = newAbortFlag()
     abort.aborted = parentClosed.load(moAcquire)
     let started = getMonoTime()
+    questionWaitTotal = DurationZero
     let timeoutSeconds = if request.timeoutSeconds > 0: request.timeoutSeconds else: SubagentRunSeconds
     var timedOut = false
     abort.onIdle = proc(): bool =
       if parentClosed.load(moAcquire):
         return true
-      if (getMonoTime() - started).inSeconds >= timeoutSeconds:
+      if not waitingForParentAnswer and
+          (getMonoTime() - started - questionWaitTotal).inSeconds >= timeoutSeconds:
         timedOut = true
         return true
       let applied = drainSteers(rt, runGeneration)
@@ -388,10 +427,8 @@ proc runSubagentWorker*(): int =
       usage = sm.totalUsage,
       sessionId = sm.id,
       sessionPath = sm.filePath))
-    # A steer that missed the last turn boundary belongs to the finished run.
-    while true:
-      let (available, _) = steerInbox.tryRecv()
-      if not available:
-        break
+    # Discard steers that belonged to the finished run, preserving any already
+    # queued for a subsequent runGeneration.
+    discardStaleSteers(runGeneration)
   # Return cleanly so defer blocks close sandbox scratch, session locks, and nested workers.
   if parentClosed.load(moAcquire): 130 else: 0

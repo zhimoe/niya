@@ -145,6 +145,33 @@ suite "Sub-agent profiles":
     let inherit = AgentProfile(name: "i", mode: pmInherit)
     check effectiveSecurityMode(inherit, smAuto) == smAuto
     check not effectiveReadOnly(inherit, smAuto)
+    # Nested spawns from a read-only parent must remain read-only and strip write/edit.
+    let parentAll = toHashSet(["read", "grep", "find", "ls", "bash", "write", "edit"])
+    check effectiveReadOnly(inherit, smYolo, parentReadOnly = true)
+    check effectiveReadOnly(yolo, smYolo, parentReadOnly = true)
+    check "write" notin effectiveTools(readOnly, parentAll)
+    check "edit" notin effectiveTools(readOnly, parentAll)
+    check "write" notin effectiveTools(inherit, parentAll, readOnly = true)
+    check "edit" notin effectiveTools(inherit, parentAll, readOnly = true)
+
+    # Legacy `mode: strict` and `mode: ask` profiles migrate to read-only rather than pmInherit.
+    let legacyRoot = getTempDir() / ("niya_legacy_modes_" & $nowUnixMs())
+    let legacyAgent = legacyRoot / "agent"
+    let legacyWs = legacyRoot / "ws"
+    createDir(legacyAgent / "agents")
+    createDir(legacyWs)
+    defer: removeDir(legacyRoot)
+    writeFile(legacyAgent / "agents" / "strict-audit.md",
+      "---\nname: strict-audit\ndescription: Legacy strict\nmode: strict\n---\nAudit only.")
+    writeFile(legacyAgent / "agents" / "ask-audit.md",
+      "---\nname: ask-audit\ndescription: Legacy ask\nmode: ask\n---\nAsk only.")
+    let legacyDisc = discoverSubagentProfiles(legacyAgent, legacyWs, projectTrusted = false)
+    let strictP = findProfile(legacyDisc.profiles, "strict-audit")
+    let askP = findProfile(legacyDisc.profiles, "ask-audit")
+    check strictP.isSome and strictP.get.mode == pmReadOnly
+    check askP.isSome and askP.get.mode == pmReadOnly
+    check effectiveReadOnly(strictP.get, smYolo)
+    check effectiveReadOnly(askP.get, smYolo)
 
   test "max turns are bounded by the parent and the hard cap":
     let profile = AgentProfile(name: "p", maxTurns: 40)
@@ -208,6 +235,14 @@ suite "Structured reports":
     check unsupportedKeywords(nestedDefs).anyIt("format" in it and ".$defs.item" in it)
     let emptyAllOf = parseJson("""{"allOf":[]}""")
     check unsupportedKeywords(emptyAllOf).anyIt("at least one schema" in it)
+    check unsupportedKeywords(parseJson("""{"type":[]}""")).anyIt("at least one type" in it)
+    check unsupportedKeywords(parseJson("""{"type":["string","string"]}""")).anyIt("duplicate type" in it)
+    check unsupportedKeywords(parseJson("""{"enum":[]}""")).anyIt("at least one value" in it)
+    check unsupportedKeywords(parseJson("""{"type":"array","items":[]}""")).anyIt("at least one schema" in it)
+    let boolItems = parseJson("""{"type":"array","items":false}""")
+    check unsupportedKeywords(boolItems).len == 0
+    check isValid(boolItems, parseJson("[]"))
+    check not isValid(boolItems, parseJson("[1]"))
     let annotated = parseJson("""
       {"$schema":"https://json-schema.org/draft/2020-12/schema","title":"Result",
        "description":"report","default":{},"examples":[{}],"x-owner":"team",
@@ -376,3 +411,59 @@ suite "Worktree isolation":
 
       # Clean up the remaining dirty worktree.
       defer: discard discardWorktree(repo, dirtyWt)
+
+      # Switching branches or detaching HEAD inside a worktree must be refused without data loss.
+      let switchedWt = createWorktree(repo, agentDir, "session-m", "agent-switched")
+      check switchedWt.ok
+      defer: discard discardWorktree(repo, switchedWt)
+      check execCmdEx(quoteShellCommand([findExe("git"), "-C", switchedWt.path,
+        "checkout", "--detach", "-q"])).exitCode == 0
+      writeFile(switchedWt.path / "detached.txt", "do not lose\n")
+      check execCmdEx(quoteShellCommand([findExe("git"), "-C", switchedWt.path,
+        "add", "detached.txt"])).exitCode == 0
+      check execCmdEx(quoteShellCommand([findExe("git"), "-C", switchedWt.path,
+        "commit", "-qm", "detached commit"])).exitCode == 0
+      let detachedMerge = mergeWorktree(repo, switchedWt)
+      check not detachedMerge.merged
+      check not detachedMerge.removed
+      check "no longer on branch" in detachedMerge.error
+      check dirExists(switchedWt.path)
+      check fileExists(switchedWt.path / "detached.txt")
+
+      # Merging into a parent repo on detached HEAD must be refused.
+      let parentDetachedWt = createWorktree(repo, agentDir, "session-m", "agent-parent-det")
+      check parentDetachedWt.ok
+      defer: discard discardWorktree(repo, parentDetachedWt)
+      writeFile(parentDetachedWt.path / "pd.txt", "ok\n")
+      check execCmdEx(quoteShellCommand([findExe("git"), "-C", parentDetachedWt.path,
+        "add", "pd.txt"])).exitCode == 0
+      check execCmdEx(quoteShellCommand([findExe("git"), "-C", parentDetachedWt.path,
+        "commit", "-qm", "pd work"])).exitCode == 0
+      let origBranch = git("symbolic-ref", "--short", "HEAD").output.strip()
+      check git("checkout", "--detach", "-q").exitCode == 0
+      let pdMerge = mergeWorktree(repo, parentDetachedWt)
+      check not pdMerge.merged
+      check "detached HEAD" in pdMerge.error
+      check dirExists(parentDetachedWt.path)
+      check git("checkout", "-q", origBranch).exitCode == 0
+
+      # beforeRemove callback runs after merge succeeds and before directory deletion.
+      var beforeRemoveCalled = false
+      var existedInCallback = false
+      let cbMerged = mergeWorktree(repo, parentDetachedWt, beforeRemove = proc() =
+        beforeRemoveCalled = true
+        existedInCallback = dirExists(parentDetachedWt.path))
+      check cbMerged.merged
+      check cbMerged.removed
+      check beforeRemoveCalled
+      check existedInCallback
+      check not dirExists(parentDetachedWt.path)
+
+      # Discarding a worktree whose directory was already deleted succeeds cleanly with no stale error.
+      let missingWt = createWorktree(repo, agentDir, "session-m", "agent-missing")
+      check missingWt.ok
+      removeDir(missingWt.path)
+      let discardedMissing = discardWorktree(repo, missingWt)
+      check discardedMissing.removed
+      check discardedMissing.error.len == 0
+      check git("show-ref", "--verify", "--quiet", "refs/heads/" & missingWt.branch).exitCode != 0

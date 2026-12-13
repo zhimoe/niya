@@ -78,7 +78,7 @@ proc createWorktree*(repoCwd, agentDir, sessionId, jobId: string): WorktreeInfo 
 proc summarizeWorktree*(path, baseCommit: string): WorktreeSummary =
   if path.len == 0 or not dirExists(path):
     return WorktreeSummary(error: "worktree is missing")
-  let status = runGit(path, @["status", "--porcelain"])
+  let status = runGit(path, @["status", "--porcelain", "--untracked-files=normal"])
   if status.code != 0:
     return WorktreeSummary(error: status.output.strip())
   result.changed = status.output.strip().len > 0
@@ -95,7 +95,11 @@ proc summarizeWorktree*(path, baseCommit: string): WorktreeSummary =
     result.changed = true
 
 proc removeWorktree*(repoCwd, path, branch: string): bool =
-  let removedWt = runGit(repoCwd, @["worktree", "remove", "--force", path])
+  let existed = path.len > 0 and dirExists(path)
+  let removedWt = if existed: runGit(repoCwd, @["worktree", "remove", "--force", path])
+    else: (output: "", code: 0)
+  if not existed or removedWt.code != 0:
+    discard runGit(repoCwd, @["worktree", "prune"])
   var branchOk = true
   if branch.len > 0:
     let delBranch = runGit(repoCwd, @["branch", "-D", branch])
@@ -116,10 +120,13 @@ proc finalizeWorktree*(repoCwd: string, info: WorktreeInfo,
     if not result.removed:
       result.error = "failed to remove worktree " & info.path
 
-proc mergeWorktree*(repoCwd: string, info: WorktreeInfo): WorktreeSummary =
+proc mergeWorktree*(repoCwd: string, info: WorktreeInfo,
+                    beforeRemove: proc() {.closure.} = nil): WorktreeSummary =
   ## Merge a completed worktree branch into the parent repository.
-  ## Both the parent checkout and the worktree must be clean first. The branch
-  ## is merged with --no-ff so the integration remains visible in history.
+  ## Both the parent checkout and the worktree must be clean first, the parent
+  ## must be on a branch (not detached HEAD), and the worktree HEAD must still
+  ## point to `info.branch`. The branch is merged with --no-ff so the
+  ## integration remains visible in history.
   if not info.ok or info.path.len == 0:
     return WorktreeSummary(error: info.error)
   result = summarizeWorktree(info.path, info.baseCommit)
@@ -129,14 +136,27 @@ proc mergeWorktree*(repoCwd: string, info: WorktreeInfo): WorktreeSummary =
     result.error = "worktree has no changes to merge"
     return
   if dirExists(info.path):
-    let worktreeStatus = runGit(info.path, @["status", "--porcelain"])
+    let worktreeStatus = runGit(info.path, @["status", "--porcelain", "--untracked-files=normal"])
     if worktreeStatus.code != 0:
       result.error = "cannot inspect worktree status: " & worktreeStatus.output.strip()
       return
     if worktreeStatus.output.strip().len > 0:
       result.error = "worktree has uncommitted changes; commit them before merging: " & info.path
       return
-  let repoStatus = runGit(repoCwd, @["status", "--porcelain"])
+    let worktreeHead = runGit(info.path, @["symbolic-ref", "-q", "HEAD"])
+    let expectedRef = "refs/heads/" & info.branch
+    if worktreeHead.code != 0 or worktreeHead.output.strip() != expectedRef:
+      result.error = "worktree HEAD is no longer on branch " & info.branch &
+        "; check out and commit on that branch before merging"
+      return
+  if result.commits.len == 0:
+    result.error = "worktree has no commits on " & info.branch & " to merge"
+    return
+  let parentHead = runGit(repoCwd, @["symbolic-ref", "-q", "HEAD"])
+  if parentHead.code != 0:
+    result.error = "parent repository is on a detached HEAD; check out a branch before merging"
+    return
+  let repoStatus = runGit(repoCwd, @["status", "--porcelain", "--untracked-files=normal"])
   if repoStatus.code != 0:
     result.error = "cannot inspect parent repository status: " & repoStatus.output.strip()
     return
@@ -149,15 +169,22 @@ proc mergeWorktree*(repoCwd: string, info: WorktreeInfo): WorktreeSummary =
     result.error = "merge failed: " & merged.output.strip()
     return
   result.merged = true
+  if not beforeRemove.isNil:
+    beforeRemove()
   result.removed = removeWorktree(repoCwd, info.path, info.branch)
   if not result.removed:
     result.error = "merged, but failed to remove worktree " & info.path
 
-proc discardWorktree*(repoCwd: string, info: WorktreeInfo): WorktreeSummary =
+proc discardWorktree*(repoCwd: string, info: WorktreeInfo,
+                      beforeRemove: proc() {.closure.} = nil): WorktreeSummary =
   ## Remove a worktree and its branch without merging its changes.
   if not info.ok or info.path.len == 0:
     return WorktreeSummary(error: info.error)
   result = summarizeWorktree(info.path, info.baseCommit)
+  if not beforeRemove.isNil:
+    beforeRemove()
   result.removed = removeWorktree(repoCwd, info.path, info.branch)
-  if not result.removed:
+  if result.removed:
+    result.error = ""
+  else:
     result.error = "failed to remove worktree " & info.path
