@@ -197,7 +197,9 @@ proc subagentJobJson(m: SubagentManager, id: string, job: SubagentJob,
       "branch": job.worktree.branch,
       "changed": job.worktreeSummary.changed,
       "commits": job.worktreeSummary.commits,
-      "diffStat": job.worktreeSummary.diffStat
+      "diffStat": job.worktreeSummary.diffStat,
+      "merged": job.worktreeSummary.merged,
+      "removed": job.worktreeSummary.removed
     }
   if includeOutput and job.receivedResult:
     result["output"] = %job.resultText
@@ -847,6 +849,63 @@ proc answerQuestion(m: SubagentManager, id: string, requestedId: int,
   var reply = subagentJobJson(m, id, job)
   reply["answeredQuestion"] = %questionId
   toolReply(reply)
+
+proc worktreeResultReply(id: string, summary: WorktreeSummary): ToolOutput =
+  var payload = %*{
+    "id": id,
+    "changed": summary.changed,
+    "merged": summary.merged,
+    "removed": summary.removed,
+    "commits": summary.commits,
+    "diffStat": summary.diffStat
+  }
+  if summary.error.len > 0:
+    payload["error"] = %summary.error
+  if summary.merged or summary.removed:
+    return toolReply(payload)
+  ToolOutput(content: @[textBlock(encodeJsonUtf8(payload))], isError: true)
+
+proc mergeAgentWorktree*(m: SubagentManager, id: string): ToolOutput =
+  ## Integrate a completed worktree subagent's committed changes into the parent.
+  m.poll()
+  if not m.jobs.hasKey(id):
+    return subagentToolError("Unknown subagent ID: " & id)
+  let job = m.jobs[id]
+  if job.state == saRunning:
+    return subagentToolError("Subagent " & id &
+      " is still running; wait for it or cancel it before merging.")
+  if not job.worktree.ok:
+    return subagentToolError("Subagent " & id & " does not have an isolated worktree.")
+  if job.worktreeSummary.merged:
+    return subagentToolError("Subagent " & id & "'s worktree has already been merged.")
+  if job.worktreeSummary.removed:
+    return subagentToolError("Subagent " & id & "'s worktree has already been removed.")
+  let summary = mergeWorktree(job.repoCwd, job.worktree)
+  job.worktreeSummary = summary
+  if summary.merged or summary.removed:
+    job.worktreeFinalized = true
+  worktreeResultReply(id, summary)
+
+proc discardAgentWorktree*(m: SubagentManager, id: string): ToolOutput =
+  ## Remove a completed worktree subagent's changes without merging them.
+  m.poll()
+  if not m.jobs.hasKey(id):
+    return subagentToolError("Unknown subagent ID: " & id)
+  let job = m.jobs[id]
+  if job.state == saRunning:
+    return subagentToolError("Subagent " & id &
+      " is still running; wait for it or cancel it before discarding.")
+  if not job.worktree.ok:
+    return subagentToolError("Subagent " & id & " does not have an isolated worktree.")
+  if job.worktreeSummary.merged:
+    return subagentToolError("Subagent " & id & "'s worktree has already been merged.")
+  if job.worktreeSummary.removed:
+    return subagentToolError("Subagent " & id & "'s worktree has already been removed.")
+  let summary = discardWorktree(job.repoCwd, job.worktree)
+  job.worktreeSummary = summary
+  if summary.removed:
+    job.worktreeFinalized = true
+  worktreeResultReply(id, summary)
 
 proc manage*(m: SubagentManager, name: string, args: JsonNode, abort: AbortFlag): ToolOutput =
   m.poll()

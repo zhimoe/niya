@@ -2395,6 +2395,25 @@ proc handleAgentsCommand*(rt: AgentRuntime, vp: DockViewport, arg: string): bool
       let reply = rt.subagentManager.manage("cancel_agent", %*{"id": parts[1]}, newAbortFlag())
       vp.printAboveDock("  " & (if reply.isError: styleError(collectText(reply.content))
                                else: styleSuccess("✓ `" & parts[1] & "` cancelled.")))
+  of "merge", "discard":
+    if parts.len < 2:
+      vp.printAboveDock("  " & styleBrand("Usage: /agents " & action & " <id>"))
+    else:
+      let reply = if action == "merge":
+          rt.subagentManager.mergeAgentWorktree(parts[1])
+        else:
+          rt.subagentManager.discardAgentWorktree(parts[1])
+      if reply.isError:
+        vp.printAboveDock("  " & styleError(collectText(reply.content)))
+      else:
+        let verb = if action == "merge": "Merged" else: "Discarded"
+        vp.printAboveDock("  " & styleSuccess("✓ " & verb & " worktree for `" & parts[1] & "`."))
+        let warning = try:
+            parseJson(collectText(reply.content)){"error"}.getStr()
+          except CatchableError:
+            ""
+        if warning.len > 0:
+          vp.printAboveDock("  " & styleWarning(warning))
   of "report", "log":
     if parts.len < 2:
       vp.printAboveDock("  " & styleBrand("Usage: /agents report <id>"))
@@ -2424,7 +2443,7 @@ proc handleAgentsCommand*(rt: AgentRuntime, vp: DockViewport, arg: string): bool
           vp.printAboveDock("  " & styleError(e.msg))
   else:
     vp.printAboveDock("  " & styleBrand(
-      "Usage: /agents [list|send <id> <task>|steer <id> <task>|answer <id> <text>|stop <id>|report <id>]"))
+      "Usage: /agents [list|send <id> <task>|steer <id> <task>|answer <id> <text>|stop <id>|merge <id>|discard <id>|report <id>]"))
   true
 
 proc runAgentTurnDocked(vp: DockViewport, prompt: string, explicitFiles: openArray[string] = [],

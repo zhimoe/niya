@@ -298,3 +298,81 @@ suite "Worktree isolation":
         sbPolicy.configureSandbox(sandboxWorkspaceWrite)
         defer: sbPolicy.closeSandbox()
         check sbPolicy.sandboxMode == sandboxWorkspaceWrite
+
+  test "merge and discard close the worktree review loop":
+    if findExe("git").len == 0:
+      skip()
+    else:
+      let root = getTempDir() / ("niya_worktree_merge_" & $nowUnixMs())
+      let repo = root / "repo"
+      let agentDir = root / "agent"
+      let nullDevice = when defined(windows): "NUL" else: "/dev/null"
+      createDir(repo)
+      createDir(agentDir)
+      defer: removeDir(root)
+      template git(args: varargs[string]): tuple[output: string, exitCode: int] =
+        execCmdEx(quoteShellCommand(@[findExe("git"), "-C", repo] & @args))
+      check git("init", "-q").exitCode == 0
+      check git("config", "user.name", "Niya Test").exitCode == 0
+      check git("config", "user.email", "niya@example.invalid").exitCode == 0
+      check git("config", "commit.gpgsign", "false").exitCode == 0
+      check git("config", "core.hooksPath", nullDevice).exitCode == 0
+      writeFile(repo / "file.txt", "base\n")
+      check git("add", "file.txt").exitCode == 0
+      check git("commit", "-qm", "base").exitCode == 0
+
+      # A clean, committed worktree merges into the parent and is removed.
+      let mergedWt = createWorktree(repo, agentDir, "session-m", "agent-m")
+      check mergedWt.ok
+      writeFile(mergedWt.path / "merged.txt", "from subagent\n")
+      check execCmdEx(quoteShellCommand([findExe("git"), "-C", mergedWt.path,
+        "add", "merged.txt"])).exitCode == 0
+      check execCmdEx(quoteShellCommand([findExe("git"), "-C", mergedWt.path,
+        "commit", "-qm", "subagent work"])).exitCode == 0
+      let merged = mergeWorktree(repo, mergedWt)
+      check merged.merged
+      check merged.removed
+      check merged.error.len == 0
+      check fileExists(repo / "merged.txt")
+      check readFile(repo / "merged.txt") == "from subagent\n"
+      check not dirExists(mergedWt.path)
+      check git("show-ref", "--verify", "--quiet", "refs/heads/" & mergedWt.branch).exitCode != 0
+
+      # A dirty parent must block the merge without touching the worktree.
+      let dirtyWt = createWorktree(repo, agentDir, "session-m", "agent-dirty")
+      check dirtyWt.ok
+      writeFile(dirtyWt.path / "dirty.txt", "work\n")
+      check execCmdEx(quoteShellCommand([findExe("git"), "-C", dirtyWt.path,
+        "add", "dirty.txt"])).exitCode == 0
+      check execCmdEx(quoteShellCommand([findExe("git"), "-C", dirtyWt.path,
+        "commit", "-qm", "dirty work"])).exitCode == 0
+      writeFile(repo / "uncommitted.txt", "parent edit\n")
+      let dirty = mergeWorktree(repo, dirtyWt)
+      check not dirty.merged
+      check "parent working tree has uncommitted changes" in dirty.error
+      check dirExists(dirtyWt.path)
+      check not fileExists(repo / "dirty.txt")
+      removeFile(repo / "uncommitted.txt")
+
+      # Uncommitted worktree changes are not part of the branch and must be refused.
+      writeFile(dirtyWt.path / "dirty.txt", "uncommitted\n")
+      let uncommitted = mergeWorktree(repo, dirtyWt)
+      check not uncommitted.merged
+      check "worktree has uncommitted changes" in uncommitted.error
+      check dirExists(dirtyWt.path)
+      check execCmdEx(quoteShellCommand([findExe("git"), "-C", dirtyWt.path,
+        "checkout", "--", "dirty.txt"])).exitCode == 0
+
+      # Discard removes the worktree and branch without merging.
+      let discardWt = createWorktree(repo, agentDir, "session-m", "agent-discard")
+      check discardWt.ok
+      writeFile(discardWt.path / "discard.txt", "throw away\n")
+      let discarded = discardWorktree(repo, discardWt)
+      check discarded.removed
+      check discarded.error.len == 0
+      check not dirExists(discardWt.path)
+      check not fileExists(repo / "discard.txt")
+      check git("show-ref", "--verify", "--quiet", "refs/heads/" & discardWt.branch).exitCode != 0
+
+      # Clean up the remaining dirty worktree.
+      defer: discard discardWorktree(repo, dirtyWt)
