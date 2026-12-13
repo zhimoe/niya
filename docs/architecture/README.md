@@ -78,6 +78,7 @@ Git worktree isolation starts from the parent's committed `HEAD`. Niya removes u
 | `src/niya/taint.nim` | Frame external tool output for provider requests without changing stored session text. |
 | `src/niya/hooks.nim` | Run user-scoped shell hooks for prompts, tool calls, and run-stop decisions. |
 | `src/niya/goal.nim` | Persist goal state beside the Pi JSONL file and expose the goal JSON codec. |
+| `src/niya/plan_state.nim` | Persist Plan Mode draft and approval state beside the Pi JSONL file (`.plan` sidecar). |
 | `src/niya/mcp.nim` | Connect to stdio and Streamable HTTP MCP servers and expose their tools and resources. |
 | `src/niya/skills.nim` | Discover skills and prompt templates and expand their arguments. |
 | `src/niya/prompt.nim` | Assemble tools, instructions, project context, skills, and MCP metadata into the system prompt. |

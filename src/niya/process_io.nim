@@ -5,6 +5,27 @@ when defined(windows):
   import std/winlean
 else:
   import std/posix
+  when defined(macosx) or defined(freebsd) or defined(openbsd) or defined(netbsd):
+    const PtyHeader = "<util.h>"
+    const TiocscttyVal = culong(0x20007461)
+    const TiocswinszVal = culong(0x80087467)
+  else:
+    const PtyHeader = "<pty.h>"
+    {.passL: "-lutil".}
+    const TiocscttyVal = culong(0x540E)
+    const TiocswinszVal = culong(0x5414)
+  type
+    PtyWinsize {.importc: "struct winsize", header: "<sys/ioctl.h>".} = object
+      ws_row: cushort
+      ws_col: cushort
+      ws_xpixel: cushort
+      ws_ypixel: cushort
+  proc cOpenPty(amaster, aslave: ptr cint, name: cstring, termp: pointer,
+                winp: ptr PtyWinsize): cint {.importc: "openpty", header: PtyHeader.}
+  proc cIoctl(fd: cint, req: culong): cint {.importc: "ioctl", header: "<sys/ioctl.h>", varargs.}
+  proc cChdir(path: cstring): cint {.importc: "chdir", header: "<unistd.h>".}
+  proc cExecve(path: cstring, argv, envp: cstringArray): cint {.importc: "execve", header: "<unistd.h>".}
+  proc cExecvp(file: cstring, argv: cstringArray): cint {.importc: "execvp", header: "<unistd.h>".}
 import ./[types, utf8]
 
 # Cross-platform process helpers (timeout, non-blocking drain, process-tree termination)
@@ -193,4 +214,248 @@ proc runProcessCapture*(
 
   let wall = (getMonoTime() - startMono).inMilliseconds.float / 1000.0
   (output, code, timedOut, wasAborted, wall)
+
+proc runInteractiveTtyCommand*(
+  exe: string,
+  args: openArray[string],
+  cwd: string,
+  env: StringTableRef
+): int =
+  ## Run an interactive command directly attached to the parent TTY streams.
+  let p = startProcess(exe, workingDir = cwd, args = args, env = env,
+    options = {poUsePath, poParentStreams})
+  defer:
+    try: p.close() except CatchableError: discard
+  p.waitForExit()
+
+when not defined(windows):
+  proc readAvailablePtyFd(fd: cint): tuple[data: string, eof: bool] =
+    var pfd: TPollfd
+    pfd.fd = fd
+    pfd.events = cshort(POLLIN or POLLHUP)
+    pfd.revents = 0
+    let rc = poll(addr pfd, 1, 0)
+    if rc <= 0:
+      return ("", false)
+    if (pfd.revents and POLLIN) != 0:
+      var buf = newString(16384)
+      let n = posix.read(fd, addr buf[0], buf.len)
+      if n > 0:
+        buf.setLen(n)
+        return (buf, false)
+      elif n == 0:
+        return ("", true)
+      else:
+        let err = osLastError()
+        if err == OSErrorCode(EINTR) or err == OSErrorCode(EAGAIN):
+          return ("", false)
+        if err == OSErrorCode(EIO):
+          return ("", true)
+    if (pfd.revents and POLLHUP) != 0:
+      return ("", true)
+    ("", false)
+
+  proc killPtyProcessGroup(pid: Pid) =
+    if pid <= 0: return
+    discard kill(Pid(-pid), SIGTERM)
+    discard kill(pid, SIGTERM)
+    sleep(80)
+    discard kill(Pid(-pid), SIGKILL)
+    discard kill(pid, SIGKILL)
+
+  proc reapPtyChild(pid: Pid, blocking: bool, exitCode: var int): bool =
+    var status: cint = 0
+    let flags = if blocking: cint(0) else: WNOHANG
+    let rc = waitpid(pid, status, flags)
+    if rc == pid:
+      if WIFEXITED(status):
+        exitCode = int(WEXITSTATUS(status))
+      elif WIFSIGNALED(status):
+        exitCode = 128 + int(WTERMSIG(status))
+      else:
+        exitCode = 1
+      return true
+    false
+
+proc runProcessPtyCapture*(
+  exe: string,
+  args: openArray[string],
+  cwd: string,
+  env: StringTableRef,
+  timeoutSec: float,
+  abort: AbortFlag,
+  stdinPayload = "",
+  cols = 120,
+  rows = 36,
+  onOutput: proc(delta: string) {.closure.} = nil,
+  captureOutput = true
+): tuple[output: string, exitCode: int, timedOut: bool, aborted: bool, wallSec: float] =
+  ## Run a command attached to a real POSIX pseudo-terminal (PTY) with bounded capture,
+  ## optional scripted input, timeout, and cancellation.
+  when defined(windows):
+    raise newException(IOError, "PTY tool execution is only supported on POSIX systems; use /shell for interactive commands on Windows.")
+  else:
+    let startMono = getMonoTime()
+    let resolvedExe = if exe.isAbsolute: exe else: findExe(exe)
+    let launchExe = if resolvedExe.len > 0: resolvedExe else: exe
+    var masterFd: cint = -1
+    var slaveFd: cint = -1
+    var ws = PtyWinsize(
+      ws_row: cushort(clamp(rows, 10, 500)),
+      ws_col: cushort(clamp(cols, 20, 500))
+    )
+    if cOpenPty(addr masterFd, addr slaveFd, nil, nil, addr ws) != 0:
+      raiseOSError(osLastError(), "openpty")
+    var masterClosed = false
+    defer:
+      if not masterClosed and masterFd >= 0:
+        discard posix.close(masterFd)
+        masterClosed = true
+      if slaveFd >= 0:
+        discard posix.close(slaveFd)
+
+    # Prepare all C arrays BEFORE fork() so the child stays strictly async-signal-safe.
+    var argvSeq = @[launchExe]
+    for a in args:
+      argvSeq.add(a)
+    let argvArr = allocCStringArray(argvSeq)
+    defer: deallocCStringArray(argvArr)
+
+    var envArr: cstringArray = nil
+    if not env.isNil:
+      var envSeq: seq[string] = @[]
+      for k, v in env.pairs:
+        envSeq.add(k & "=" & v)
+      envArr = allocCStringArray(envSeq)
+    defer:
+      if not envArr.isNil:
+        deallocCStringArray(envArr)
+
+    let exeCstr = launchExe.cstring
+    let cwdCstr = cwd.cstring
+    let pid = fork()
+    if pid < 0:
+      raiseOSError(osLastError(), "fork")
+    if pid == 0:
+      discard posix.close(masterFd)
+      discard setsid()
+      discard cIoctl(slaveFd, TiocscttyVal, cint(0))
+      discard cIoctl(slaveFd, TiocswinszVal, addr ws)
+      discard dup2(slaveFd, 0)
+      discard dup2(slaveFd, 1)
+      discard dup2(slaveFd, 2)
+      if slaveFd > 2:
+        discard posix.close(slaveFd)
+      if cwd.len > 0:
+        discard cChdir(cwdCstr)
+      if not envArr.isNil:
+        discard cExecve(exeCstr, argvArr, envArr)
+      else:
+        discard cExecvp(exeCstr, argvArr)
+      posix.exitnow(127)
+
+    discard posix.close(slaveFd)
+    slaveFd = -1
+
+    var reaped = false
+    var code = 1
+    defer:
+      if not reaped:
+        killPtyProcessGroup(pid)
+        for _ in 0 ..< 20:
+          if reapPtyChild(pid, blocking = false, code):
+            reaped = true
+            break
+          sleep(25)
+
+    if stdinPayload.len > 0:
+      var written = 0
+      while written < stdinPayload.len:
+        let n = posix.write(masterFd, unsafeAddr stdinPayload[written], stdinPayload.len - written)
+        if n > 0:
+          written += n
+        elif n < 0 and osLastError() == OSErrorCode(EINTR):
+          continue
+        else:
+          break
+
+    var output = newStringOfCap(4096)
+    var pending = ""
+    proc addOutput(chunk: string) =
+      if captureOutput: output.add(chunk)
+      if not onOutput.isNil:
+        pending.add(chunk)
+        let endAt = completeUtf8Prefix(pending)
+        if endAt > 0:
+          onOutput(pending[0 ..< endAt])
+          pending = pending[endAt .. ^1]
+
+    var eof = false
+    var timedOut = false
+    var wasAborted = false
+    let hasDeadline = timeoutSec > 0.0
+
+    while true:
+      if abort.pollAbort():
+        wasAborted = true
+        killPtyProcessGroup(pid)
+        break
+
+      let elapsedSec = (getMonoTime() - startMono).inMilliseconds.float / 1000.0
+      if hasDeadline and elapsedSec >= timeoutSec:
+        timedOut = true
+        killPtyProcessGroup(pid)
+        for _ in 0 ..< 64:
+          let (tailChunk, hitEof) = readAvailablePtyFd(masterFd)
+          if tailChunk.len > 0:
+            addOutput(tailChunk)
+          if hitEof or tailChunk.len == 0:
+            break
+        break
+
+      if not reaped:
+        reaped = reapPtyChild(pid, blocking = false, code)
+
+      if eof:
+        if reaped: break
+        sleep(15)
+        continue
+
+      let (chunk, hitEof) = readAvailablePtyFd(masterFd)
+      if chunk.len > 0:
+        addOutput(chunk)
+      elif hitEof:
+        eof = true
+      elif reaped:
+        let (tailChunk, _) = readAvailablePtyFd(masterFd)
+        if tailChunk.len == 0: break
+        addOutput(tailChunk)
+      else:
+        var pfd: TPollfd
+        pfd.fd = masterFd
+        pfd.events = cshort(POLLIN or POLLHUP)
+        pfd.revents = 0
+        discard poll(addr pfd, 1, 25)
+
+    if not reaped:
+      if not timedOut and not wasAborted:
+        reaped = reapPtyChild(pid, blocking = true, code)
+      else:
+        for _ in 0 ..< 25:
+          if reapPtyChild(pid, blocking = false, code):
+            reaped = true
+            break
+          sleep(20)
+        if not reaped:
+          killPtyProcessGroup(pid)
+          for _ in 0 ..< 20:
+            if reapPtyChild(pid, blocking = false, code):
+              reaped = true
+              break
+            sleep(25)
+
+    if pending.len > 0:
+      onOutput(pending)
+    let wall = (getMonoTime() - startMono).inMilliseconds.float / 1000.0
+    (output, code, timedOut, wasAborted, wall)
 

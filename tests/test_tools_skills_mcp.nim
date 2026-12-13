@@ -1040,3 +1040,61 @@ while True:
       check "sk-proj-1234567890abcdefghij" notin tail.text
       check "[REDACTED" in tail.text
       check "shell task log capped" in tail.text
+
+  when defined(macosx) or defined(linux):
+    test "POSIX bash pty=true provides a real TTY and accepts scripted input":
+      let py = findExe("python3")
+      if py.len == 0:
+        skip()
+      else:
+        let ws = getTempDir() / ("niya_pty_tool_" & $nowUnixMs())
+        createDir(ws)
+        defer: removeDir(ws)
+        let reg = newToolRegistry(["bash"])
+        let ctx = ToolContext(cwd: ws, settings: defaultSettings(),
+          security: newSecurityPolicy(ws, ws / ".agent", smAuto), abort: newAbortFlag())
+        let outp = reg.invokeTool("bash", %*{
+          "command": py & " -c \"import sys; print('TTY=' + str(sys.stdin.isatty())); ans = input('Name: '); print('HELLO=' + ans.strip())\"",
+          "pty": true,
+          "input": "niya-user\n",
+          "timeout": 10
+        }, ctx)
+        let txt = collectText(outp.content)
+        check not outp.isError
+        check "TTY=True" in txt
+        check "HELLO=niya-user" in txt
+
+    test "Sandbox allows reading and writing additional workspace roots while isolating outside paths":
+      if defined(linux) and findExe("bwrap").len == 0:
+        skip()
+      else:
+        let root = getTempDir() / ("niya_sb_multiroot_" & $nowUnixMs())
+        let ws1 = root / "ws1"
+        let ws2 = root / "ws2"
+        let outside = root / "outside"
+        let agentDir = root / "agent"
+        createDir(ws1)
+        createDir(ws2)
+        createDir(outside)
+        createDir(agentDir)
+        defer: removeDir(root)
+        writeFile(ws2 / "seed.txt", "seed-data\n")
+
+        let policy = newSecurityPolicy(ws1, agentDir, smAuto)
+        check policy.addWorkspaceDir(ws2).ok
+        policy.configureSandbox(sandboxWorkspaceWrite)
+        defer: policy.closeSandbox()
+
+        let reg = newToolRegistry(["read", "write", "bash"])
+        let ctx = ToolContext(cwd: ws1, settings: defaultSettings(), security: policy, abort: newAbortFlag())
+        let readRes = reg.invokeTool("read", %*{"path": ws2 / "seed.txt"}, ctx)
+        check not readRes.isError
+        check "seed-data" in collectText(readRes.content)
+
+        let bashWriteWs2 = reg.invokeTool("bash", %*{"command": "echo ok-ws2 > " & quoteShell(ws2 / "out.txt")}, ctx)
+        check not bashWriteWs2.isError
+        check readFile(ws2 / "out.txt").strip() == "ok-ws2"
+
+        let bashWriteOut = reg.invokeTool("bash", %*{"command": "echo nope > " & quoteShell(outside / "bad.txt")}, ctx)
+        check bashWriteOut.isError
+        check not fileExists(outside / "bad.txt")

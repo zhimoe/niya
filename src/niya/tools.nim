@@ -1133,8 +1133,12 @@ proc execShellCommon(shellKind: string, exe: string, baseArgs: seq[string], args
   if action != "run":
     return manageShellTask(ctx.shellTasks, action, args)
   let background = args{"background"}.getBool()
+  let usePty = args{"pty"}.getBool()
+  let stdinInput = args{"input"}.getStr("")
   if background and ctx.shellTasks.isNil:
     return errorOutput("Background shell tasks are available in interactive sessions.")
+  if background and usePty:
+    return errorOutput("Cannot combine background=true with pty=true.")
   let rawCmd = args{"command"}.getStr("").strip()
   if rawCmd.len == 0:
     return errorOutput("Missing required parameter: command")
@@ -1173,12 +1177,22 @@ proc execShellCommon(shellKind: string, exe: string, baseArgs: seq[string], args
       else: ""
     let spill = newShellSpillCapture(shellKind, ctx.settings.safety, tempDir = spillDir)
     let res = try:
-      runProcessCapture(spawnExe, spawnArgs, ctx.cwd, env, timeoutSec, ctx.abort,
-        onOutput = proc(chunk: string) =
-          spill.feedShellSpill(chunk)
-          if not ctx.onOutput.isNil:
-            ctx.onOutput(chunk),
-        captureOutput = false)
+      if usePty:
+        runProcessPtyCapture(spawnExe, spawnArgs, ctx.cwd, env, timeoutSec, ctx.abort,
+          stdinPayload = stdinInput,
+          onOutput = proc(chunk: string) =
+            spill.feedShellSpill(chunk)
+            if not ctx.onOutput.isNil:
+              ctx.onOutput(chunk),
+          captureOutput = false)
+      else:
+        runProcessCapture(spawnExe, spawnArgs, ctx.cwd, env, timeoutSec, ctx.abort,
+          stdinPayload = stdinInput,
+          onOutput = proc(chunk: string) =
+            spill.feedShellSpill(chunk)
+            if not ctx.onOutput.isNil:
+              ctx.onOutput(chunk),
+          captureOutput = false)
     except CatchableError:
       spill.discardShellSpill()
       raise
@@ -1243,6 +1257,37 @@ proc runUserShell*(command, cwd: string, settings: NiyaSettings, policy: Securit
     tuple[output: string, exitCode: int, timedOut: bool, aborted: bool, wallSec: float] =
   let (exe, args) = prepareUserShell(command, cwd, settings, policy)
   runProcessCapture(exe, args, cwd, policy.processEnvironment(), timeoutSec, abort, onOutput = onOutput)
+
+proc runPassthroughUserShell*(command, cwd: string, settings: NiyaSettings,
+                              policy: SecurityPolicy,
+                              prompt: PermissionPromptCallback = nil): int =
+  ## Run an interactive command (or login/interactive shell when `command` is empty)
+  ## attached directly to the parent terminal. Caller must suspend/resume TUI modes.
+  let cleaned = command.strip()
+  let checkCmd = if cleaned.len > 0: cleaned else: "(interactive shell)"
+  let deny = policy.checkShellExecution(checkCmd, prompt)
+  if deny.len > 0:
+    raise newException(IOError, deny)
+  var exe: string
+  var args: seq[string]
+  if cleaned.len > 0:
+    (exe, args) = prepareUserShell(cleaned, cwd, settings, policy)
+  else:
+    when defined(windows):
+      let (bashExe, _) = resolveBashShell(settings.shellPath)
+      if bashExe.len > 0:
+        exe = bashExe
+        args = @[]
+      else:
+        exe = "cmd.exe"
+        args = @[]
+    else:
+      let configured = settings.shellPath.strip()
+      let preferred = if configured.len > 0: configured else: getEnv("SHELL")
+      exe = if preferred.len > 0: preferred else: "/bin/sh"
+      args = @[]
+    (exe, args) = policy.wrapProcess(exe, args, cwd)
+  runInteractiveTtyCommand(exe, args, cwd, policy.processEnvironment())
 
 proc runInteractiveUserShell*(command, cwd: string, settings: NiyaSettings, policy: SecurityPolicy,
                               abort: AbortFlag, onOutput: proc(delta: string) {.closure.} = nil):
@@ -1810,7 +1855,9 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
       "type": "object",
       "properties": {
         "command": { "type": "string", "description": "Shell command line to execute" },
-        "timeout": { "type": "number", "description": "Optional timeout in seconds" }
+        "timeout": { "type": "number", "description": "Optional timeout in seconds" },
+        "pty": { "type": "boolean", "description": "Optional POSIX pseudo-terminal mode for TTY-dependent CLIs/wizards" },
+        "input": { "type": "string", "description": "Optional stdin/PTY input payload to feed to the command" }
       },
       "required": ["command"]
     },

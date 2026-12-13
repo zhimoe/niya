@@ -4,17 +4,18 @@
 
 ---
 
-## 一、多前端能力缺口（TUI 与 RPC / ACP / HTTP / SDK 不一致）
+## 一、多前端能力状态（TUI / RPC / ACP / HTTP / SDK）
 
 | 能力 | TUI | RPC | ACP | HTTP (`serve`) | Nim SDK |
 | --- | --- | --- | --- | --- | --- |
-| 运行时 `auto`/`yolo` 权限切换（`/mode`） | 已有 | 缺失（无命令，状态 JSON 未暴露） | 缺失（无 `--yolo`，`set_config_option` 仅模型/思考） | 缺失（无 `/mode` 端点与启动项） | 缺失 |
-| Plan Mode 与计划审批流 | 已有 | 缺失（未下沉至 `session_ops.nim`） | 缺失 | 缺失 | 缺失 |
-| 后台 Shell 任务（`background: true` / `/tasks`） | 已有 | 缺失（`rt.shellTasks` 未启用） | 缺失 | 缺失 | 缺失 |
-| Worktree `merge` / `discard` | 已有（`/agents`） | 缺失 | 缺失 | 缺失 | 缺失 |
-| `ask_question` 交互桥接 | 已有 | 部分（丢弃 `multiSelect` / `description` / `allowOther`） | 缺失（工具仍对模型暴露但运行报错） | 缺失（工具仍对模型暴露但运行报错） | 缺失（工具仍对模型暴露但运行报错） |
-| 权限审批桥接（`security.prompt`） | 已有 | 缺失（`rpc.nim` 未开启 `bridgePermission`） | 已有 | 已有 | 缺失（未暴露回调选项） |
-| 图片提示输入 | 已有 | 已有 | 已有 | 拒绝纯图无文本提示（`serve.nim:898`） | 缺失（`prompt()` 无 `images` 参数） |
+| 运行时 `auto`/`yolo` 权限切换（`/mode`） | 已有 | 已有（`set_security_mode`/`cycle_security_mode`） | 已有（`--yolo`、`set_config_option`、`_niya/mode`） | 已有（`--yolo`、`POST /mode`） | 已有（`setSecurityMode`） |
+| Plan Mode、持久化与 Handoff | 已有 | 已有（`get_plan`/`set_plan_mode`/`approve_plan`/`handoff_plan`） | 已有（`set_config_option`、`_niya/plan`） | 已有（`GET/POST /plan`） | 已有（`setPlanMode`/`approvePlan`/`handoffPlan`） |
+| 后台 Shell 任务（`background: true` / `/tasks`） | 已有（支持滚动、脱敏与磁盘上限） | 已有（`list_tasks`/`run_task`/`task_log`/`stop_task`） | 已有（`_niya/tasks`） | 已有（`GET/POST /tasks`） | 已有（`startShellTask`/`listShellTasks`/`readShellTaskLog`/`stopShellTask`） |
+| Worktree `merge` / `discard` | 已有（`/agents`） | 已有（`merge_agent_worktree`/`discard_agent_worktree`） | 已有（`_niya/agents`） | 已有（`POST /agents/{id}/merge\|discard`） | 已有（`mergeAgentWorktree`/`discardAgentWorktree`） |
+| `ask_question` 交互桥接 | 已有 | 已有（完整 `multiSelect`/`description`/`allowOther`） | 未桥接时自动对模型隐藏工具 | 未桥接时自动对模型隐藏工具 | 可选 `askQuestion` 回调（未提供时自动隐藏） |
+| 权限审批桥接（`security.prompt`） | 已有 | 已有（`confirm_permission` 对话框） | 已有 | 已有 | 已有（`permissionPrompt` 选项） |
+| 图片提示输入 | 已有 | 已有 | 已有 | 已有（支持纯图无文本提示） | 已有（`prompt(..., images = ...)`） |
+| 独立侧问 `/btw` 与跨工作区搜索 | 已有（`/btw`、`/resume --all`、`/search --all`） | 已有（`btw`、`search_sessions`） | 已有（`_niya/btw`、`_niya/search_sessions`） | 已有（`POST /btw`、`GET /v1/sessions/search`） | 已有（`askSideQuestion`、`searchSessions`） |
 | `--output-schema` / `--output-file` | 仅 `-p` / `--mode json` | 静默忽略 | N/A | N/A | N/A |
 
 ---
@@ -23,14 +24,13 @@
 
 ### 1. 平台安全与隔离
 - **Windows 进程沙箱后端**：`sandbox.nim` 目前仅实现 macOS Seatbelt 与 Linux bubblewrap；Windows 尚无受限子进程隔离后端（`sbWindowsJob` 为未实现枚举）。
-- **POSIX 新建文件 `umask` 继承**：`commitFileMutation` 通过 `createTempFile` 新建的文件默认权限为 `0600`，尚未按进程 `umask` 计算默认权限。
+- **Windows ConPTY 工具执行**：POSIX 已支持 `bash(pty=true, input=...)` 与全平台 TUI `/shell` 终端接管；Windows 下的模型侧 `pty=true` 暂未接入 ConPTY。
 
 ### 2. 编程工作流与自动化
 - **CI 结构化代码评审**：支持选择基线或 commit，输出包含文件路径、行号、严重度与修复建议的机器可读 JSON 评审结果。
-- **Plan 草案持久化与阶段 Handoff**：当前计划草案仅保存在内存中；缺乏跨会话持久化、批准版本历史、以及阶段总结交接（handoff）后清理上下文的能力。
-- **独立侧问（`/btw`）与交互式 Shell PTY**：当前无不污染主对话上下文的独立侧问通道；Shell 命令仅支持管道捕获，不支持交互式 PTY（如 `vim`、交互式向导）。
-- **多目录工作区与可锁版本资源包**：目前运行时绑定单个 `cwd`，不支持多根工作区及锁定版本的团队 Skills / Profiles / MCP 资源包。
-- **TUI 交互补全**：键盘选区复制、通用键位定制、逐请求用量归因、模型目录刷新与原生 OAuth 登录、跨工作区会话搜索与归档。
+- **可锁版本团队资源包**：目前支持 `--add-dir` / `additionalDirs` / `/add-dir` 多根工作区与跨工作区会话搜索，尚未实现锁定版本的团队 Skills / Profiles / MCP 资源包与归档管理。
+- **TUI 交互补全**：键盘选区复制、通用键位定制、逐请求用量归因、模型目录在线刷新。
+- **JS/TS 进程内扩展运行时**：计划后续通过 NimoJS（QuickJS-NG 静态嵌入）补齐 Pi 风格的 JS/TS 插件生态与 CodeMode 沙箱编排。
 
 ### 3. 扩展协议与生态集成
 - **MCP 进阶能力**：延迟连接、动态工具列表通知刷新、资源模板（Resource Templates）与结构化工具结果。
@@ -45,8 +45,7 @@
 - **Windows 多行粘贴健壮性**：`terminal_io.nim` 的 `takeConsolePaste` 要求剪贴板文本在单次 `PeekConsoleInputW` 完整就绪，且未处理 `wRepeatCount > 1` 或穿插鼠标/焦点事件，大段分包粘贴可能退化为逐行回车提交。
 - **多文件 `edit` 审批体验**：对 `.env`/`.git` 与 `ask` 规则的审批发生在 `beginFileMutation` 阶段（早于 `oldText` 匹配预检且无 diff 预览）。
 - **活跃轮次 `Shift+Tab` 与状态可见性**：活跃轮次中 `Shift+Tab` 无锁改写 `rt.security.mode`，且窄终端下 `[YOLO]` 标识会被截断。
-- **后台 Shell 浮层与日志边界**：`/tasks` 浮层按列表索引而非 task ID 跟踪，日志视图不支持上下滚动，且后台任务日志尚未脱敏和限制磁盘上限。
-- **长等待重试 OAuth 刷新与 HTTP 加固**：`provider.nim` 在 `patient = true` 长等待重试期间不会重新刷新过期 OAuth token；`serve.nim` 的 `GET /v1/models` 在异步循环内执行同步配置与 `!command` 调用，且 `asynchttpserver` 缺少连接数上限与读超时（Slowloris）保护。
+- **HTTP 异步循环与连接加固**：`serve.nim` 的 `GET /v1/models` 在异步循环内执行同步配置与 `!command` 调用，且 `asynchttpserver` 缺少连接数上限与读超时（Slowloris）保护。
 - **Profile `output_schema` 预检失败放行**：`subagent_profiles.nim` 对非法或含不支持关键字的 profile `output_schema` 仅记启动诊断并清空 schema，运行期无校验。
 
 ### 2. 平台与客户端验收缺口

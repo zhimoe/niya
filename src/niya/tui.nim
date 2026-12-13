@@ -154,6 +154,8 @@ proc buildSlashCommandDefs*(rt: AgentRuntime): seq[SlashCommandDef] =
     SlashCommandDef(name: "rewind", argumentHint: "[entryId]", description: "Rewind conversation and tracked files", source: "builtin"),
     SlashCommandDef(name: "goal", argumentHint: "[condition|cancel|pause|resume]", description: "Arm a verified completion goal", source: "builtin"),
     SlashCommandDef(name: "tasks", argumentHint: "[run <command>|list|log <id>|stop <id>]", description: "Run and inspect background shell tasks", source: "builtin"),
+    SlashCommandDef(name: "shell", argumentHint: "[command]", description: "Temporarily hand the terminal to an interactive shell or TTY command", source: "builtin"),
+    SlashCommandDef(name: "add-dir", argumentHint: "[path]", description: "List or authorize additional workspace root directories", source: "builtin"),
     SlashCommandDef(name: "agents", argumentHint: "[list|send <id> <task>|steer <id> <task>|answer <id> <text>|stop <id>|merge <id>|discard <id>|report <id>]", description: "List, message, steer, answer, stop, merge/discard worktree, or inspect subagents", source: "builtin"),
     SlashCommandDef(name: "fork", argumentHint: "[entryId]", description: "Fork conversation into a new session", source: "builtin"),
     SlashCommandDef(name: "export", argumentHint: "[path.html|path.md|path.jsonl]", description: "Export active session transcript", source: "builtin"),
@@ -1948,6 +1950,8 @@ const helpSections: seq[HelpSection] = @[
     ("/review [base-ref]", "Read-only review of the workspace diff"),
     ("/goal · /agents", "Run a verified goal or manage subagents"),
     ("/tasks [run <command>]", "Start, view, or stop background shell tasks"),
+    ("/shell [command]", "Hand over the terminal to an interactive shell or TTY app"),
+    ("/add-dir [path]", "List or authorize additional workspace root directories"),
     ("/diff", "Show staged, unstaged, and untracked changes"),
     ("/copy [last|code|diff|N]", "Copy a reply, code block, or edit diff"),
     ("/paste [clear]", "Attach a clipboard PNG (Ctrl+V) or clear draft images"),
@@ -3863,6 +3867,46 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           vp.printAboveDock("  Usage: /tasks [run <command>|list|log <id>|stop <id>]")
       of "/agents":
         discard handleAgentsCommand(rt, vp, arg)
+      of "/shell", "/pty":
+        if rt.planMode:
+          vp.printAboveDock("  " & styleError("Interactive shell is disabled in read-only Plan Mode."))
+        elif not isInteractiveTerminal():
+          vp.printAboveDock("  " & styleError("/shell requires an interactive terminal."))
+        else:
+          suspendEditor()
+          var exitCode = -1
+          var shellErr = ""
+          try:
+            exitCode = runPassthroughUserShell(arg, rt.cfg.cwd, rt.cfg.settings,
+              rt.security, shellTaskPermission)
+          except CatchableError as e:
+            shellErr = e.msg
+          finally:
+            resumeEditor()
+          if shellErr.len > 0:
+            vp.printAboveDock("  " & styleError(oneLine(shellErr)))
+          else:
+            let label = if arg.strip().len > 0: oneLine(arg) else: "interactive shell"
+            vp.printAboveDock("  " & (if exitCode == 0: styleSuccess("✓ " & label & " exited (code 0)")
+              else: styleWarning("✗ " & label & " exited (code " & $exitCode & ")")))
+      of "/add-dir":
+        let dirArg = arg.strip()
+        if dirArg.len == 0 or dirArg.toLowerAscii() == "list":
+          vp.printAboveDock("  " & styleBold("Workspace roots:"))
+          vp.printAboveDock("    • " & rt.cfg.cwd & styleMuted(" (primary)"))
+          if not rt.security.isNil:
+            for extra in rt.security.additionalWorkspaces:
+              vp.printAboveDock("    • " & extra)
+        elif rt.planMode:
+          vp.printAboveDock("  " & styleError("/add-dir is unavailable in read-only Plan Mode."))
+        elif not rt.security.isNil and rt.security.sandboxMode != sandboxOff:
+          vp.printAboveDock("  " & styleError("Additional workspace roots must be passed with --add-dir before starting a sandboxed session."))
+        else:
+          let added = rt.security.addWorkspaceDir(dirArg)
+          if added.ok:
+            vp.printAboveDock("  " & styleSuccess("✓ Authorized additional workspace root: ") & styleBold(added.path))
+          else:
+            vp.printAboveDock("  " & styleError(added.error))
       of "/fork":
         var targetId = arg.strip()
         if targetId.len == 0:
