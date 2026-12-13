@@ -251,15 +251,19 @@ proc supportsFullScreen*(): bool =
   when defined(windows): true # CMD and Windows Terminal can leave TERM unset.
   else: getEnv("TERM").len > 0
 
-proc readTerminalLine*(line: var string): bool =
+proc readTerminalLine*(line: var string, echoInput = true): bool =
   ## Let the console host edit and compose a full line when raw input is unavailable.
   when defined(windows):
     if isStdinTty():
       let handle = getStdHandle(STD_INPUT_HANDLE)
       var originalMode: DWORD
       if getConsoleMode(handle, addr originalMode) != 0:
-        let cooked = (originalMode or ENABLE_LINE_INPUT or ENABLE_ECHO_INPUT or ENABLE_PROCESSED_INPUT) and
+        var cooked = (originalMode or ENABLE_LINE_INPUT or ENABLE_PROCESSED_INPUT) and
           not DWORD(ENABLE_VIRTUAL_TERMINAL_INPUT)
+        if echoInput:
+          cooked = cooked or ENABLE_ECHO_INPUT
+        else:
+          cooked = cooked and not DWORD(ENABLE_ECHO_INPUT)
         if cooked != originalMode and setConsoleMode(handle, cooked) == 0:
           return false
         defer:
@@ -753,12 +757,33 @@ proc fitScreenRow*(line: string, width: int): string =
     row.add("\x1b]8;;\x07")
   truncateVisible(row, width, ellipsis = "")
 
-proc sgrResetsBackground(params: string): bool =
+proc sgrResetsBackground*(params: string): bool =
+  ## Return true when an SGR parameter list resets the active background color
+  ## (bare/0 reset or 49 default background), skipping extended color payloads
+  ## (`38`/`48`/`58` with `;5;n` or `;2;r;g;b` and colon subparameter forms).
   if params.len == 0:
     return true
-  for part in params.split(';'):
-    if part.len == 0 or part == "0" or part == "00" or part == "49":
+  let parts = params.split(';')
+  var i = 0
+  while i < parts.len:
+    let part = parts[i]
+    let colonPos = part.find(':')
+    let head = if colonPos >= 0: part[0 ..< colonPos] else: part
+    if head.len == 0 or head == "0" or head == "00" or head == "49":
       return true
+    if colonPos < 0 and (head == "38" or head == "48" or head == "58"):
+      if i + 1 < parts.len:
+        let mode = parts[i + 1]
+        if mode == "5":
+          i += 3
+          continue
+        elif mode == "2" or mode == "3":
+          i += 5
+          continue
+        elif mode == "4":
+          i += 6
+          continue
+    inc i
   false
 
 proc withRowColors(row: string, background: AmberToken): string =
@@ -1878,13 +1903,12 @@ proc readSecretTerminalLine*(line: var string): bool =
     let handle = getStdHandle(STD_INPUT_HANDLE)
     var prevMode: DWORD
     if getConsoleMode(handle, addr prevMode) != 0:
-      discard setConsoleMode(handle, prevMode and not DWORD(ENABLE_ECHO_INPUT))
       defer:
         discard setConsoleMode(handle, prevMode)
         stdout.writeLine("")
         stdout.flushFile()
-      return readTerminalLine(line)
-    readTerminalLine(line)
+      return readTerminalLine(line, echoInput = false)
+    readTerminalLine(line, echoInput = false)
   else:
     let fd = getFileHandle(stdin)
     var prevTerm: Termios

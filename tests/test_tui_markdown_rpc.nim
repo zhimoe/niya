@@ -1,7 +1,7 @@
 # Comprehensive unit & E2E tests for TUI width/wrapping, InputEditor, Markdown/Syntax renderer, Gemini SSE, Prompt Templates, Fuzzy Edit, Session Tree/Export, and `--mode rpc`.
 
 import std/[json, options, os, osproc, sequtils, streams, strutils, tables, unittest]
-import ../src/niya/[amber_theme, types, config, trust, provider, tools, skills, mcp, session, agent, terminal_io, keybindings, editor, markdown, viewport, tui, session_ops, rewind, workspace_diff, prompt]
+import ../src/niya/[amber_theme, types, config, trust, provider, tools, skills, mcp, session, agent, subagents, terminal_io, keybindings, editor, markdown, viewport, tui, session_ops, rewind, workspace_diff, prompt]
 
 proc readRpcOutput(stream: Stream): string =
   ## Windows pipes can return a short read between two JSONL responses.
@@ -649,6 +649,31 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
     let oscOld = "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ a"
     let oscNew = "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ b"
     check paintDiff(@[oscOld], @[oscNew]).startsWith("\x1b[1;1H")
+
+    # Extended truecolor/256-color SGR payloads containing 0 or 49 must not be
+    # misclassified as background resets (e.g., light-theme accent 38;2;130;86;0).
+    check not sgrResetsBackground("38;2;130;86;0")
+    check not sgrResetsBackground("38;5;0")
+    check not sgrResetsBackground("48;5;49")
+    check not sgrResetsBackground("38:2::130:86:0")
+    check not sgrResetsBackground("4:0")
+    check sgrResetsBackground("")
+    check sgrResetsBackground("0")
+    check sgrResetsBackground("49")
+    check sgrResetsBackground("38;2;130;86;0;49")
+    check sgrResetsBackground("38;5;49;0")
+
+    setColorsEnabled(true)
+    let accentSeq = "\x1b[38;2;130;86;0m"
+    let painted = paintCanvasRow(accentSeq & "Niya\x1b[0m ok")
+    # The accent sequence must stay directly before "Niya" (not overwritten by base text fg).
+    check (accentSeq & "Niya") in painted
+    # Intra-row diffing must remain active on rows carrying 38;2;130;86;0.
+    let brandOld = accentSeq & "Niya\x1b[0m step 1"
+    let brandNew = accentSeq & "Niya\x1b[0m step 2"
+    let brandDiff = paintDiff(@[brandOld], @[brandNew])
+    check "\x1b[1;11H" in brandDiff
+    check not brandDiff.startsWith("\x1b[1;1H")
 
   test "The native caret follows the visible editor row and wide characters":
     let t = newTranscript()
@@ -1395,3 +1420,41 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       "git log --oneline -5"
 
     check summarizeToolArgs("bash", %*{"command": "printf 'one\ntwo'"}, cwd) == "printf 'one\ntwo'"
+
+  test "handleAgentsCommand refuses worktree merge/discard during active turns and Plan Mode":
+    let tmp = getTempDir() / ("niya_agents_guard_" & $nowUnixMs())
+    let agentDir = tmp / "agent"
+    createDir(agentDir)
+    defer: removeDir(tmp)
+    let cfg = loadConfigBundle(tmp, agentDir, projectTrusted = false, loadContext = false)
+    let reg = newProviderRegistry(cfg)
+    let (model, _) = reg.resolveModel(cfg, "openai/gpt-4o", "", "")
+    let sess = newSessionManager(tmp, tmp / "sessions", persist = false)
+    defer: sess.close()
+    let rt = newAgentRuntime(cfg, reg, newToolRegistry(DefaultBuiltInTools), nil, @[],
+      newSecurityPolicy(tmp, agentDir, smAuto), sess, model, tlOff)
+    defer: rt.close()
+    rt.subagentsEnabled = true
+    discard rt.ensureSubagentManager()
+    defer:
+      let mgr = rt.getSubagentManager()
+      if not mgr.isNil: mgr.close()
+
+    let vp = DockViewport(rt: rt, ed: newInputEditor(), transcript: newTranscript(),
+      fullScreen: true, suspended: true)
+    check handleAgentsCommand(rt, vp, "merge agent-1", turnActive = true)
+    check vp.transcript.lines.anyIt("Wait for the current turn to finish" in stripAnsi(it))
+    check handleAgentsCommand(rt, vp, "discard agent-1", turnActive = true)
+    check vp.transcript.lines[^1].stripAnsi().contains("Wait for the current turn to finish")
+
+    rt.enterPlanMode()
+    check handleAgentsCommand(rt, vp, "merge agent-1", turnActive = false)
+    check vp.transcript.lines[^1].stripAnsi().contains("unavailable in read-only Plan Mode")
+    check handleAgentsCommand(rt, vp, "discard agent-1", turnActive = false)
+    check vp.transcript.lines[^1].stripAnsi().contains("unavailable in read-only Plan Mode")
+    rt.exitPlanMode()
+
+    # restoreTranscript clears pending draft images so they never leak across session switches.
+    vp.clearDraftImages()
+    vp.restoreTranscript()
+    check vp.transcript.lines.len == 0

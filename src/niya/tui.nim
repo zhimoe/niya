@@ -153,7 +153,7 @@ proc buildSlashCommandDefs*(rt: AgentRuntime): seq[SlashCommandDef] =
     SlashCommandDef(name: "rewind", argumentHint: "[entryId]", description: "Rewind conversation and tracked files", source: "builtin"),
     SlashCommandDef(name: "goal", argumentHint: "[condition|cancel|pause|resume]", description: "Arm a verified completion goal", source: "builtin"),
     SlashCommandDef(name: "tasks", argumentHint: "[run <command>|list|log <id>|stop <id>]", description: "Run and inspect background shell tasks", source: "builtin"),
-    SlashCommandDef(name: "agents", argumentHint: "[list|send <id> <task>|steer <id> <task>|answer <id> <text>|stop <id>|report <id>]", description: "List, message, steer, answer, stop, or inspect subagents", source: "builtin"),
+    SlashCommandDef(name: "agents", argumentHint: "[list|send <id> <task>|steer <id> <task>|answer <id> <text>|stop <id>|merge <id>|discard <id>|report <id>]", description: "List, message, steer, answer, stop, merge/discard worktree, or inspect subagents", source: "builtin"),
     SlashCommandDef(name: "fork", argumentHint: "[entryId]", description: "Fork conversation into a new session", source: "builtin"),
     SlashCommandDef(name: "export", argumentHint: "[path.html|path.md|path.jsonl]", description: "Export active session transcript", source: "builtin"),
     SlashCommandDef(name: "compact", description: "Summarize older turns to free context tokens", source: "builtin"),
@@ -359,11 +359,16 @@ proc droppedImagePaths(paste: string): seq[string] =
     if not isDroppedAbsolutePath(path) or detectPromptImageMime(path).len == 0 or not fileExists(path):
       return @[]
 
+proc clearDraftImages*(vp: DockViewport) =
+  if vp.isNil:
+    return
+  vp.draftImages.setLen(0)
+  vp.attachmentIndex = -1
+
 proc takeDraftImages(vp: DockViewport): seq[ContentBlock] =
   for attachment in vp.draftImages:
     result.add(attachment.image)
-  vp.draftImages.setLen(0)
-  vp.attachmentIndex = -1
+  vp.clearDraftImages()
 
 proc attachClipboardImage(vp: DockViewport): string =
   let clip = readClipboardImage()
@@ -423,6 +428,9 @@ proc loadAttachmentPreview(vp: DockViewport) =
   try:
     let (file, path) = createTempFile("niya-image-", "")
     defer: removeFile(path)
+    when not defined(windows):
+      try: setFilePermissions(path, {fpUserRead, fpUserWrite})
+      except OSError: discard
     try: file.write(base64.decode(attachment.image.data))
     finally: file.close()
     let decoder = startProcess(chafa, args = ["--format=symbols", "--size=22x4",
@@ -1168,10 +1176,11 @@ proc addToolActivity(t: Transcript, group: var ToolActivityGroup, id, entryId: s
   t.addCollapsibleBlock(blockId, @[heading & styleHint(" (Ctrl+O to expand)")],
     @[heading & styleHint(" (Ctrl+O to collapse)")] & itemLines)
 
-proc restoreTranscript(vp: DockViewport, banner: openArray[string] = []) =
+proc restoreTranscript*(vp: DockViewport, banner: openArray[string] = []) =
   let (cols, _) = terminalSize()
   vp.transcript = newTranscript()
   vp.activeTailLines.setLen(0)
+  vp.clearDraftImages()
   vp.transcript.addLines(banner)
   var pending: OrderedTable[string, ToolDisplay]
   var group: ToolActivityGroup
@@ -2111,9 +2120,10 @@ proc renderStatusPanel*(rt: AgentRuntime, vp: DockViewport = nil, cols = 80): se
     memParts.add("Nim heap " & formatMemBytes(nimHeap))
   if memParts.len == 0:
     memParts.add("n/a")
-  if not rt.subagentManager.isNil:
+  let subMgr = rt.getSubagentManager()
+  if not subMgr.isNil:
     try:
-      let reply = rt.subagentManager.manage("list_agents", newJObject(), newAbortFlag())
+      let reply = subMgr.manage("list_agents", newJObject(), newAbortFlag())
       if not reply.isError:
         let agents = parseJson(collectText(reply.content)){"agents"}
         if not agents.isNil and agents.kind == JArray and agents.len > 0:
@@ -2295,6 +2305,7 @@ proc reloadRuntimeResources(rt: AgentRuntime, vp: DockViewport) =
   let (newSkills, newTpls, resourceDiags) = discoverRuntimeResources(newCfg, rt.configOverrides)
   if not rt.shellTasks.isNil: newToolReg.enableShellTaskParameters()
   rt.toolRegistry = newToolReg
+  rt.reapplyPlanMode()
   rt.mcpManager = newMcp
   rt.skills = newSkills
   rt.promptTemplates = newTpls
@@ -2309,16 +2320,18 @@ proc reloadRuntimeResources(rt: AgentRuntime, vp: DockViewport) =
     lines.add("    " & styleWarning("! " & d))
   vp.printAboveDock(lines)
 
-proc handleAgentsCommand*(rt: AgentRuntime, vp: DockViewport, arg: string): bool =
+proc handleAgentsCommand*(rt: AgentRuntime, vp: DockViewport, arg: string,
+                          turnActive = false): bool =
   ## Handle `/agents` while idle or from an active turn's input loop.
-  if rt.subagentManager.isNil:
+  let mgr = rt.getSubagentManager()
+  if mgr.isNil:
     vp.printAboveDock("  " & styleMuted("No subagents have been started in this session."))
     return true
   let parts = arg.strip().splitWhitespace()
   let action = if parts.len > 0: parts[0].toLowerAscii() else: "list"
   case action
   of "list":
-    let reply = rt.subagentManager.manage("list_agents", newJObject(), newAbortFlag())
+    let reply = mgr.manage("list_agents", newJObject(), newAbortFlag())
     if reply.isError:
       vp.printAboveDock("  " & styleError(collectText(reply.content)))
       return true
@@ -2345,7 +2358,7 @@ proc handleAgentsCommand*(rt: AgentRuntime, vp: DockViewport, arg: string): bool
         if branch.len > 0: line.add(" · " & branch)
         vp.printAboveDock("  " & line)
         if pending > 0:
-          let detail = rt.subagentManager.manage("get_agent", %*{"id": id}, newAbortFlag())
+          let detail = mgr.manage("get_agent", %*{"id": id}, newAbortFlag())
           if not detail.isError:
             try:
               let questions = parseJson(collectText(detail.content)){"questions"}
@@ -2362,7 +2375,7 @@ proc handleAgentsCommand*(rt: AgentRuntime, vp: DockViewport, arg: string): bool
     if parts.len < 3:
       vp.printAboveDock("  " & styleBrand("Usage: /agents send <id> <task>"))
     else:
-      let reply = rt.subagentManager.sendFollowup(parts[1], parts[2 .. ^1].join(" "))
+      let reply = mgr.sendFollowup(parts[1], parts[2 .. ^1].join(" "))
       if reply.isError:
         vp.printAboveDock("  " & styleError(collectText(reply.content)))
       else:
@@ -2371,7 +2384,7 @@ proc handleAgentsCommand*(rt: AgentRuntime, vp: DockViewport, arg: string): bool
     if parts.len < 3:
       vp.printAboveDock("  " & styleBrand("Usage: /agents steer <id> <task>"))
     else:
-      let reply = rt.subagentManager.manage("send_agent",
+      let reply = mgr.manage("send_agent",
         %*{"to": parts[1], "task": parts[2 .. ^1].join(" "), "mode": "steer"},
         newAbortFlag())
       if reply.isError:
@@ -2382,7 +2395,7 @@ proc handleAgentsCommand*(rt: AgentRuntime, vp: DockViewport, arg: string): bool
     if parts.len < 3:
       vp.printAboveDock("  " & styleBrand("Usage: /agents answer <id> <text>"))
     else:
-      let reply = rt.subagentManager.manage("answer_agent",
+      let reply = mgr.manage("answer_agent",
         %*{"to": parts[1], "text": parts[2 .. ^1].join(" ")}, newAbortFlag())
       if reply.isError:
         vp.printAboveDock("  " & styleError(collectText(reply.content)))
@@ -2392,17 +2405,23 @@ proc handleAgentsCommand*(rt: AgentRuntime, vp: DockViewport, arg: string): bool
     if parts.len < 2:
       vp.printAboveDock("  " & styleBrand("Usage: /agents stop <id>"))
     else:
-      let reply = rt.subagentManager.manage("cancel_agent", %*{"id": parts[1]}, newAbortFlag())
+      let reply = mgr.manage("cancel_agent", %*{"id": parts[1]}, newAbortFlag())
       vp.printAboveDock("  " & (if reply.isError: styleError(collectText(reply.content))
                                else: styleSuccess("✓ `" & parts[1] & "` cancelled.")))
   of "merge", "discard":
-    if parts.len < 2:
+    if turnActive:
+      vp.printAboveDock("  " & styleError(
+        "Wait for the current turn to finish before running /agents " & action & "."))
+    elif rt.planMode:
+      vp.printAboveDock("  " & styleError(
+        "/agents " & action & " is unavailable in read-only Plan Mode."))
+    elif parts.len < 2:
       vp.printAboveDock("  " & styleBrand("Usage: /agents " & action & " <id>"))
     else:
       let reply = if action == "merge":
-          rt.subagentManager.mergeAgentWorktree(parts[1])
+          mgr.mergeAgentWorktree(parts[1])
         else:
-          rt.subagentManager.discardAgentWorktree(parts[1])
+          mgr.discardAgentWorktree(parts[1])
       if reply.isError:
         vp.printAboveDock("  " & styleError(collectText(reply.content)))
       else:
@@ -2418,7 +2437,7 @@ proc handleAgentsCommand*(rt: AgentRuntime, vp: DockViewport, arg: string): bool
     if parts.len < 2:
       vp.printAboveDock("  " & styleBrand("Usage: /agents report <id>"))
     else:
-      let reply = rt.subagentManager.manage("get_agent", %*{"id": parts[1]}, newAbortFlag())
+      let reply = mgr.manage("get_agent", %*{"id": parts[1]}, newAbortFlag())
       if reply.isError:
         vp.printAboveDock("  " & styleError(collectText(reply.content)))
       else:
@@ -2539,9 +2558,11 @@ proc runAgentTurnDocked(vp: DockViewport, prompt: string, explicitFiles: openArr
         if outOpt.isSome and outOpt.get.kind == eokSubmit:
           let text = outOpt.get.text
           let trimmed = text.strip()
-          if trimmed.startsWith("/agents"):
+          let lowerTrimmed = trimmed.toLowerAscii()
+          if lowerTrimmed == "/agents" or
+              (lowerTrimmed.startsWith("/agents") and lowerTrimmed[7] in Whitespace):
             discard handleAgentsCommand(rt, vp,
-              (if trimmed.len > 7: trimmed[7 .. ^1] else: ""))
+              (if trimmed.len > 7: trimmed[7 .. ^1] else: ""), turnActive = true)
           elif shellPrefixLen(text) > 0:
             vp.queuedShellCommands.add(text)
           elif trimmed.len > 0 or vp.draftImages.len > 0:
@@ -2807,10 +2828,11 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
     shellStatus = if res.aborted: psIdle elif res.exitCode == 0: psDone else: psError
     true
 
-  proc runTurn(prompt: string, explicitFiles: seq[string] = @[], literalPrompt = false) =
+  proc runTurn(prompt: string, explicitFiles: seq[string] = @[], literalPrompt = false,
+               consumeDraftImages = true) =
     reporter.report(hsWorking)
     defer: reporter.report(hsIdle)
-    let turnImages = vp.takeDraftImages()
+    let turnImages = if consumeDraftImages: vp.takeDraftImages() else: @[]
     let usageBefore = rt.session.totalUsage
     let startedAt = getMonoTime()
     block:
@@ -3010,20 +3032,24 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         elif lowArg == "approve":
           let planText = rt.lastPlanText.strip()
           let planVersion = rt.planDraftVersion
+          let wasPlanMode = rt.planMode
           rt.exitPlanMode()
+          rt.lastPlanText.setLen(0)
+          rt.planDraftVersion = 0
           vp.redrawDock()
-          if planText.len == 0 or planVersion == 0:
+          if not wasPlanMode or planText.len == 0 or planVersion == 0:
             vp.printAboveDock("  " & styleWarning("No drafted plan found; write tools are now restored."))
           else:
             if vp.fullScreen: vp.beginUserTurn("/plan approve", cols)
-            runTurn(planExecutionPrompt(planText), literalPrompt = true)
+            runTurn(planExecutionPrompt(planText), literalPrompt = true, consumeDraftImages = false)
         else:
           rt.enterPlanMode()
           rt.lastPlanText.setLen(0)
           rt.planDraftVersion = 0
           vp.redrawDock()
           if vp.fullScreen: vp.beginUserTurn("/plan " & arg, cols)
-          runTurn("Create a concise, structured implementation plan for the following task (read-only exploration only):\n\n" & arg)
+          runTurn("Create a concise, structured implementation plan for the following task (read-only exploration only):\n\n" & arg,
+            consumeDraftImages = false)
           let planText = rt.lastPlanText.strip()
           if planText.len > 0 and rt.planDraftVersion > 0 and isInteractiveTerminal():
             suspendEditor()
@@ -3048,7 +3074,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
                 rt.exitPlanMode()
                 vp.redrawDock()
                 if vp.fullScreen: vp.beginUserTurn("/plan approve", cols)
-                runTurn(planExecutionPrompt(planText), literalPrompt = true)
+                runTurn(planExecutionPrompt(planText), literalPrompt = true, consumeDraftImages = false)
               of "Exit Plan Mode":
                 rt.exitPlanMode()
                 vp.printAboveDock("  " & styleSuccess("✓ Exited Plan Mode."))
@@ -3085,7 +3111,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
             "Report concrete bugs, security issues, concurrency/resource leaks, and missing edge cases grouped by severity (P0/P1/P2) " &
             "with exact `path:line` anchors and concise fixes. If no issues are found, explicitly state that.\n\n" & diffBuf
           if vp.fullScreen: vp.beginUserTurn("/review" & (if baseRef.len > 0: " " & baseRef else: ""), cols)
-          runTurn(reviewPrompt)
+          runTurn(reviewPrompt, consumeDraftImages = false)
       of "/expand":
         let modeArg = arg.toLowerAscii()
         if modeArg == "all":
@@ -3222,7 +3248,6 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         suspendEditor()
         var savedMsg = ""
         var loginStatus = psError
-        defer: programStatus.report(loginStatus)
         try:
           stdout.write("  " & styleBrand("Enter API key for '" & prov & "' (or !command / $ENV_VAR): "))
           stdout.flushFile()
@@ -3238,6 +3263,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           else:
             loginStatus = psIdle
         finally:
+          programStatus.report(loginStatus)
           resumeEditor()
         if savedMsg.len > 0:
           vp.printAboveDock(savedMsg)
@@ -3585,7 +3611,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           else:
             if vp.fullScreen:
               vp.beginUserTurn("⚑ " & goalAction, cols)
-            runTurn(goalKickoffPrompt(goalAction))
+            runTurn(goalKickoffPrompt(goalAction), consumeDraftImages = false)
       of "/tasks":
         let args = arg.splitWhitespace(maxsplit = 1)
         let action = if args.len == 0: "" else: args[0].toLowerAscii()
