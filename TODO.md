@@ -1,40 +1,46 @@
-# main 状态与能力缺口
+# 当前状态与能力缺口
 
-当前基线为 Niya 0.8.0，2026-12-09 检视提交 `8a43fce`。使用方法见 [README](README.md)，缺陷复现和四款 CLI 的对照见[工程评估](docs/research/niya-0.8-review.md)。
+当前工作树基于 Niya 0.8.2（发布标签 `v0.8.2`），2026-12-13 在 `a5ba1f5` 上检视并修复。`main` 已包含 0.8.2 与 compaction/fork cache；本分支另有后台 Shell、pi-web-access MCP 和子 Agent 批量/steer/提问。使用方法见 [README](README.md)，缺陷复现和四款 CLI 的对照见[工程评估](docs/research/niya-0.8-review.md)。
 
 ## 已可用
 
-| 领域 | main 已有能力 |
+| 领域 | 当前工作树已有能力 |
 | --- | --- |
 | 会话与工作区 | Pi v3 JSONL 单写者、尾行修复、分支与恢复、当前对话全文搜索、工作区 `/diff`。支持 Niya `write`/`edit` 的文件回退与 checkpoint 导入导出。 |
-| 终端与模型运行 | 全屏和普通终端模式、`Ctrl+R`、实时 `!` 输出、拖选和命令复制。支持轮数上限、错误分类与重试、循环检测、空回复恢复、缓存身份、用量回执。 |
-| 长任务与扩展 | 持久 Goal 与零工具 verifier、Shell hooks、工具输出 taint 与已知凭据脱敏。子 Agent 支持 profiles、后台、续跑、有限嵌套、worktree 与结构化报告。 |
-| 集成 | Pi 风格 JSONL/RPC、Nim 嵌入 SDK、ACP v1/v2、带权限对话框及有界事件重放的 HTTP/SSE、MCP stdio/HTTP/OAuth。 |
+| 终端与模型运行 | 全屏和普通终端模式、`Ctrl+R`、实时 `!` 输出、拖选和命令复制。支持轮数上限、错误分类与重试、循环检测、空回复恢复、缓存身份、用量回执。后台 Shell 任务支持 `/tasks`、8 并发和 32 条记录。 |
+| 长任务与扩展 | 持久 Goal 与零工具 verifier、Shell hooks、工具输出 taint 与已知凭据脱敏。子 Agent 支持 profiles、后台、续跑、批量启动、steer、ask_parent/answer_agent、有限嵌套、worktree 与结构化报告；压缩支持 carry-forward 与 condensed transcript，fork 复用父请求前缀。 |
+| 集成 | Pi 风格 JSONL/RPC、Nim 嵌入 SDK、ACP v1/v2、带权限对话框及有界事件重放的 HTTP/SSE、MCP stdio/HTTP/OAuth；pi-web-access 可直接通过 `npx` 接入。 |
 | 平台 | CI 定义 macOS ARM64、Linux x64、Windows x64 矩阵。默认打包 x64，ARM64 通过单独脚本构建。 |
-| 编程与自动化 | 只读 Plan Mode、TUI 评审、单文件多块修改、编辑后 LSP 诊断、工具输出折叠与图片粘贴。Headless 支持预算、时限、Schema 子集和结果文件。 |
+| 编程与自动化 | 只读 Plan Mode、计划/评审分离、TUI 评审、单文件多块修改、编辑后 LSP 诊断、工具输出折叠与图片粘贴。Headless 支持预算、时限、Schema 子集、`const`、不支持关键字预检和结果文件。 |
 | 权限与诊断 | 默认 `auto`，可通过 `/mode` 切换 `yolo`。进程沙箱单独选择。`/status` 显示运行状态，`niya doctor`、Shell 补全可用。 |
 
 ## 验证范围
 
 | 环境 | 对应版本与证据 |
 | --- | --- |
-| 本机 macOS ARM64 | `8a43fce`、Nim 2.4.2，`nimble test` 137 项通过。另有三项独立复现，长日志内存增长来自源码检查。 [工程评估](docs/research/niya-0.8-review.md) |
-| GitHub Actions | 同一提交的 macOS ARM64、Linux x64、Windows x64 均在 Nim 套件失败。三者都未通过终端颜色断言，Windows 另有会话修复与回退属性用例失败。 [本次 CI](https://github.com/zhimoe/niya/actions/runs/48240648734) · [用例](tests/test_properties.nim) |
+| 本机 macOS ARM64 | `a5ba1f5` + 本轮修复、Nim 2.4.2，`nimble test` 156 项通过。`check_subagents`、`check_subagent_advanced`、ACP、HTTP、Goal/hooks、TUI 滚动与 rewind 均通过。 [工程评估](docs/research/niya-0.8-review.md) |
+| GitHub Actions | 0.8.2（`177ad3c`）与 `b5b1fa9` 的 CI 成功：[run 48495341989](https://github.com/zhimoe/niya/actions/runs/48495341989) · [run 48672471729](https://github.com/zhimoe/niya/actions/runs/48672471729)。`b842c54`/`a5ba1f5` 尚未推送；推送后重跑同一矩阵。 |
 | 历史包与编辑器 | 0.6.0 构建、校验值、Wine 和 Linux 容器验证见[构建记录](docs/lessons/package-validation.md)。Zed 1.30.2 的对话、流式和审批实测对应 `e8e7f83`。当前发行包的原生 Windows IME、剪贴板以及真实编辑器的取消、恢复仍需复测。 [ACP 验收](docs/lessons/acp-acceptance.md) |
 
 ## 发布与正确性
 
-- 修复当前 CI 的终端颜色断言和 Windows 会话用例，重跑同一源码矩阵，再记录后续 ACP、HTTP、PTY 和 Windows 控制台步骤。 [发布验收](docs/lessons/release-checks.md)
+- 0.8.2 的 CI 已恢复绿色；推送本分支前重跑 `nimble test` 和 `tests/check_subagent_advanced.py`，再记录 ACP、HTTP、PTY 和 Windows 控制台步骤。 [发布验收](docs/lessons/release-checks.md)
 - 分别覆盖模型工具、用户 `!`、RPC、附件、MCP、hooks 的权限和取消路径。补充损坏父链与外部 Pi 条目的跨协议对照，以及只读卷、权限错误下 rewind journal 的中断恢复。
 - 在原生 Windows、Zed 和 Neovim 用待发布版本验证终端恢复、关闭、权限响应与会话续接。 [Windows](docs/lessons/windows-console.md) · [编辑器](docs/lessons/acp-acceptance.md)
 
+## 已修复（2026-12-13）
+
+- `/plan approve` 只批准带版本号的计划草案；`/review` 不再覆盖草案，批准时显式发送 `<approved-plan>` 内容。
+- JSON Schema 支持 `const`；`--output-schema` 在调用模型前拒绝无法执行的校验关键字及位置。
+- Shell 在管道 EOF 后继续处理超时与取消；前台模型 Shell 输出改为流式写入私有临时文件，并保留有界头尾预览。
+- `tests/check_subagent_advanced.py` 适配 fork prompt cache 的 `<subagent_task>` 包装。
+
 ## 编程与自动化待办
 
-1. 修复评审结果被批准为计划、子进程关闭输出后的超时、Schema 静默接受不支持的约束。对照步骤和预期结果见[缺陷与验收](docs/research/niya-0.8-review.md#缺陷与验收)。
-2. 支持跨文件补丁预览、冲突预检和恢复；提供可在 CI 选择基线或 commit 的结构化评审。验证 worktree 的修改能被父会话审查和整合。
-3. 按真实任务评估多目录工作区、可锁版本的团队资源包。计划草案的持久化、批准版本与阶段交接仍待实现。
-4. 固定 Pi 版本测试 RPC 内容块、取消后的队列、压缩与扩展事件；补充预算、截断、取消和失败输出文件的组合测试。
-5. 按需求推进 MCP 延迟连接、动态工具列表、资源模板与结构化结果；评估 Windows 进程沙箱、模型目录刷新与原生登录、跨工作区会话搜索与归档、交互式 Shell PTY、键盘选区复制、格式化，以及浏览器 Skill/MCP。其他候选项包括独立侧问、跨进程后台任务、逐请求用量归因、配置来源展示和通用键位定制。 [集成调研](docs/research/agent-integrations.md)
+1. 支持跨文件补丁预览、冲突预检和恢复；提供可在 CI 选择基线或 commit 的结构化评审。验证 worktree 的修改能被父会话审查和整合。
+2. 按真实任务评估多目录工作区、可锁版本的团队资源包。计划草案的持久化、批准版本与阶段交接仍待实现。
+3. 固定 Pi 版本测试 RPC 内容块、取消后的队列、压缩与扩展事件；补充预算、截断、取消和失败输出文件的组合测试。
+4. 按需求推进 MCP 延迟连接、动态工具列表、资源模板与结构化结果；评估 Windows 进程沙箱、模型目录刷新与原生登录、跨工作区会话搜索与归档、交互式 Shell PTY、键盘选区复制、格式化，以及浏览器 Skill/MCP。其他候选项包括独立侧问、跨进程后台任务、逐请求用量归因、配置来源展示和通用键位定制。 [集成调研](docs/research/agent-integrations.md)
 
 ## v0.7.0 开发记录（历史）
 

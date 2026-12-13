@@ -177,6 +177,19 @@ suite "Structured reports":
     check errors.anyIt("risk" in it)
     check errors.anyIt("extra" in it)
 
+  test "const is enforced and unsupported keywords are reported":
+    let constSchema = parseJson("""{"type":"string","const":"ok"}""")
+    check isValid(constSchema, %"ok")
+    check not isValid(constSchema, %"wrong")
+    check unsupportedKeywords(constSchema).len == 0
+    let unsupported = parseJson("""
+      {"type":"object","properties":{"name":{"type":"string","pattern":"^[a-z]+$"}}}
+    """)
+    let issues = unsupportedKeywords(unsupported)
+    check issues.len == 1
+    check "unsupported keyword 'pattern'" in issues[0]
+    check "$.properties.name" in issues[0]
+
   test "anyOf and fenced JSON extraction":
     let schema = parseJson("""{"anyOf":[{"type":"string"},{"type":"integer"}]}""")
     check isValid(schema, %"ok")

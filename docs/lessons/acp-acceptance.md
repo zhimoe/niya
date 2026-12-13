@@ -90,7 +90,7 @@ chosen plugin before claiming Neovim support.
 ## Windows
 
 The CI workflow includes Windows x64 jobs for ACP stdio, HTTP loopback,
-SSE and permission dialogs with a local mock provider. See the [main status](../../TODO.md) for the tested commit and [Windows console notes](windows-console.md) for the rerun commands.
+SSE and permission dialogs with a local mock provider. See the [current status](../../TODO.md) for the tested commit and [Windows console notes](windows-console.md) for the rerun commands.
 
 ## Follow-ups
 

@@ -855,6 +855,11 @@ proc promptEchoText(displayText: string): string =
     .replace('\n', ' ').strip()
   truncateVisible(stripAnsi(flat), 4096, ellipsis = "")
 
+proc planExecutionPrompt*(planText: string): string =
+  ## Execute the approved draft explicitly so a later review reply cannot replace it.
+  "The following plan has been approved. Execute it step by step and verify all changes.\n\n" &
+    "<approved-plan>\n" & planText.strip() & "\n</approved-plan>"
+
 proc beginUserTurn*(vp: DockViewport, displayText: string, cols: int) =
   ## Start a new user message block in the transcript and render its prompt rows.
   if vp.isNil:
@@ -1769,7 +1774,11 @@ proc parseOutputSchemaSpec(raw, cwd: string): JsonNode =
   let text = if fileExists(candidate): stripUtf8Bom(readFile(candidate)) else: trimmed
   let parsed = parseJson(text)
   if parsed.kind != JObject:
-    raise newException(ValueError, "--output-schema must be a JSON Schema object")
+    raise newException(IOError, "--output-schema must be a JSON Schema object")
+  let unsupported = jsonschema.unsupportedKeywords(parsed)
+  if unsupported.len > 0:
+    raise newException(IOError,
+      "--output-schema cannot enforce " & unsupported.join("; "))
   parsed
 
 proc prepareHeadlessRun(rt: AgentRuntime, headless: HeadlessOptions):
@@ -2419,7 +2428,8 @@ proc handleAgentsCommand*(rt: AgentRuntime, vp: DockViewport, arg: string): bool
   true
 
 proc runAgentTurnDocked(vp: DockViewport, prompt: string, explicitFiles: openArray[string] = [],
-                        extraImages: openArray[ContentBlock] = []): ProgramStatus =
+                        extraImages: openArray[ContentBlock] = [],
+                        literalPrompt = false): ProgramStatus =
   ## Run an agent prompt on a background worker thread while the main thread drives
   ## live keyboard/mouse input, rendering, status animation, and modal dialogs.
   let rt = vp.rt
@@ -2444,6 +2454,7 @@ proc runAgentTurnDocked(vp: DockViewport, prompt: string, explicitFiles: openArr
     prompt,
     explicitFiles = explicitFiles,
     extraImages = extraImages,
+    literalPrompt = literalPrompt,
     abort = runAbort,
     bridgeAsk = interactive,
     bridgePermission = interactive
@@ -2777,7 +2788,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
     shellStatus = if res.aborted: psIdle elif res.exitCode == 0: psDone else: psError
     true
 
-  proc runTurn(prompt: string, explicitFiles: seq[string] = @[]) =
+  proc runTurn(prompt: string, explicitFiles: seq[string] = @[], literalPrompt = false) =
     reporter.report(hsWorking)
     defer: reporter.report(hsIdle)
     let turnImages = vp.takeDraftImages()
@@ -2791,7 +2802,8 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           vp.flushPaint(immediate = true)
         programStatus.report(finalStatus)
       if vp.fullScreen:
-        finalStatus = runAgentTurnDocked(vp, prompt, explicitFiles, turnImages)
+        finalStatus = runAgentTurnDocked(vp, prompt, explicitFiles, turnImages,
+          literalPrompt = literalPrompt)
       else:
         let runAbort = newAbortFlag()
         sigintAbortRequested.store(false, moRelease)
@@ -2804,7 +2816,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           sigintAbortRequested.store(false, moRelease)
         let reply = rt.runPrompt(prompt, explicitFiles,
           onEvent = makeInteractiveEventPrinter(rt.cfg.settings.hideThinkingBlock), abort = runAbort,
-          extraImages = turnImages)
+          extraImages = turnImages, literalPrompt = literalPrompt)
         finalStatus = completedProgramStatus(reply.stopReason)
     while vp.queuedShellCommands.len > 0:
       let command = move(vp.queuedShellCommands[0])
@@ -2978,20 +2990,23 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           vp.redrawDock()
         elif lowArg == "approve":
           let planText = rt.lastPlanText.strip()
+          let planVersion = rt.planDraftVersion
           rt.exitPlanMode()
           vp.redrawDock()
-          if planText.len == 0:
+          if planText.len == 0 or planVersion == 0:
             vp.printAboveDock("  " & styleWarning("No drafted plan found; write tools are now restored."))
           else:
-            let execPrompt = "The plan has been approved. Execute the plan step by step and verify all changes."
             if vp.fullScreen: vp.beginUserTurn("/plan approve", cols)
-            runTurn(execPrompt)
+            runTurn(planExecutionPrompt(planText), literalPrompt = true)
         else:
           rt.enterPlanMode()
+          rt.lastPlanText.setLen(0)
+          rt.planDraftVersion = 0
           vp.redrawDock()
           if vp.fullScreen: vp.beginUserTurn("/plan " & arg, cols)
           runTurn("Create a concise, structured implementation plan for the following task (read-only exploration only):\n\n" & arg)
-          if rt.lastPlanText.strip().len > 0 and isInteractiveTerminal():
+          let planText = rt.lastPlanText.strip()
+          if planText.len > 0 and rt.planDraftVersion > 0 and isInteractiveTerminal():
             suspendEditor()
             let choice = try:
               promptQuestionWidget(AskQuestionItem(
@@ -3014,7 +3029,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
                 rt.exitPlanMode()
                 vp.redrawDock()
                 if vp.fullScreen: vp.beginUserTurn("/plan approve", cols)
-                runTurn("The plan has been approved. Execute the plan step by step and verify all changes.")
+                runTurn(planExecutionPrompt(planText), literalPrompt = true)
               of "Exit Plan Mode":
                 rt.exitPlanMode()
                 vp.printAboveDock("  " & styleSuccess("✓ Exited Plan Mode."))
@@ -3038,9 +3053,12 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           for sec in sections:
             diffBuf.add("### " & sec.title & "\n```diff\n" & sec.patch & "\n```\n\n")
           let wasPlan = rt.planMode
+          let wasSuppressed = rt.suppressPlanCapture
+          rt.suppressPlanCapture = true
           if not wasPlan:
             rt.enterPlanMode()
           defer:
+            rt.suppressPlanCapture = wasSuppressed
             if not wasPlan:
               rt.exitPlanMode()
               vp.redrawDock()

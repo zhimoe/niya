@@ -115,6 +115,48 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
     check bTimeout.isError
     check "timed out" in collectText(bTimeout.content).toLowerAscii()
 
+    # Large foreground output is spilled to a private file and previewed with a
+    # bounded head+tail window instead of staying in memory.
+    let bigOut = reg.invokeTool("bash", %*{
+      "command": "printf 'sk-ant-abcdefghijklmnop\\n'; yes x | head -c 131072"
+    }, ctx)
+    check not bigOut.isError
+    check bigOut.fullOutputPath.len > 0
+    check "Output truncated" in collectText(bigOut.content)
+    check "sk-ant-abcdefghijklmnop" notin collectText(bigOut.content)
+    check "[REDACTED:anthropic-key]" in collectText(bigOut.content)
+    check getFileSize(bigOut.fullOutputPath) > DefaultMaxBytes
+    let fullText = readFile(bigOut.fullOutputPath)
+    check "sk-ant-abcdefghijklmnop" notin fullText
+    check "[REDACTED:anthropic-key]" in fullText
+    removeFile(bigOut.fullOutputPath)
+
+    # A single giant line must not force the full output back into memory.
+    let oneLine = reg.invokeTool("bash", %*{
+      "command": "yes x | head -c 131072 | tr -d '\\n'"
+    }, ctx)
+    check not oneLine.isError
+    check oneLine.fullOutputPath.len > 0
+    check "Output truncated" in collectText(oneLine.content)
+    check "bytes omitted" in collectText(oneLine.content)
+    removeFile(oneLine.fullOutputPath)
+
+    # Multi-line private-key blocks must not leak through the streaming spill.
+    let keyOut = reg.invokeTool("bash", %*{
+      "command": "printf 'prefix\\n'; printf -- '-----BEGIN PRIVATE KEY-----\\n'; " &
+        "yes A | head -c 65536; printf '\\n-----END PRIVATE KEY-----\\n'; " &
+        "yes x | head -c 131072"
+    }, ctx)
+    check not keyOut.isError
+    check keyOut.fullOutputPath.len > 0
+    let keyPreview = collectText(keyOut.content)
+    check "BEGIN PRIVATE KEY" notin keyPreview
+    check "[REDACTED:private-key]" in keyPreview
+    let keyFull = readFile(keyOut.fullOutputPath)
+    check "BEGIN PRIVATE KEY" notin keyFull
+    check "[REDACTED:private-key]" in keyFull
+    removeFile(keyOut.fullOutputPath)
+
   test "Background shell tools stream bounded logs, report exit codes, and enforce permission rules":
     let work = createTempDir("niya-shell-tool-", "")
     defer: removeDir(work)

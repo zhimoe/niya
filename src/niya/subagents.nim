@@ -3,7 +3,8 @@
 import std/[json, jsonutils, locks, monotimes, options, os, osproc, streams, strtabs, strutils, tables, times]
 when defined(posix):
   import std/posix
-import ./[config, provider, tools, types, trust, subagent_profiles, worktree, utf8, redaction]
+import ./[config, provider, tools, types, trust, subagent_profiles, worktree, utf8, redaction,
+          jsonschema]
 
 const
   SubagentWorkerArg* = "--internal-subagent-worker"
@@ -647,6 +648,10 @@ proc resolveSpawnPlan(profiles: seq[AgentProfile], item: JsonNode):
       return (SpawnPlan(), "output_schema must be a JSON object.")
     schemaOpt = some(inputSchema)
   let schemaNode = if schemaOpt.isSome: schemaOpt.get else: newJNull()
+  if schemaNode.kind == JObject:
+    let unsupported = unsupportedKeywords(schemaNode)
+    if unsupported.len > 0:
+      return (SpawnPlan(), "output_schema cannot enforce " & unsupported.join("; "))
   (SpawnPlan(
     profile: profile,
     task: task,

@@ -4,7 +4,17 @@
 
 import std/[json, options, strutils, unicode]
 
-const MaxSchemaDepth = 32
+const
+  MaxSchemaDepth = 32
+  UnsupportedValidationKeywords = [
+    "$ref", "$dynamicRef", "oneOf", "not", "if", "then", "else",
+    "pattern", "format", "patternProperties", "propertyNames",
+    "multipleOf", "exclusiveMinimum", "exclusiveMaximum", "uniqueItems",
+    "contains", "minContains", "maxContains", "dependentRequired",
+    "dependentSchemas", "unevaluatedProperties", "unevaluatedItems",
+    "prefixItems", "minProperties", "maxProperties", "contentEncoding",
+    "contentMediaType", "contentSchema"
+  ]
 
 proc typeMatches(schemaType: string, value: JsonNode): bool =
   case schemaType
@@ -56,6 +66,9 @@ proc validateNode(schema, value: JsonNode, path: string, depth: int, errors: var
   if value.isNil:
     errors.add(errorAt(path, "value is null"))
     return
+
+  if schema.hasKey("const") and not jsonSchemaEqual(schema["const"], value):
+    errors.add(errorAt(path, "does not equal the allowed constant"))
 
   if schema.hasKey("anyOf") and schema["anyOf"].kind == JArray:
     var matched = false
@@ -168,6 +181,39 @@ proc validateNode(schema, value: JsonNode, path: string, depth: int, errors: var
         errors.add(errorAt(path, "is above the maximum"))
   else:
     discard
+
+proc collectUnsupportedKeywords(schema: JsonNode, path: string, depth: int,
+                                found: var seq[string]) =
+  if schema.isNil or depth > MaxSchemaDepth or schema.kind != JObject:
+    return
+  for keyword in UnsupportedValidationKeywords:
+    if schema.hasKey(keyword):
+      found.add(errorAt(path, "unsupported keyword '" & keyword & "'"))
+
+  for key in ["anyOf", "allOf", "oneOf"]:
+    if schema.hasKey(key) and schema[key].kind == JArray:
+      for index, child in schema[key].elems:
+        collectUnsupportedKeywords(child, path & "." & key & "[" & $index & "]",
+          depth + 1, found)
+  for key in ["not", "if", "then", "else", "additionalProperties"]:
+    if schema.hasKey(key) and schema[key].kind == JObject:
+      collectUnsupportedKeywords(schema[key], path & "." & key, depth + 1, found)
+  if schema.hasKey("properties") and schema["properties"].kind == JObject:
+    for name, child in schema["properties"].pairs:
+      collectUnsupportedKeywords(child, path & ".properties." & name, depth + 1, found)
+  if schema.hasKey("items"):
+    let items = schema["items"]
+    if items.kind == JObject:
+      collectUnsupportedKeywords(items, path & ".items", depth + 1, found)
+    elif items.kind == JArray:
+      for index, child in items.elems:
+        collectUnsupportedKeywords(child, path & ".items[" & $index & "]", depth + 1, found)
+    elif items.kind == JBool:
+      found.add(errorAt(path & ".items", "unsupported keyword 'items' (boolean form)"))
+
+proc unsupportedKeywords*(schema: JsonNode): seq[string] =
+  ## Return validation keywords this subset cannot enforce, with their paths.
+  collectUnsupportedKeywords(schema, "$", 0, result)
 
 proc validate*(schema, value: JsonNode): seq[string] =
   ## Return validation errors; an empty result means the value matches.

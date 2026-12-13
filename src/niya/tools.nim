@@ -132,6 +132,178 @@ proc truncateHeadTail*(text: string, headBytes = ShellSpillHeadBytes,
   let marker = "[… " & $omittedLines & " lines (" & $omittedBytes & " bytes) omitted …]\n"
   (head & sep & marker & tail, true, shownLines, totalLines, omittedLines, omittedBytes, totalBytes)
 
+type
+  ShellSpillResult* = object
+    content*: string
+    fullPath*: string
+    truncated*: bool
+    shownLines*: int
+    totalLines*: int
+    totalBytes*: int
+
+  ShellSpillCapture = ref object
+    file: File
+    path: string
+    pending: string
+    head, tail: string
+    totalBytes, totalLines: int
+    lastChar: char
+    inPrivateKeyBlock: bool
+    safety: SafetySettings
+    headBytes, tailBytes: int
+
+const
+  ShellSpillPendingBytes = 64 * 1024
+  ShellSpillRedactionOverlap = 4 * 1024
+
+proc newShellSpillCapture*(prefix: string, safety: SafetySettings,
+                           headBytes = ShellSpillHeadBytes,
+                           tailBytes = ShellSpillTailBytes): ShellSpillCapture =
+  let (file, path) = createTempFile(prefix & "-", ".log")
+  ShellSpillCapture(file: file, path: path, safety: safety,
+    headBytes: max(0, headBytes), tailBytes: max(0, tailBytes))
+
+proc appendSpillPreview(cap: ShellSpillCapture, text: string) =
+  if text.len == 0:
+    return
+  if cap.head.len < cap.headBytes:
+    let room = cap.headBytes - cap.head.len
+    let take = min(room, text.len)
+    cap.head.add(text[0 ..< utf8BoundaryBefore(text, take)])
+  cap.tail.add(text)
+  if cap.tail.len > cap.tailBytes * 2 + 1024:
+    let start = utf8BoundaryAfter(cap.tail, cap.tail.len - cap.tailBytes)
+    cap.tail = cap.tail[start .. ^1]
+  cap.totalBytes += text.len
+  for ch in text:
+    if ch == '\n':
+      inc cap.totalLines
+  cap.lastChar = text[^1]
+
+proc beginsPrivateKeyBlock(text: string): bool =
+  let begin = text.find("-----BEGIN ")
+  if begin < 0:
+    return false
+  let limit = min(text.len, begin + 96)
+  for marker in ["PRIVATE KEY-----", "PRIVATE KEY BLOCK-----"]:
+    let header = text.find(marker, begin, limit - 1)
+    if header >= 0:
+      return text.find("-----END ", header) < 0
+  false
+
+proc writeSpill(cap: ShellSpillCapture, text: string) =
+  if text.len == 0:
+    return
+  if cap.inPrivateKeyBlock:
+    if text.find("-----END ") >= 0:
+      cap.inPrivateKeyBlock = false
+    return
+  if beginsPrivateKeyBlock(text):
+    cap.inPrivateKeyBlock = true
+    let marker = "[REDACTED:private-key]\n"
+    cap.file.write(marker)
+    cap.appendSpillPreview(marker)
+    return
+  let redacted = redactToolText(text, cap.safety)
+  if redacted.len == 0:
+    return
+  cap.file.write(redacted)
+  cap.appendSpillPreview(redacted)
+
+proc feedShellSpill*(cap: ShellSpillCapture, chunk: string) =
+  if cap.isNil or chunk.len == 0:
+    return
+  cap.pending.add(chunk)
+  while true:
+    let newline = cap.pending.find('\n')
+    if newline < 0:
+      break
+    var line = cap.pending[0 .. newline]
+    if line.len >= 2 and line[^2] == '\r':
+      line = line[0 ..< line.len - 2] & "\n"
+    cap.writeSpill(line)
+    cap.pending = cap.pending[newline + 1 .. ^1]
+  if cap.pending.len > ShellSpillPendingBytes:
+    let cut = utf8BoundaryBefore(cap.pending, cap.pending.len - ShellSpillRedactionOverlap)
+    cap.writeSpill(cap.pending[0 ..< cut])
+    cap.pending = cap.pending[cut .. ^1]
+
+proc finishShellSpill*(cap: ShellSpillCapture): ShellSpillResult =
+  if cap.isNil:
+    return
+  if cap.pending.len > 0:
+    cap.writeSpill(cap.pending)
+    cap.pending.setLen(0)
+  if cap.totalBytes > 0 and cap.lastChar != '\n':
+    inc cap.totalLines
+  if not cap.file.isNil:
+    cap.file.flushFile()
+    cap.file.close()
+    cap.file = nil
+  result.totalBytes = cap.totalBytes
+  result.totalLines = cap.totalLines
+  if cap.totalBytes == 0:
+    if cap.path.len > 0 and fileExists(cap.path):
+      removeFile(cap.path)
+    return
+  if cap.totalBytes <= DefaultMaxBytes and cap.totalLines <= DefaultMaxLines:
+    result.content = readFile(cap.path)
+    removeFile(cap.path)
+    return
+
+  var headText = ""
+  if cap.headBytes > 0 and cap.head.len > 0:
+    var h = utf8BoundaryBefore(cap.head, min(cap.head.len, cap.headBytes))
+    if h > 0:
+      let lastNewline = cap.head.rfind('\n', last = h - 1)
+      if lastNewline >= 0:
+        h = lastNewline + 1
+    headText = cap.head[0 ..< h]
+  var tailText = ""
+  if cap.tailBytes > 0 and cap.tail.len > 0:
+    var t = utf8BoundaryAfter(cap.tail, max(0, cap.tail.len - cap.tailBytes))
+    let nextNewline = cap.tail.find('\n', start = t)
+    if nextNewline >= 0 and nextNewline + 1 < cap.tail.len:
+      t = nextNewline + 1
+    tailText = cap.tail[t .. ^1]
+
+  if headText.len + tailText.len >= cap.totalBytes:
+    result.content = readFile(cap.path)
+    removeFile(cap.path)
+    return
+
+  let shownLines = countLogicalLines(headText) + countLogicalLines(tailText)
+  let omittedLines = max(0, cap.totalLines - shownLines)
+  let omittedBytes = max(0, cap.totalBytes - headText.len - tailText.len)
+  if omittedLines == 0 and omittedBytes == 0:
+    result.content = readFile(cap.path)
+    removeFile(cap.path)
+    return
+  let sep = if headText.len > 0 and headText[^1] != '\n': "\n" else: ""
+  let marker = if omittedLines > 0:
+      "[… " & $omittedLines & " lines (" & $omittedBytes & " bytes) omitted …]\n"
+    else:
+      "[… " & $omittedBytes & " bytes omitted …]\n"
+  result.content = headText & sep & marker & tailText
+  result.truncated = true
+  result.fullPath = cap.path
+  result.shownLines = shownLines
+
+proc discardShellSpill*(cap: ShellSpillCapture) =
+  if cap.isNil:
+    return
+  if not cap.file.isNil:
+    try:
+      cap.file.close()
+    except CatchableError:
+      discard
+    cap.file = nil
+  if cap.path.len > 0 and fileExists(cap.path):
+    try:
+      removeFile(cap.path)
+    except OSError:
+      discard
+
 proc saveFullOutputTemp*(prefix, content: string, redact = true): string =
   ## Save large command/MCP output to a private temporary file and return its path.
   try:
@@ -712,36 +884,45 @@ proc execShellCommon(shellKind: string, exe: string, baseArgs: seq[string], args
       if ctx.abort.pollAbort(): return errorOutput("Command aborted by user")
       let id = ctx.shellTasks.start(rawCmd, spawnExe, ctx.cwd, spawnArgs, env, timeoutSec)
       return okTextOutput($(%*{"id": id, "status": "running"}))
-    let res = runProcessCapture(spawnExe, spawnArgs, ctx.cwd, env, timeoutSec, ctx.abort,
-      onOutput = ctx.onOutput)
+    let spill = newShellSpillCapture(shellKind, ctx.settings.safety)
+    let res = try:
+      runProcessCapture(spawnExe, spawnArgs, ctx.cwd, env, timeoutSec, ctx.abort,
+        onOutput = proc(chunk: string) =
+          spill.feedShellSpill(chunk)
+          if not ctx.onOutput.isNil:
+            ctx.onOutput(chunk),
+        captureOutput = false)
+    except CatchableError:
+      spill.discardShellSpill()
+      raise
+    let captured = try:
+      spill.finishShellSpill()
+    except CatchableError:
+      spill.discardShellSpill()
+      raise
     if res.aborted:
+      spill.discardShellSpill()
       return errorOutput("Command aborted by user")
     if res.timedOut:
-      let cleanPartial = res.output.replace("\r\n", "\n")
-      let saved = if cleanPartial.len > 0: saveFullOutputTemp(shellKind, cleanPartial) else: ""
       var msg = "Command timed out after " & $timeoutSec & "s."
-      if cleanPartial.len > 0:
-        let trunc = truncateHeadTail(cleanPartial)
-        msg.add("\nPartial output:\n" & trunc.content)
-        if saved.len > 0:
-          msg.add("\n[Full partial output saved to " & saved &
+      if captured.content.len > 0:
+        msg.add("\nPartial output:\n" & captured.content)
+        if captured.fullPath.len > 0:
+          msg.add("\n[Full partial output saved to " & captured.fullPath &
                   "; page through it with read(offset/limit) or search it with grep.]")
-      return ToolOutput(content: @[textBlock(msg)], isError: true, fullOutputPath: saved)
+      return ToolOutput(content: @[textBlock(msg)], isError: true, fullOutputPath: captured.fullPath)
 
-    let cleanOut = res.output.replace("\r\n", "\n")
-    let trunc = truncateHeadTail(cleanOut)
-    var fullPath = ""
-    var rendered = if trunc.content.len > 0: trunc.content else: "(no command output)"
-    if trunc.truncated:
-      fullPath = saveFullOutputTemp(shellKind, cleanOut)
-      rendered.add("\n\n[Output truncated: showing " & $trunc.shownLines & " of " & $trunc.totalLines &
-                   " lines (" & $trunc.totalBytes & " bytes)." &
-                   (if fullPath.len > 0: " Full output saved to " & fullPath &
+    var rendered = if captured.content.len > 0: captured.content else: "(no command output)"
+    if captured.truncated:
+      rendered.add("\n\n[Output truncated: showing " & $captured.shownLines & " of " & $captured.totalLines &
+                   " lines (" & $captured.totalBytes & " bytes)." &
+                   (if captured.fullPath.len > 0: " Full output saved to " & captured.fullPath &
                     "; page through it with read(offset/limit) or search it with grep." else: "") & "]")
     if res.exitCode != 0:
       rendered.add("\n[Command exited with code " & $res.exitCode & "]")
-      return ToolOutput(content: @[textBlock(rendered)], isError: true, fullOutputPath: fullPath)
-    return okTextOutput(rendered, fullPath = fullPath)
+      return ToolOutput(content: @[textBlock(rendered)], isError: true,
+        fullOutputPath: captured.fullPath)
+    return okTextOutput(rendered, fullPath = captured.fullPath)
   except CatchableError as e:
     return errorOutput("Failed to execute " & shellKind & ": " & e.msg)
 

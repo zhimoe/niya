@@ -52,8 +52,8 @@ Git worktree isolation starts from the parent's committed `HEAD`. Niya removes u
 | `src/niya/trust.nim` | Resolve project trust and enforce workspace and command permissions. |
 | `src/niya/types.nim` | Define messages, content blocks, stream events, and Pi v3 JSON codecs. |
 | `src/niya/provider.nim` | Register provider adapters, stream SSE responses, resolve credentials, and retry eligible requests. |
-| `src/niya/tools.nim` | Register workspace tools and handle file edits, shell execution, search, and deferred tool discovery. `write`/`edit` return raw before/after mutations for snapshots. |
-| `src/niya/process_io.nim` | Spawn subprocesses, drain their pipes, and apply cancellation and timeouts. |
+| `src/niya/tools.nim` | Register workspace tools and handle file edits, shell execution, search, and deferred tool discovery. `write`/`edit` return raw before/after mutations for snapshots; foreground shell output spills to a private file with a bounded preview. |
+| `src/niya/process_io.nim` | Spawn subprocesses, drain their pipes, apply cancellation and timeouts, and support streamed capture without retaining the full output. |
 | `src/niya/shell_tasks.nim` | Own interactive background Shell jobs, stream logs to disk, and expose live tails and exit status. |
 | `src/niya/file_snapshots.nim` | Store content-addressed before/after file snapshots beside a session JSONL; maintain the change index and rewind journal. |
 | `src/niya/rewind.nim` | Compute LCA undo/redo plans and restore/delete tracked files before moving the session branch. |
@@ -70,7 +70,7 @@ Git worktree isolation starts from the parent's committed `HEAD`. Niya removes u
 | `src/niya/subagent_profiles.nim` | Discover and validate Markdown agent profiles; narrow parent tools and permissions. |
 | `src/niya/subagents.nim` | Supervisor for foreground/background workers, batch spawn, follow-up and steer frames, child questions, nested workers, worktrees, reports, and the spawn/send/list/wait/answer/cancel tools. |
 | `src/niya/subagent_worker.nim` | Private child entry point: profile tools, `ask_parent`, optional persisted session, sandbox, context fork, structured report validation, follow-up/steer/answer routing, and run-generation tracking. |
-| `src/niya/jsonschema.nim` | Validate headless output and structured sub-agent reports against a JSON Schema subset. |
+| `src/niya/jsonschema.nim` | Validate headless output and structured sub-agent reports against a JSON Schema subset, enforce `const`, and report unsupported validation keywords. |
 | `src/niya/worktree.nim` | Create, summarize, keep, and remove isolated Git worktrees. |
 | `src/niya/redaction.nim` | Detect known token formats and redact complete credentials from external text and structured reports. |
 | `src/niya/taint.nim` | Frame external tool output for provider requests without changing stored session text. |

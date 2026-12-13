@@ -50,7 +50,7 @@ Niya reads configuration from `~/.pi/agent` by default (`%USERPROFILE%\.pi\agent
 ./niya auth login anthropic
 
 # Interactive session with explicit model & reasoning effort
-./niya -m anthropic/claude-sonnet-4-6:high
+./niya -m anthropic/claude-sonnet-5-5:high
 
 # One-shot prompt referencing a workspace file, or validated JSON output with cost/time budgets
 ./niya -p "Summarize @src/niya/agent.nim"
@@ -99,7 +99,7 @@ Verify an extracted package with `./niya --version` (`.\niya.exe --version` in P
 - **Unicode-Accurate Layout:** Unified grapheme-cluster display width across `visibleWidth`, `truncateVisible`, `wrapAnsiText`, and mouse cell selection (CJK, combining marks, ZWJ sequences, skin-tone modifiers, `FE0F`, and flags).
 - **Streaming Markdown & Diffs:** Incremental Markdown, syntax-highlighted code blocks, GFM tables, and unified diffs without dropping mid-stream content in fullscreen mode.
 - **Rich Multiline Editor:** History search (`Ctrl+R`), slash-command & symlink-safe `@file` completion, `$VISUAL`/`$EDITOR` editing (`Ctrl+G`) via `0600` temporary files, bracketed paste collapsing, live steering (`Enter`), follow-up queueing (`Alt+Enter` / `Ctrl+Q` on Windows, configurable via `app.message.followUp` in `~/.pi/agent/keybindings.json`), and interrupt-without-losing-draft (`Esc`).
-- **Plan Mode, Review & Collapsible Logs:** Use `/plan [task|approve|off]` to draft and approve a plan with read-only tools, `/review [base-ref]` for read-only diff review, and `/expand` to toggle truncated tool output.
+- **Plan Mode, Review & Collapsible Logs:** Use `/plan [task|approve|off]` to draft and approve a plan with read-only tools. Approval executes the versioned draft explicitly, so a later `/review [base-ref]` cannot replace it. Use `/expand` to toggle truncated tool output.
 - **Image Attachments:** Drag PNG, JPEG, GIF or WebP files into the fullscreen prompt from a terminal that inserts the dropped paths as text. Use `Ctrl+V` or `/paste` to attach a clipboard PNG. Press `Ctrl+O` to expand the draft image list, move with the arrow keys, and remove the selected image with Delete or Backspace. Install `chafa` for thumbnails in color terminals. Without draft images, `Ctrl+O` toggles transcript details.
 - **Optional Post-Edit LSP Diagnostics:** Enable `"lsp": {"enabled": true}` in `~/.pi/agent/settings.json` to lazily start configured/detected stdio language servers (`nimlangserver`, `typescript-language-server`, `pyright-langserver`, `gopls`, `rust-analyzer`) and feed post-edit compiler/type diagnostics back to the model.
 - **Runtime status.** `/status` shows the session directory, context usage, token counts and process memory.
@@ -119,7 +119,7 @@ command = "niya"
 ### 3. Security Boundaries, OS Sandboxing & Transcript Safety
 
 - **Permission mode.** `--security auto` is the default. Ordinary workspace edits can proceed even on uncommitted or non-Git files. New files in system temp directories are also allowed. Outside-workspace writes generally require approval. Protected credential, Git and agent metadata writes require a separate decision. In headless mode, a required approval blocks the operation.
-- **Model shell.** In auto mode, ordinary commands run directly. Commands classified as dangerous or matching an ask rule require approval. Select `--sandbox read-only` or `--sandbox workspace-write` for OS process isolation. The default is `off`. Restricted subprocess execution is implemented on macOS and Linux.
+- **Model shell.** In auto mode, ordinary commands run directly. Commands classified as dangerous or matching an ask rule require approval. Large foreground output is streamed to a private temporary file with a bounded head+tail preview. Select `--sandbox read-only` or `--sandbox workspace-write` for OS process isolation. The default is `off`. Restricted subprocess execution is implemented on macOS and Linux.
 - **Changing permissions.** Use `/mode status`, `/mode auto`, `/mode yolo`, or Shift+Tab in the interactive editor. `--yolo` selects `--security yolo` at startup. YOLO skips ordinary file and Shell approval prompts. Explicit deny rules, protected file writes and an explicitly enabled sandbox still apply. Limit available tools with `--tools read,grep,find,ls` or `--no-tools`. User-scoped `permissions.allow`, `ask` and `deny` lists match tool/target patterns such as `write(docs/**)`. [Permission implementation](src/niya/trust.nim)
 - **OS Process Sandbox (`--sandbox read-only` | `--sandbox workspace-write`):**
   - **macOS (Seatbelt):** Denies `$HOME` reads broadly and denies all network access; selectively permits the workspace, private scratch directory, and read-only toolchain paths while explicitly blocking `agentDir`, `.ssh`, `.aws`, `.kube`, `.gnupg`, `.netrc`, and `.git/hooks`/`config` writes.
@@ -158,7 +158,7 @@ Inside the TUI, `/tree`, `/rewind`, `/fork`, `/resume`, and `/compact` expose th
 
 ### 5. Subagents, Goal Mode, Hooks & MCP
 
-- **Subagents (`--subagents`):** Run parallel or nested workers (up to depth 2, four at once) via `spawn_agent` (single `task` or a batch `tasks` array), `send_agent` (`mode: followup|steer`), `list_agents`, `wait_agent`, `answer_agent`, `cancel_agent`, and `/agents` (`send|steer|answer|stop|report`). Built-in profiles `scout`, `reviewer`, and `worker` complement `general`/`explore`; custom Markdown profiles live in `~/.pi/agent/agents/*.md` (and trusted `.pi/agents/*.md`). Supports `context: fork`, `output_schema` JSON Schema validation, and `isolation: worktree` (stored outside `agentDir` so worktree subagents compose cleanly with `--sandbox`). A child can block on `ask_parent`; the parent answers with `answer_agent`, and `wait_agent` returns early when a question is pending. Permissions strictly narrow, and idle completed workers are reclaimed by pool cap and TTL. When using an explicit `--tools` allowlist, include `answer_agent` so the parent can answer questions.
+- **Subagents (`--subagents`):** Run parallel or nested workers (up to depth 2, four at once) via `spawn_agent` (single `task` or a batch `tasks` array), `send_agent` (`mode: followup|steer`), `list_agents`, `wait_agent`, `answer_agent`, `cancel_agent`, and `/agents` (`send|steer|answer|stop|report`). Built-in profiles `scout`, `reviewer`, and `worker` complement `general`/`explore`; custom Markdown profiles live in `~/.pi/agent/agents/*.md` (and trusted `.pi/agents/*.md`). Supports `context: fork`, `output_schema` JSON Schema validation, and `isolation: worktree` (stored outside `agentDir` so worktree subagents compose cleanly with `--sandbox`). A child can block on `ask_parent`; the parent answers with `answer_agent`, and `wait_agent` returns early when a question is pending. Permissions strictly narrow, and idle completed workers are reclaimed by pool cap and TTL. When using an explicit `--tools` allowlist, include `wait_agent` and `answer_agent` so the parent can discover and answer questions.
 
 ```markdown
 ---
@@ -200,7 +200,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 ### 7. Headless Exit Codes
 
-Print (`-p`) and JSONL (`--mode json`) runs use the process exit codes below. In JSONL mode, final output validation happens after `agent_end`. A validation failure adds a `schema_error` event and sets exit code 6. The validator implements a Schema subset. In 0.8.0, use `enum` for fixed values because `const` is ignored. [Validator](src/niya/jsonschema.nim) · [Known limitations](docs/research/niya-0.8-review.md)
+Print (`-p`) and JSONL (`--mode json`) runs use the process exit codes below. In JSONL mode, final output validation happens after `agent_end`. A validation failure adds a `schema_error` event and sets exit code 6. The validator implements a Schema subset; `const` is enforced, and unsupported validation keywords are rejected before the model runs. [Validator](src/niya/jsonschema.nim) · [Known limitations](docs/research/niya-0.8-review.md)
 
 | Code | Meaning |
 | --- | --- |

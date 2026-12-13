@@ -1,7 +1,7 @@
 # Sub-agent profiles: Markdown frontmatter under agentDir/agents and trusted project .pi/agents.
 
 import std/[algorithm, json, options, os, sets, strutils, tables]
-import ./[types, config, skills]
+import ./[types, config, skills, jsonschema]
 
 const
   SubagentHardMaxTurns* = 50
@@ -120,6 +120,13 @@ proc validateProfileName(name: string): string =
     return "name must not start or end with a hyphen"
   ""
 
+proc schemaSupportError(schema: JsonNode): string =
+  let unsupported = unsupportedKeywords(schema)
+  if unsupported.len > 0:
+    "uses unsupported keyword(s): " & unsupported.join("; ")
+  else:
+    ""
+
 proc loadOutputSchema(profilePath, raw: string,
                       diagnostics: var seq[string]): tuple[schema: Option[JsonNode], path: string] =
   let value = unquoteYamlScalar(raw).strip()
@@ -127,7 +134,12 @@ proc loadOutputSchema(profilePath, raw: string,
     return (none(JsonNode), "")
   if value.startsWith("{"):
     try:
-      return (some(parseJson(value)), "<inline>")
+      let schema = parseJson(value)
+      let error = schemaSupportError(schema)
+      if error.len > 0:
+        diagnostics.add("Unsupported inline output_schema in " & profilePath & ": " & error)
+        return (none(JsonNode), "")
+      return (some(schema), "<inline>")
     except CatchableError as e:
       diagnostics.add("Invalid inline output_schema in " & profilePath & ": " & e.msg)
       return (none(JsonNode), "")
@@ -136,7 +148,12 @@ proc loadOutputSchema(profilePath, raw: string,
     diagnostics.add("output_schema not found for " & profilePath & ": " & value)
     return (none(JsonNode), resolved)
   try:
-    (some(parseFile(resolved)), resolved)
+    let schema = parseFile(resolved)
+    let error = schemaSupportError(schema)
+    if error.len > 0:
+      diagnostics.add("Unsupported output_schema in " & profilePath & ": " & error)
+      return (none(JsonNode), resolved)
+    (some(schema), resolved)
   except CatchableError as e:
     diagnostics.add("Invalid output_schema in " & profilePath & ": " & e.msg)
     (none(JsonNode), resolved)

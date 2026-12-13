@@ -44,6 +44,15 @@ def unwrap_untrusted(text):
     return text
 
 
+def task_body(prompt):
+    # Fork-context workers preserve the parent system prompt prefix and place
+    # the first task inside <subagent_task> instead of passing it verbatim.
+    marker = "<subagent_task>\n"
+    if marker in prompt:
+        return prompt.split(marker, 1)[1].split("\n</subagent_task>", 1)[0]
+    return prompt
+
+
 class Provider(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "NiyaAdvancedFixture"
@@ -82,6 +91,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
             self.handle_child(prompt, users, results, tools)
 
     def handle_child(self, prompt, users, results, tools):
+        prompt = task_body(prompt)
         if prompt.startswith("write-task"):
             assert "write" in tools, tools
             if not results:

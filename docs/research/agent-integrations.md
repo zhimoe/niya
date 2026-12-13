@@ -20,7 +20,7 @@ Niya 可以用本地辅助进程或 MCP 接入指定窗口的截图和动作，�
 
 ## pi-web-access MCP（网页检索与抓取）
 
-pi-web-access 以 stdio MCP server 形式提供 `web_search`、`fetch_content`、`get_search_content` 和 `source_check`，Niya 无需改代码即可接入。用户级配置：
+pi-web-access 以 stdio MCP server 形式提供 `web_search`、`fetch_content`、`get_search_content` 和 `source_check`，Niya 无需改代码即可接入。用户级配置写入 `~/.pi/agent/mcp.json`（受信任项目的 `.pi/mcp.json` 使用同一结构）：
 
 ```json
 {

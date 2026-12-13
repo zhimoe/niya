@@ -1049,6 +1049,22 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check "write" in rt.toolRegistry.activeNames
     check "bash" in rt.toolRegistry.activeNames
 
+    # Plan drafts are versioned in Plan Mode; review replies must not replace them.
+    rt.enterPlanMode()
+    nextReply = "draft plan v1"
+    discard rt.runPrompt("draft the plan")
+    check rt.lastPlanText == "draft plan v1"
+    check rt.planDraftVersion == 1
+    rt.suppressPlanCapture = true
+    nextReply = "review findings"
+    discard rt.runPrompt("review the change")
+    check rt.lastPlanText == "draft plan v1"
+    check rt.planDraftVersion == 1
+    rt.suppressPlanCapture = false
+    rt.exitPlanMode()
+    check "<approved-plan>\ndo x\n</approved-plan>" in planExecutionPrompt("do x")
+    nextReply = """{"status":"ok","count":3}"""
+
     # 2. Headless --output-schema valid JSON + --output-file
     let schemaStr = """{"type":"object","required":["status","count"],"properties":{"status":{"type":"string"},"count":{"type":"integer"}}}"""
     let outPath = tmp / "result.json"
@@ -1068,6 +1084,17 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
       outputSchemaRaw: schemaStr
     ))
     check badCode == 6
+
+    # 3b. const is enforced; unsupported keywords fail before the model call
+    nextReply = "\"wrong\""
+    let constCode = runPrintMode(rt, "return wrong", @[], HeadlessOptions(
+      outputSchemaRaw: """{"type":"string","const":"ok"}"""
+    ))
+    check constCode == 6
+    expect IOError:
+      discard runPrintMode(rt, "return ok", @[], HeadlessOptions(
+        outputSchemaRaw: """{"type":"string","oneOf":[{"const":"ok"}]}"""
+      ))
 
     # 4. Headless --max-cost exceeded returns exit code 4
     nextReply = "done"

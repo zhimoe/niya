@@ -134,6 +134,8 @@ type
     timeoutSeconds*: int
     planMode*: bool
     lastPlanText*: string
+    planDraftVersion*: int
+    suppressPlanCapture*: bool
     prePlanActiveTools: HashSet[string]
     prePlanWorkspaceReadsOnly: bool
     lspManager*: LspManager
@@ -1378,8 +1380,9 @@ proc runPrompt*(
     let txt = collectText(assistantMsg.assistantBlocks)
     if txt.strip().len > 0:
       rt.lastAssistantText = txt
-      if rt.planMode:
+      if rt.planMode and not rt.suppressPlanCapture:
         rt.lastPlanText = txt
+        inc rt.planDraftVersion
 
     # Persist assistant turn unless completely empty error
     let assistantEntryId = if assistantMsg.assistantBlocks.len > 0 or assistantMsg.stopReason == srError:
