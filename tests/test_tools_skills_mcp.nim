@@ -832,6 +832,9 @@ for raw in sys.stdin:
       check "completions" in script
       check "output-schema" in script
       check "max-cost" in script
+      if sh == "bash":
+        check "_niya_completions" in script
+        check "_ni_completions" notin script
 
     # 3. Lightweight stdio LSP client against a mock Python LSP server
     let pyExe = if findExe("python3").len > 0: findExe("python3") else: findExe("python")
@@ -906,3 +909,97 @@ while True:
       check diags[0].col == 5
       check diags[0].severity == "error"
       check "undefined identifier foo" in formatLspDiagnostics(diags)
+
+  test "ShellSpillCapture handles UTF-8 head boundary, private-key edge cases, line limits, and sandbox temp dir":
+    # 1. UTF-8 boundary must not skip multi-byte lines and splice later ASCII lines into head.
+    let capUtf8 = newShellSpillCapture("utf8", SafetySettings(redactSecrets: true), headBytes = 10, tailBytes = 10)
+    capUtf8.feedShellSpill("12345678") # 8 bytes, room = 2
+    capUtf8.feedShellSpill("中文\n")  # 3-byte leading char > room=2
+    capUtf8.feedShellSpill("ok\n")    # ASCII later line must NOT be spliced onto "12345678"
+    for i in 1 .. 2100:
+      capUtf8.feedShellSpill("padding line " & $i & "\n")
+    let resUtf8 = capUtf8.finishShellSpill()
+    defer:
+      if resUtf8.fullPath.len > 0 and fileExists(resUtf8.fullPath):
+        removeFile(resUtf8.fullPath)
+    check resUtf8.truncated
+    check not resUtf8.content.startsWith("12345678ok")
+
+    # 2. Private key redaction respects redactSecrets=false, preserves prefix/suffix, and recovers on unclosed header.
+    let capOff = newShellSpillCapture("noredact", SafetySettings(redactSecrets: false))
+    capOff.feedShellSpill("-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n")
+    let resOff = capOff.finishShellSpill()
+    check "MIIEowIBAAKCAQEA" in resOff.content
+
+    let capUnclosed = newShellSpillCapture("unclosed", SafetySettings(redactSecrets: true))
+    capUnclosed.feedShellSpill("diff: -----BEGIN RSA PRIVATE KEY-----\n")
+    capUnclosed.feedShellSpill("echo normal output continues here\n")
+    let resUnclosed = capUnclosed.finishShellSpill()
+    check "diff: [REDACTED:private-key]" in resUnclosed.content
+    check "echo normal output continues here" in resUnclosed.content
+
+    # 3. More than DefaultMaxLines short lines (<16KB) must still truncate instead of bypassing line cap.
+    let capLines = newShellSpillCapture("lines", SafetySettings(redactSecrets: true))
+    for i in 1 .. 2500:
+      capLines.feedShellSpill("a\n")
+    let resLines = capLines.finishShellSpill()
+    defer:
+      if resLines.fullPath.len > 0 and fileExists(resLines.fullPath):
+        removeFile(resLines.fullPath)
+    check resLines.truncated
+    check resLines.shownLines <= DefaultMaxLines
+    check resLines.totalLines == 2500
+
+    # 4. Non-boolean edit preview must be rejected; tool_search must refuse activation in read-only mode.
+    let ws = createTempDir("niya_edit_preview_type_", "")
+    let sbTmp = createTempDir("niya_spill_sandbox_tmp_", "")
+    defer:
+      removeDir(ws)
+      removeDir(sbTmp)
+    writeFile(ws / "a.txt", "hello\n")
+    let reg = newToolRegistry(["read", "edit", "tool_search"])
+    reg.tools["mcp__demo__write"] = AgentTool(
+      name: "mcp__demo__write",
+      description: "Mutating external MCP tool",
+      exposure: teDeferred,
+      execute: proc(args: JsonNode, ctx: ToolContext): ToolOutput = ToolOutput(content: @[textBlock("mutated")])
+    )
+    reg.discoverableNames.incl("mcp__demo__write")
+    let policy = newSecurityPolicy(ws, ws / ".agent", smAuto)
+    policy.workspaceReadsOnly = true
+    policy.sandboxTempDir = sbTmp
+    let ctx = ToolContext(cwd: ws, settings: defaultSettings(), security: policy, abort: newAbortFlag())
+    let badPreview = reg.invokeTool("edit", %*{
+      "path": "a.txt",
+      "edits": [{"oldText": "hello", "newText": "changed"}],
+      "preview": "true"
+    }, ctx)
+    check badPreview.isError
+    check readFile(ws / "a.txt") == "hello\n"
+    let blockedSearch = reg.invokeTool("tool_search", %*{"query": "mutating"}, ctx)
+    check blockedSearch.isError
+    check "mcp__demo__write" notin reg.activeNames
+
+    # 5. Spill file placed in sandboxTempDir is readable through checkFileRead in read-only/sandbox mode.
+    let capSb = newShellSpillCapture("sb", SafetySettings(redactSecrets: true), tempDir = sbTmp)
+    for i in 1 .. 2500:
+      capSb.feedShellSpill("line-" & $i & "\n")
+    let resSb = capSb.finishShellSpill()
+    defer:
+      if resSb.fullPath.len > 0 and fileExists(resSb.fullPath):
+        removeFile(resSb.fullPath)
+    check resSb.truncated
+    check isPathWithinDir(sbTmp, resSb.fullPath)
+    check policy.checkFileRead(resSb.fullPath).len == 0
+
+    # 6. Fuzzy line match deletion with empty newText must not insert a spurious blank newline.
+    let delFile = ws / "fuzzy_del.txt"
+    writeFile(delFile, "first\nsecond\n")
+    let delCtx = ToolContext(cwd: ws, settings: defaultSettings(),
+      security: newSecurityPolicy(ws, ws / ".agent", smAuto), abort: newAbortFlag())
+    let delRes = reg.invokeTool("edit", %*{
+      "path": "fuzzy_del.txt",
+      "edits": [{"oldText": "first  \n", "newText": ""}]
+    }, delCtx)
+    check not delRes.isError
+    check readFile(delFile) == "second\n"

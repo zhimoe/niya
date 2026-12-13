@@ -336,3 +336,55 @@ suite "Config, Auth, Models, and Trust Security":
     check policy.checkShellExecution("git push origin main").len > 0
     check prompts[^1] == paShellCommand
     check "deny rule" in policy.checkShellExecution("curl https://evil.example")
+
+  test "YOLO mode still guards credential-access shell commands with paSensitiveFile":
+    let root = makeTempTestDir("yolo_cred_shell")
+    defer: removeDir(root)
+    let agentDir = root / "agent"
+    let ws = root / "ws"
+    createDir(agentDir)
+    createDir(ws)
+
+    var prompts: seq[PermissionAction] = @[]
+    let yoloPolicy = newSecurityPolicy(ws, agentDir, smYolo,
+      prompt = proc(action: PermissionAction, target, reason: string): PermissionDecision =
+        prompts.add(action)
+        pdDeny
+    )
+    # Normal shell and destructive git pass in YOLO mode.
+    check yoloPolicy.checkShellExecution("echo ok").len == 0
+    check yoloPolicy.checkShellExecution("git reset --hard").len == 0
+    check prompts.len == 0
+
+    # Credential-store shell access must still prompt via paSensitiveFile in YOLO mode.
+    check yoloPolicy.checkShellExecution("cat ~/.pi/agent/auth.json").len > 0
+    check prompts[^1] == paSensitiveFile
+    check yoloPolicy.checkShellExecution("cat ~/.ssh/id_rsa").len > 0
+    check prompts[^1] == paSensitiveFile
+    check yoloPolicy.checkShellExecution("head ~/.aws/credentials").len > 0
+    check prompts[^1] == paSensitiveFile
+
+    # Non-interactive YOLO must block credential shell commands as well.
+    let nonInteractiveYolo = newSecurityPolicy(ws, agentDir, smYolo)
+    check nonInteractiveYolo.checkShellExecution("cat ~/.pi/agent/auth.json").len > 0
+
+  test "retry.maxDelayMs parses properly and commitFileMutation blocks concurrent new-file overwrite":
+    let root = makeTempTestDir("retry_and_toctou")
+    defer: removeDir(root)
+    let agentDir = root / "agent"
+    let ws = root / "ws"
+    createDir(agentDir)
+    createDir(ws)
+    writeFile(agentDir / "settings.json", """{"retry":{"maxDelayMs":2500}}""")
+    let cfg = loadConfigBundle(ws, agentDir, projectTrusted = false, loadContext = false)
+    check cfg.settings.retry.maxDelayMs == 2500
+
+    let policy = newSecurityPolicy(ws, agentDir, smAuto)
+    let target = ws / "race_new.txt"
+    let permit = policy.beginFileMutation(target, isEdit = false)
+    check permit.error.len == 0
+    # Simulate another process creating the file before commit.
+    writeFile(target, "concurrent-content")
+    expect IOError:
+      policy.commitFileMutation(permit, "stale-new-content")
+    check readFile(target) == "concurrent-content"

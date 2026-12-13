@@ -282,7 +282,10 @@ proc checkFileRead*(policy: SecurityPolicy, path: string,
   if policy.isNil:
     return ""
   if policy.sandboxMode != sandboxOff or policy.workspaceReadsOnly:
-    if not isPathWithinDir(policy.cwd, path) or
+    let inWorkspace = isPathWithinDir(policy.cwd, path)
+    let inSandboxTemp = policy.sandboxTempDir.len > 0 and
+      isPathWithinDir(policy.sandboxTempDir, path)
+    if (not inWorkspace and not inSandboxTemp) or
         (policy.agentDir.len > 0 and isPathWithinDir(policy.agentDir, path)):
       return "Sandbox only allows file tools to access the workspace: " & path
     if policy.workspaceReadsOnly and policy.isSensitivePath(path).sensitive:
@@ -629,9 +632,11 @@ proc commitFileMutation*(policy: SecurityPolicy, permit: FileWritePermit, conten
       (permit.directoryGrant.len > 0 and getFileInfo(parent).id != permit.parentIdentity):
     raise newException(IOError, "Target changed before write. Review its current version: " & path)
   checkExpectedContent(path)
-  if permit.existed or fileExists(path):
+  if permit.existed:
     moveFile(temp, path)
   else:
+    if fileExists(path):
+      raise newException(IOError, "File was created before write. Read the current file and retry: " & path)
     when defined(windows):
       if moveFileW(newWideCString(temp), newWideCString(path)) == 0:
         raiseOSError(osLastError(), path)
@@ -742,6 +747,24 @@ proc hasDestructiveGit(norm: string): tuple[dangerous: bool, reason: string] =
       return (true, "Destructive `git checkout` discards working tree edits")
   (false, "")
 
+const CredentialCommandPatterns = [
+  ("auth.json", "Command accesses stored API credentials (`auth.json`)"),
+  ("mcp-auth.json", "Command accesses stored MCP OAuth tokens (`mcp-auth.json`)"),
+  ("mcp-credentials", "Command accesses stored MCP OAuth credentials (`mcp-credentials`)"),
+  ("/.ssh/id_", "Command accesses private SSH keys"),
+  ("id_rsa", "Command accesses private SSH key (`id_rsa`)"),
+  ("id_ed25519", "Command accesses private SSH key (`id_ed25519`)"),
+  (".aws/credentials", "Command accesses AWS credentials"),
+  (".kube/config", "Command accesses Kubernetes credentials"),
+  (".netrc", "Command accesses `.netrc` credentials")
+]
+
+proc classifyCredentialCommand(norm: string): tuple[sensitive: bool, reason: string] =
+  for (pat, why) in CredentialCommandPatterns:
+    if pat in norm:
+      return (true, why)
+  (false, "")
+
 proc classifyDangerousCommand*(cmd: string): tuple[dangerous: bool, reason: string] =
   ## Identify destructive filesystem/git commands or credential-store exfiltration.
   let norm = normalizeCommandForCheck(cmd)
@@ -765,20 +788,14 @@ proc classifyDangerousCommand*(cmd: string): tuple[dangerous: bool, reason: stri
     ("dd if=", "Raw block device write (`dd`)"),
     ("format c:", "Disk formatting command"),
     ("remove-item -recurse -force c:", "Recursive root deletion in PowerShell"),
-    ("remove-item -force -recurse c:", "Recursive root deletion in PowerShell"),
-    ("auth.json", "Command accesses stored API credentials (`auth.json`)"),
-    ("mcp-auth.json", "Command accesses stored MCP OAuth tokens (`mcp-auth.json`)"),
-    ("mcp-credentials", "Command accesses stored MCP OAuth credentials (`mcp-credentials`)"),
-    ("/.ssh/id_", "Command accesses private SSH keys"),
-    ("id_rsa", "Command accesses private SSH key (`id_rsa`)"),
-    ("id_ed25519", "Command accesses private SSH key (`id_ed25519`)"),
-    (".aws/credentials", "Command accesses AWS credentials"),
-    (".kube/config", "Command accesses Kubernetes credentials"),
-    (".netrc", "Command accesses `.netrc` credentials")
+    ("remove-item -force -recurse c:", "Recursive root deletion in PowerShell")
   ]
   for (pat, why) in patterns:
     if pat in norm:
       return (true, why)
+  let (isCred, credWhy) = classifyCredentialCommand(norm)
+  if isCred:
+    return (true, credWhy)
   (false, "")
 
 proc checkShellExecution*(policy: SecurityPolicy, command: string,
@@ -789,6 +806,10 @@ proc checkShellExecution*(policy: SecurityPolicy, command: string,
   let (ruleDec, matchedRule) = policy.evaluatePermissionRules("bash", command)
   if ruleDec == prdDeny:
     return "Blocked by permission deny rule (" & matchedRule & ")"
+  let norm = normalizeCommandForCheck(command)
+  let (isCred, credWhy) = classifyCredentialCommand(norm)
+  if isCred:
+    return policy.askOrDeny(paSensitiveFile, command, credWhy, promptOverride)
   let (isDang, why) = classifyDangerousCommand(command)
   let reason = if isDang: why
     elif ruleDec == prdAsk: "Matched permission ask rule: " & matchedRule

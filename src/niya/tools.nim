@@ -146,30 +146,44 @@ type
     path: string
     pending: string
     head, tail: string
+    headFull: bool
     totalBytes, totalLines: int
     lastChar: char
     inPrivateKeyBlock: bool
+    privateKeyLines: int
     safety: SafetySettings
     headBytes, tailBytes: int
 
 const
   ShellSpillPendingBytes = 64 * 1024
   ShellSpillRedactionOverlap = 4 * 1024
+  ShellSpillMaxPrivateKeyLines = 256
 
 proc newShellSpillCapture*(prefix: string, safety: SafetySettings,
                            headBytes = ShellSpillHeadBytes,
-                           tailBytes = ShellSpillTailBytes): ShellSpillCapture =
-  let (file, path) = createTempFile(prefix & "-", ".log")
+                           tailBytes = ShellSpillTailBytes,
+                           tempDir = ""): ShellSpillCapture =
+  let (file, path) = if tempDir.len > 0 and dirExists(tempDir):
+      createTempFile(prefix & "-", ".log", tempDir)
+    else:
+      createTempFile(prefix & "-", ".log")
   ShellSpillCapture(file: file, path: path, safety: safety,
     headBytes: max(0, headBytes), tailBytes: max(0, tailBytes))
 
 proc appendSpillPreview(cap: ShellSpillCapture, text: string) =
   if text.len == 0:
     return
-  if cap.head.len < cap.headBytes:
+  if not cap.headFull and cap.head.len < cap.headBytes:
     let room = cap.headBytes - cap.head.len
-    let take = min(room, text.len)
-    cap.head.add(text[0 ..< utf8BoundaryBefore(text, take)])
+    if text.len <= room:
+      cap.head.add(text)
+      if cap.head.len >= cap.headBytes:
+        cap.headFull = true
+    else:
+      let cut = utf8BoundaryBefore(text, room)
+      if cut > 0:
+        cap.head.add(text[0 ..< cut])
+      cap.headFull = true
   cap.tail.add(text)
   if cap.tail.len > cap.tailBytes * 2 + 1024:
     let start = utf8BoundaryAfter(cap.tail, cap.tail.len - cap.tailBytes)
@@ -180,29 +194,80 @@ proc appendSpillPreview(cap: ShellSpillCapture, text: string) =
       inc cap.totalLines
   cap.lastChar = text[^1]
 
-proc beginsPrivateKeyBlock(text: string): bool =
+proc findUnclosedPrivateKeyBegin(text: string): int =
   let begin = text.find("-----BEGIN ")
   if begin < 0:
-    return false
+    return -1
   let limit = min(text.len, begin + 96)
   for marker in ["PRIVATE KEY-----", "PRIVATE KEY BLOCK-----"]:
     let header = text.find(marker, begin, limit - 1)
     if header >= 0:
-      return text.find("-----END ", header) < 0
-  false
+      if text.find("-----END ", header) < 0:
+        return begin
+  -1
+
+proc isPemBodyLine(text: string): bool =
+  var line = text
+  while line.len > 0 and line[^1] in {'\r', '\n'}:
+    line.setLen(line.len - 1)
+  if line.len == 0:
+    return true
+  if line.len > 128:
+    return false
+  # Allow a single leading diff marker ('+', '-', ' ') before PEM payload.
+  var start = 0
+  if line[0] in {'+', '-', ' '}:
+    start = 1
+  let body = line[start .. ^1]
+  if body.len == 0:
+    return true
+  for prefix in ["Proc-Type:", "DEK-Info:", "Version:", "Comment:", "Hash:", "Charset:"]:
+    if body.startsWith(prefix):
+      return true
+  for ch in body:
+    if ch notin {'A'..'Z', 'a'..'z', '0'..'9', '+', '/', '='}:
+      return false
+  true
 
 proc writeSpill(cap: ShellSpillCapture, text: string) =
   if text.len == 0:
     return
-  if cap.inPrivateKeyBlock:
-    if text.find("-----END ") >= 0:
-      cap.inPrivateKeyBlock = false
+  if not cap.safety.redactSecrets:
+    cap.file.write(text)
+    cap.appendSpillPreview(text)
     return
-  if beginsPrivateKeyBlock(text):
+  if cap.inPrivateKeyBlock:
+    let endAt = text.find("-----END ")
+    if endAt >= 0:
+      cap.inPrivateKeyBlock = false
+      cap.privateKeyLines = 0
+      let after = text.find("-----", endAt + 9)
+      if after >= 0:
+        let suffixStart = after + 5
+        if suffixStart < text.len:
+          let suffix = text[suffixStart .. ^1]
+          if suffix != "\n" and suffix != "\r\n":
+            let redactedSuffix = redactToolText(suffix, cap.safety)
+            if redactedSuffix.len > 0:
+              cap.file.write(redactedSuffix)
+              cap.appendSpillPreview(redactedSuffix)
+      return
+    if cap.privateKeyLines < ShellSpillMaxPrivateKeyLines and isPemBodyLine(text):
+      inc cap.privateKeyLines
+      return
+    # Unclosed header followed by non-PEM text or oversized block: stop suppressing.
+    cap.inPrivateKeyBlock = false
+    cap.privateKeyLines = 0
+  let begin = findUnclosedPrivateKeyBegin(text)
+  if begin >= 0:
     cap.inPrivateKeyBlock = true
-    let marker = "[REDACTED:private-key]\n"
-    cap.file.write(marker)
-    cap.appendSpillPreview(marker)
+    cap.privateKeyLines = 0
+    var emitted = ""
+    if begin > 0:
+      emitted.add(redactToolText(text[0 ..< begin], cap.safety))
+    emitted.add("[REDACTED:private-key]\n")
+    cap.file.write(emitted)
+    cap.appendSpillPreview(emitted)
     return
   let redacted = redactToolText(text, cap.safety)
   if redacted.len == 0:
@@ -214,19 +279,56 @@ proc feedShellSpill*(cap: ShellSpillCapture, chunk: string) =
   if cap.isNil or chunk.len == 0:
     return
   cap.pending.add(chunk)
-  while true:
-    let newline = cap.pending.find('\n')
+  var start = 0
+  while start < cap.pending.len:
+    let newline = cap.pending.find('\n', start)
     if newline < 0:
       break
-    var line = cap.pending[0 .. newline]
-    if line.len >= 2 and line[^2] == '\r':
-      line = line[0 ..< line.len - 2] & "\n"
+    var lineEnd = newline
+    if lineEnd > start and cap.pending[lineEnd - 1] == '\r':
+      dec lineEnd
+    var line = cap.pending[start ..< lineEnd]
+    line.add('\n')
     cap.writeSpill(line)
-    cap.pending = cap.pending[newline + 1 .. ^1]
+    start = newline + 1
+  if start > 0:
+    cap.pending = if start < cap.pending.len: cap.pending[start .. ^1] else: ""
   if cap.pending.len > ShellSpillPendingBytes:
-    let cut = utf8BoundaryBefore(cap.pending, cap.pending.len - ShellSpillRedactionOverlap)
+    let targetCut = cap.pending.len - ShellSpillRedactionOverlap
+    var cut = utf8BoundaryBefore(cap.pending, targetCut)
+    if cut == 0:
+      cut = targetCut
     cap.writeSpill(cap.pending[0 ..< cut])
     cap.pending = cap.pending[cut .. ^1]
+
+proc takeFirstLines(text: string, maxLines: int): string =
+  if maxLines <= 0 or text.len == 0:
+    return ""
+  var count = 0
+  var i = 0
+  while i < text.len:
+    if text[i] == '\n':
+      inc count
+      if count >= maxLines:
+        return text[0 .. i]
+    inc i
+  text
+
+proc takeLastLines(text: string, maxLines: int): string =
+  if maxLines <= 0 or text.len == 0:
+    return ""
+  var count = 0
+  var endIdx = text.len
+  if endIdx > 0 and text[endIdx - 1] == '\n':
+    dec endIdx
+  var i = endIdx - 1
+  while i >= 0:
+    if text[i] == '\n':
+      inc count
+      if count >= maxLines:
+        return text[i + 1 .. ^1]
+    dec i
+  text
 
 proc finishShellSpill*(cap: ShellSpillCapture): ShellSpillResult =
   if cap.isNil:
@@ -266,8 +368,11 @@ proc finishShellSpill*(cap: ShellSpillCapture): ShellSpillResult =
     if nextNewline >= 0 and nextNewline + 1 < cap.tail.len:
       t = nextNewline + 1
     tailText = cap.tail[t .. ^1]
+  if cap.totalLines > DefaultMaxLines:
+    headText = takeFirstLines(headText, DefaultMaxLines div 4)
+    tailText = takeLastLines(tailText, DefaultMaxLines div 2)
 
-  if headText.len + tailText.len >= cap.totalBytes:
+  if headText.len + tailText.len >= cap.totalBytes and cap.totalLines <= DefaultMaxLines:
     result.content = readFile(cap.path)
     removeFile(cap.path)
     return
@@ -488,7 +593,7 @@ proc execWriteTool(args: JsonNode, ctx: ToolContext): ToolOutput =
     let dir = parentDir(fullPath)
     if dir.len > 0 and not dirExists(dir):
       createDir(dir)
-    ctx.security.commitFileMutation(permit, content)
+    ctx.security.commitFileMutation(permit, content, expectedContent = before)
     var outp = okTextOutput("Successfully wrote " & $content.len & " bytes to " & rawPath)
     outp.mutations = @[FileMutation(
       path: fullPath,
@@ -771,7 +876,7 @@ proc prepareEditFilePlan(req: EditFileRequest, ctx: ToolContext, previewOnly: bo
       if fuzzy.count > 1:
         return (result.plan, label & ".oldText matched multiple locations (fuzzy) in " &
           req.displayPath & ". Include more surrounding context lines to make it unique.")
-      if fuzzy.trailingLf and not replacement.endsWith("\n") and
+      if replacement.len > 0 and fuzzy.trailingLf and not replacement.endsWith("\n") and
           fuzzy.endIdx <= normContent.len and fuzzy.endIdx > 0 and
           normContent[fuzzy.endIdx - 1] == '\n':
         replacement.add("\n")
@@ -798,7 +903,10 @@ proc execEditTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   let (requests, argError) = normalizeEditRequests(args)
   if argError.len > 0:
     return errorOutput(argError)
-  let previewOnly = args{"preview"}.getBool(false)
+  let previewNode = args{"preview"}
+  if not previewNode.isNil and previewNode.kind != JNull and previewNode.kind != JBool:
+    return errorOutput("Invalid 'preview' parameter: expected boolean.")
+  let previewOnly = if not previewNode.isNil and previewNode.kind == JBool: previewNode.getBool() else: false
 
   # Reject duplicates before permissions or reads so the same file is never
   # prompted or snapshotted twice.
@@ -873,20 +981,34 @@ proc execEditTool(args: JsonNode, ctx: ToolContext): ToolOutput =
       committed.add(i)
     except CatchableError as e:
       var rollbackFailures: seq[string] = @[]
+      var dirtyMutations: seq[FileMutation] = @[]
       for j in committed:
         try:
           ctx.security.commitFileMutation(plans[j].permit, plans[j].rawFile,
             expectedContent = some(plans[j].finalText))
         except CatchableError as rollbackError:
           rollbackFailures.add(plans[j].displayPath & ": " & rollbackError.msg)
+          let skipped = if plans[j].rawFile.len > MaxFileSnapshotBytes or
+              plans[j].finalText.len > MaxFileSnapshotBytes:
+              "file exceeds the snapshot size limit"
+            else:
+              ""
+          dirtyMutations.add(FileMutation(
+            path: plans[j].fullPath,
+            displayPath: plans[j].displayPath,
+            before: (if skipped.len == 0: some(plans[j].rawFile) else: none(string)),
+            after: (if skipped.len == 0: some(plans[j].finalText) else: none(string)),
+            skippedReason: skipped
+          ))
+      let rolledBack = committed.len - rollbackFailures.len
       var message = "Failed to write " & plans[i].displayPath & ": " & e.msg
-      if committed.len > 0:
-        message.add("\nRolled back " & $committed.len &
+      if rolledBack > 0:
+        message.add("\nRolled back " & $rolledBack &
           " file(s) written earlier in this call.")
       if rollbackFailures.len > 0:
         message.add("\nRollback failed for " & rollbackFailures.join("; ") &
           ". Inspect these files before retrying.")
-      return errorOutput(message)
+      return ToolOutput(content: @[textBlock(message)], isError: true, mutations: dirtyMutations)
 
   var mutations: seq[FileMutation] = @[]
   var totalBlocks = 0
@@ -1045,7 +1167,10 @@ proc execShellCommon(shellKind: string, exe: string, baseArgs: seq[string], args
       if ctx.abort.pollAbort(): return errorOutput("Command aborted by user")
       let id = ctx.shellTasks.start(rawCmd, spawnExe, ctx.cwd, spawnArgs, env, timeoutSec)
       return okTextOutput($(%*{"id": id, "status": "running"}))
-    let spill = newShellSpillCapture(shellKind, ctx.settings.safety)
+    let spillDir = if not ctx.security.isNil and ctx.security.sandboxTempDir.len > 0:
+        ctx.security.sandboxTempDir
+      else: ""
+    let spill = newShellSpillCapture(shellKind, ctx.settings.safety, tempDir = spillDir)
     let res = try:
       runProcessCapture(spawnExe, spawnArgs, ctx.cwd, env, timeoutSec, ctx.abort,
         onOutput = proc(chunk: string) =
@@ -1537,6 +1662,9 @@ proc makeToolSearchTool*(reg: ToolRegistry): AgentTool =
       if scored.len == 0:
         return okTextOutput("No matching tools found for query: " & query)
 
+      if not ctx.security.isNil and
+          (ctx.security.workspaceReadsOnly or ctx.security.sandboxMode == sandboxReadOnly):
+        return errorOutput("tool_search cannot activate external tools in read-only mode.")
       let count = min(limit, scored.len)
       var activated: seq[string] = @[]
       var lines: seq[string] = @["Loaded " & $count & " tool(s) for direct invocation:"]

@@ -569,7 +569,10 @@ proc mergeSettingsNode*(s: var NiyaSettings, node: JsonNode, baseDir: string, is
     assignBool(r, "enabled", s.retry.enabled)
     assignInt(r, "maxRetries", s.retry.maxRetries, 0)
     assignInt(r, "baseDelayMs", s.retry.baseDelayMs, 100)
-    assignInt(r, "maxAgentDelayMs", s.retry.maxDelayMs, 100)
+    if r.hasKey("maxDelayMs"):
+      assignInt(r, "maxDelayMs", s.retry.maxDelayMs, 100)
+    else:
+      assignInt(r, "maxAgentDelayMs", s.retry.maxDelayMs, 100)
     assignBool(r, "patient", s.retry.patient)
     assignInt(r, "patientMaxRetries", s.retry.patientMaxRetries, 1)
     assignInt(r, "patientMaxDelayMs", s.retry.patientMaxDelayMs, 100)
