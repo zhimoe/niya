@@ -4,7 +4,7 @@
 import std/[json, options, os, strutils]
 when defined(windows):
   import std/winlean
-import ./[types, config, trust, session, agent, runtime_factory, tools, release_info, utf8, cli_options, session_ops, turn_runner]
+import ./[question_json, types, config, trust, session, agent, runtime_factory, tools, release_info, utf8, cli_options, session_ops, turn_runner]
 
 const
   AcpProtocols = [1, 2]
@@ -28,7 +28,7 @@ type
     opts: AcpOptions
     inputBuffer: string
     version: int
-    initialized: bool
+    initialized, questionsEnabled: bool
     inputClosed: bool
     session: RuntimeBundle
     cwd: string
@@ -214,6 +214,9 @@ proc buildSession(state: AcpState, cwd: string, existing: SessionManager = nil):
     agentDir: state.opts.agentDir,
     projectTrusted: trusted,
     overrides: overrides,
+    askQuestion: (if state.questionsEnabled: AskQuestionCallback(proc(questions: seq[AskQuestionItem]): seq[AskQuestionAnswer] =
+      for q in questions: result.add(AskQuestionAnswer(id:q.id, question:q.question, cancelled:true)))
+      else: nil),
     securityPrompt: proc(action: PermissionAction, target, reason: string): PermissionDecision =
       state.askPermission(action, target, reason),
     sandboxMode: state.opts.sandboxMode,
@@ -333,6 +336,27 @@ proc askPermission(state: AcpState, action: PermissionAction, target, reason: st
     # Keep other traffic for the main loop.
     state.deferred.add(line)
 
+proc askQuestions(state: AcpState, questions: seq[AskQuestionItem]): seq[AskQuestionAnswer] =
+  for q in questions: result.add(AskQuestionAnswer(id:q.id, question:q.question, cancelled:true))
+  let id = %state.nextRequestId
+  inc state.nextRequestId
+  writeFrame(%*{"jsonrpc":"2.0","id":id,"method":"_niya/ask_question",
+    "params":{"sessionId":state.session.rt.session.id,"questions":questions}})
+  while not state.activeAbort.aborted:
+    let line = state.nextLine()
+    if line.len == 0: return
+    let node = try: parseJson(line)
+      except ValueError: continue
+    if node{"method"}.getStr in ["session/cancel", "$/cancel_request"]:
+      state.activeAbort.aborted = true
+      if node.hasKey("id"): sendResult(node["id"], newJObject())
+      return
+    if node{"method"}.isNil and node{"id"} == id:
+      try: result = validateAnswers(%questions, node{"result","answers"})
+      except ValueError: discard
+      return
+    state.deferred.add(line)
+
 proc drainDuringPrompt(state: AcpState) =
   while true:
     let line = state.tryNextLine()
@@ -430,6 +454,7 @@ proc handlePrompt(state: AcpState, id: JsonNode, params: JsonNode) =
         "sessionUpdate": "tool_call_update",
         "toolCallId": ev.endToolCallId,
         "status": (if ev.toolOutput.isError: "failed" else: "completed"),
+        "_meta":{"diff":ev.toolOutput.diff,"fullOutputPath":ev.toolOutput.fullOutputPath},
         "rawOutput": collectText(ev.toolOutput.content)
       })
     of aekRunEnd:
@@ -453,6 +478,7 @@ proc handlePrompt(state: AcpState, id: JsonNode, params: JsonNode) =
     extraImages = blocks.images,
     literalPrompt = true,
     abort = state.activeAbort,
+    bridgeAsk = state.questionsEnabled,
     bridgePermission = true
   )
   try:
@@ -464,6 +490,8 @@ proc handlePrompt(state: AcpState, id: JsonNode, params: JsonNode) =
       if not modal.isNil and modal.kind == tikPermission:
         let decision = state.askPermission(modal.action, modal.target, modal.reason)
         runner.replyPermission(modal, decision)
+      elif not modal.isNil and modal.kind == tikAskQuestion:
+        runner.replyAsk(modal, state.askQuestions(modal.questions))
       drainDuringPrompt(state)
       if runner.isFinished():
         for ev in runner.drainEvents():
@@ -514,7 +542,10 @@ proc handleInitialize(state: AcpState, id: JsonNode, params: JsonNode) =
     return
   state.version = selected
   state.initialized = true
-  sendResult(id, state.versionResponse)
+  state.questionsEnabled = params{"_meta","niya","questions"}.getBool
+  let response = state.versionResponse
+  response["_meta"] = %*{"niya":{"questions":true,"diff":true}}
+  sendResult(id, response)
 
 proc handleSessionNew(state: AcpState, id: JsonNode, params: JsonNode) =
   let cwd = params{"cwd"}.getStr("")

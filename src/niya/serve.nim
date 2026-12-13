@@ -1,9 +1,13 @@
 # Local HTTP API + SSE. One worker thread per session; the async loop only routes.
 
 import std/[asynchttpserver, asyncdispatch, asyncnet, atomics, deques, httpcore, json, locks,
-            net, options, os, strutils, sysrand, tables, times, uri]
-import ./[types, config, trust, provider, session, agent, runtime_factory, event_json,
-          state_json, release_info, rewind, utf8, cli_options, session_ops]
+            net, options, os, sets, sequtils, strutils, sysrand, tables, times, uri]
+when defined(windows):
+  from std/winlean import openProcess, closeHandle, waitForSingleObject, getStdHandle, STD_INPUT_HANDLE
+else:
+  from std/posix import kill, Pid, SIGTERM, signal, ESRCH
+import ./[question_json, file_snapshots, skills, process_io, types, config, trust, provider, session, agent, runtime_factory, event_json,
+          state_json, release_info, rewind, utf8, cli_options, session_ops, workspace_diff, subagents, mcp]
 
 const
   SseHistoryLimit* = 512
@@ -22,15 +26,14 @@ type
     security: Option[SecurityMode]
     sandboxMode: SandboxMode
     noMcp, subagentsEnabled, allowRemote, tokenGenerated: bool
-    maxSessions: int
+    maxSessions, timeout, parentPid: int
+    printReady, stdinClose: bool
+    roots: seq[string]
 
   DialogInfo = ref object
     resolved: Atomic[bool]
     decision: string
-    kind: string
-    action: string
-    target: string
-    reason: string
+    payload, answers: string
 
   SseSubscriber = object
     channel: Channel[string]
@@ -54,12 +57,10 @@ type
   SessionMetadata = object
     modelId: string
     modelProvider: string
-    thinkingLevel: string
-    securityMode: string
-    planMode: bool
+    tree, stats: string
     messageCount: int
     sessionPath: string
-    goalJson: string
+    goalJson, stateJson, messages, leaf, name, created, updated, changes: string
 
   HttpSession = ref object
     id: string
@@ -82,7 +83,9 @@ type
     eventSeq: int
     eventHistory: Deque[tuple[id: int, payload: string]]
     dialogs: Table[string, DialogInfo]
-    dialogsLock: Lock
+    timeout: int
+    streaming, compacting: Atomic[bool]
+    draft, thinking, workspaceDiff: string
     nextDialogId: int
     thread: Thread[HttpSession]
 
@@ -111,8 +114,20 @@ proc respondRawJson(req: Request, code: HttpCode, body: string) {.async.} =
   await req.respond(code, body,
     newHttpHeaders({"Content-Type": "application/json"}))
 
-proc respondError(req: Request, code: HttpCode, message: string) {.async.} =
-  await respondJson(req, code, %*{"error": message})
+proc errorCode(status: int): string =
+  case status
+  of 401: "unauthorized"
+  of 403: "forbidden"
+  of 404, 410: "not_found"
+  of 405: "unsupported"
+  of 409: "busy"
+  of 422: "not_a_git_worktree"
+  of 429, 503: "queue_full"
+  of 500: "internal"
+  else: "invalid_request"
+
+proc respondError(req: Request, code: HttpCode, message: string, reason = "") {.async.} =
+  await respondJson(req, code, %*{"error": message, "code": (if reason.len > 0: reason else: errorCode(int(code)))})
 
 proc statusForOpError(kind: SessionOpErrorKind): int =
   case kind
@@ -126,7 +141,7 @@ proc replyOk(node: JsonNode, status = 200): WorkerReply =
   WorkerReply(status: status, body: encodeJsonUtf8(node))
 
 proc replyErr(status: int, message: string): WorkerReply =
-  WorkerReply(status: status, body: encodeJsonUtf8(%*{"error": message}))
+  WorkerReply(status: status, body: encodeJsonUtf8(%*{"error": message, "code": errorCode(status)}))
 
 proc safeTokenEquals(a, b: string): bool =
   if a.len != b.len:
@@ -173,32 +188,61 @@ proc originAllowed(req: Request): bool =
   let host = header(req, "host")
   origin in ["http://" & host, "https://" & host]
 
+proc providerOrigin(raw: string): string =
+  let url = parseUri(raw)
+  if url.hostname.len > 0:
+    result = url.scheme & "://" & url.hostname
+    if url.port.len > 0: result.add(":" & url.port)
+
 proc refreshSessionMeta(session: HttpSession) =
   ## Must be called only before worker start or from the owning worker thread.
   let rt = session.bundle.rt
   let modelId = rt.currentModel.id
   let modelProvider = rt.currentModel.provider
-  let thinking = $rt.thinkingLevel
-  let secMode = if not rt.security.isNil: $rt.security.mode else: "auto"
-  let isPlan = rt.planMode
-  let msgCount = rt.session.entries.len
+  let context = rt.session.buildActiveContext().messages
+  let msgCount = context.len
+  let state = buildRpcStateJson(rt)
+  state["contextUsage"] = buildContextUsageJson(rt, context)
+  state["model"]["baseUrl"] = %providerOrigin(rt.currentModel.baseUrl)
+  state["plan"] = opGetPlan(rt)
+  state["plan"]["pendingApproval"] = %(rt.planMode and rt.lastPlanText.len > 0 and
+    rt.planDraftVersion > state["plan"]{"approvedVersion"}.getInt)
+  let messages = newJArray()
+  for msg in context: messages.add(msg.toJson())
+  let changes = newJArray()
+  var mutations = initTable[string, JsonNode]()
+  let store = openFileSnapshotStore(rt.session)
+  if store.isSome:
+    for change in store.get.loadIndex():
+      if change.outside: continue
+      let status = if not change.existedBefore: "added" elif not change.existedAfter: "deleted" else: "modified"
+      mutations.mgetOrPut(change.entryId, newJArray()).add(%*{"path":change.rel,"status":status})
+
+  for entry in rt.session.activeBranchEntries():
+    if entry.kind == sekMessage and entry.message.role == mrToolResult:
+      let msg = entry.message.toJson()
+      if entry.id in mutations: msg["mutations"] = mutations[entry.id]
+      if entry.id in mutations or msg{"diff"}.getStr.len > 0 or msg{"fullOutputPath"}.getStr.len > 0:
+        msg["entryId"] = %entry.id
+        changes.add(msg)
   let sessionPath = rt.session.filePath
   let goalJson = encodeJsonUtf8(%*{"goal": opGetGoal(rt)})
-  acquire(session.metaLock)
-  session.meta = SessionMetadata(
+  let meta = SessionMetadata(
+    tree: encodeJsonUtf8(opGetTree(rt)), stats: encodeJsonUtf8(opGetSessionStats(rt)),
+    name: rt.session.displayName, created: rt.session.createdAtIso,
+    updated: (if rt.session.entries.len > 0: rt.session.entries[^1].timestamp else: rt.session.createdAtIso),
+    stateJson: encodeJsonUtf8(state), messages: encodeJsonUtf8(messages),
+    leaf: rt.session.leafId, changes: encodeJsonUtf8(changes),
     modelId: modelId,
     modelProvider: modelProvider,
-    thinkingLevel: thinking,
-    securityMode: secMode,
-    planMode: isPlan,
     messageCount: msgCount,
     sessionPath: sessionPath,
     goalJson: goalJson
   )
-  release(session.metaLock)
+  withLock session.metaLock:
+    session.meta = meta
 
-proc publish(session: HttpSession, payload: string) =
-  acquire(session.subscribersLock)
+proc publishLocked(session: HttpSession, payload: string) =
   inc session.eventSeq
   let eventId = session.eventSeq
   let framed = $eventId & "\t" & payload
@@ -210,7 +254,12 @@ proc publish(session: HttpSession, payload: string) =
       sub.overflowed.store(true, moRelease)
       discard sub.droppedCount.fetchAdd(1, moRelaxed)
       sub.lastDroppedId.store(eventId, moRelease)
-  release(session.subscribersLock)
+
+proc publish(session: HttpSession, payload: string) =
+  withLock session.subscribersLock:
+    session.publishLocked(payload)
+
+proc snapshotLocked(session: HttpSession): string
 
 proc subscribe(session: HttpSession, lastEventId: Option[int]): tuple[
     subscriber: ptr SseSubscriber,
@@ -234,9 +283,12 @@ proc subscribe(session: HttpSession, lastEventId: Option[int]): tuple[
       result.historyGap = true
     elif session.eventHistory.len == 0 and requested < session.eventSeq:
       result.historyGap = true
+    if requested > session.eventSeq: result.historyGap = true
     for item in session.eventHistory:
       if item.id > requested:
         result.replay.add($item.id & "\t" & item.payload)
+  if lastEventId.isNone or result.historyGap:
+    result.replay = @[$session.eventSeq & "\t" & session.snapshotLocked()]
   release(session.subscribersLock)
   result.subscriber = sub
 
@@ -254,92 +306,133 @@ proc unsubscribe(session: HttpSession, sub: ptr SseSubscriber) =
   sub.channel.close()
   deallocShared(sub)
 
-proc newDialog(session: HttpSession, kind, action, target, reason: string):
-    tuple[id: string, dialog: DialogInfo] =
-  let dialog = DialogInfo(kind: kind, action: action, target: target, reason: reason)
-  dialog.resolved.store(false, moRelaxed)
-  acquire(session.dialogsLock)
-  inc session.nextDialogId
-  let id = "dlg-" & $session.nextDialogId
-  session.dialogs[id] = dialog
-  release(session.dialogsLock)
-  (id, dialog)
-
-proc removeDialog(session: HttpSession, id: string, dialog: DialogInfo) =
-  acquire(session.dialogsLock)
-  if session.dialogs.hasKey(id) and session.dialogs[id] == dialog:
+proc resolveDialog(session: HttpSession, id, decision: string, answers: JsonNode = nil): bool =
+  withLock session.subscribersLock:
+    if not session.dialogs.hasKey(id): return false
+    let dialog = session.dialogs[id]
+    let payload = parseJson(dialog.payload)
+    if decision notin ["timeout", "cancel"]:
+      if payload["kind"].getStr == "question":
+        discard validateAnswers(payload["questions"], answers)
+        dialog.answers = encodeJsonUtf8(answers)
+      elif decision notin ["allow", "allow_session", "deny"] or
+          (decision == "allow_session" and payload["sessionPermissionLabel"].getStr.len == 0):
+        raise newException(ValueError, "Invalid permission decision")
+    dialog.decision = decision
     session.dialogs.del(id)
-  release(session.dialogsLock)
+    session.publishLocked(encodeJsonUtf8(%*{"type":"dialog_resolved", "dialogId":id,
+      "decision":decision, "reason":decision}))
+    dialog.resolved.store(true, moRelease)
+    return true
 
-proc sessionPermissionOption(action: string): string =
-  for candidate in PermissionAction:
-    if action == $candidate:
-      return candidate.sessionPermissionLabel()
-
-proc resolveDialog(session: HttpSession, id, decision: string): bool =
-  acquire(session.dialogsLock)
-  if not session.dialogs.hasKey(id):
-    release(session.dialogsLock)
-    return false
-  let dialog = session.dialogs[id]
-  if decision == "allow_session" and sessionPermissionOption(dialog.action).len == 0:
-    release(session.dialogsLock)
-    raise newException(ValueError, "This dialog does not offer session approval")
-  dialog.decision = decision
-  dialog.resolved.store(true, moRelease)
-  session.dialogs.del(id)
-  release(session.dialogsLock)
-  true
+proc dialogsLocked(session: HttpSession): JsonNode =
+  result = newJArray()
+  for dialog in session.dialogs.values: result.add(parseJson(dialog.payload))
 
 proc listDialogs(session: HttpSession): JsonNode =
-  result = newJArray()
-  acquire(session.dialogsLock)
-  for id, dialog in session.dialogs:
-    result.add(%*{"dialogId": id, "kind": dialog.kind, "action": dialog.action,
-      "target": dialog.target, "reason": dialog.reason,
-      "sessionPermissionLabel": sessionPermissionOption(dialog.action)})
-  release(session.dialogsLock)
+  withLock session.subscribersLock: result = session.dialogsLocked()
+
+proc waitDialog(session: HttpSession, payload: JsonNode): DialogInfo =
+  result = DialogInfo()
+  var id: string
+  withLock session.subscribersLock:
+    inc session.nextDialogId
+    id = "dlg-" & $session.nextDialogId
+    payload["type"] = %"dialog"
+    payload["dialogId"] = %id
+    result.payload = encodeJsonUtf8(payload)
+    session.dialogs[id] = result
+    session.publishLocked(result.payload)
+  let deadline = epochTime() + session.timeout.float
+  while not result.resolved.load(moAcquire):
+    if session.closing.load(moAcquire) or session.abort.aborted:
+      discard session.resolveDialog(id, "cancel")
+    elif session.timeout > 0 and epochTime() >= deadline:
+      discard session.resolveDialog(id, "timeout")
+    else: sleep(20)
 
 proc httpPermission(session: HttpSession, action: PermissionAction,
                     target, reason: string): PermissionDecision =
-  if session.closed.load(moAcquire) or session.closing.load(moAcquire):
-    return pdDeny
-  let (id, dialog) = newDialog(session, "permission", $action, target, reason)
-  try:
-    publish(session, encodeJsonUtf8(%*{
-      "type": "dialog",
-      "dialogId": id,
-      "kind": "permission",
-      "action": $action,
-      "target": target,
-      "reason": reason,
-      "sessionPermissionLabel": action.sessionPermissionLabel()
-    }))
-    let deadline = epochTime() + 60
-    while epochTime() < deadline:
-      if dialog.resolved.load(moAcquire):
-        acquire(session.dialogsLock)
-        let decision = dialog.decision
-        release(session.dialogsLock)
-        return (case decision
-          of "allow": pdAllow
-          of "allow_session": pdAllowSession
-          else: pdDeny)
-      if session.closed.load(moAcquire) or session.closing.load(moAcquire):
-        return pdDeny
-      if session.abort.aborted:
-        return pdDeny
-      sleep(20)
-    pdDeny
-  finally:
-    removeDialog(session, id, dialog)
+  let dialog = session.waitDialog(%*{"kind":"permission", "action": $action,
+    "target":target, "reason":reason, "sessionPermissionLabel":action.sessionPermissionLabel()})
+  case dialog.decision
+  of "allow": pdAllow
+  of "allow_session": pdAllowSession
+  else: pdDeny
+
+proc httpQuestions(session: HttpSession, questions: seq[AskQuestionItem]): seq[AskQuestionAnswer] =
+  let payload = %*{"kind":"question", "questions":questions}
+  let dialog = session.waitDialog(payload)
+  if dialog.answers.len > 0: return validateAnswers(payload["questions"], parseJson(dialog.answers))
+  for q in questions:
+    result.add(AskQuestionAnswer(id: q.id, question: q.question, cancelled: true))
+
+proc publishRecord(session: HttpSession, record: JsonNode) =
+  withLock session.subscribersLock:
+    case record["type"].getStr
+    of "text_delta": session.draft.add(record["delta"].getStr)
+    of "thinking_delta": session.thinking.add(record["delta"].getStr)
+    of "compaction_start": session.compacting.store(true)
+    of "compaction_end":
+      session.compacting.store(false)
+      {.cast(gcsafe).}: refreshSessionMeta(session)
+    of "message_end", "turn_end", "agent_end":
+      session.draft = ""
+      session.thinking = ""
+      {.cast(gcsafe).}: refreshSessionMeta(session)
+    else: discard
+    session.publishLocked(encodeJsonUtf8(record))
 
 proc sendWorkerReply(req: WorkerRequest, reply: WorkerReply) =
   if not req.replyBox.isNil:
     req.replyBox.reply = reply
     req.replyBox.ready.store(true, moRelease)
 
+type ResourceSettings = object
+  skills: seq[Skill]
+  templates: seq[PromptTemplate]
+  tools, discoverable, servers, disabled: HashSet[string]
+
+proc resources(rt: AgentRuntime, settings: var ResourceSettings, args: JsonNode): WorkerReply =
+  # Overrides can only narrow the loadout selected by configuration and trust.
+  let catalog = %*{"skills":settings.skills.mapIt(it.name), "templates":settings.templates.mapIt(it.name),
+    "tools":toSeq(settings.tools + settings.discoverable), "mcp":toSeq(settings.servers)}
+  if args.len > 0:
+    if rt.planMode: return replyErr(409, "Exit Plan Mode before changing resources")
+    let kind = args{"kind"}.getStr
+    let name = args{"name"}.getStr
+    if not catalog.hasKey(kind) or %name notin catalog[kind] or
+        args{"enabled"}.isNil or args["enabled"].kind != JBool:
+      return replyErr(400, "Invalid resource")
+    let key = kind & "/" & name
+    if args["enabled"].getBool: settings.disabled.excl(key)
+    else: settings.disabled.incl(key)
+    let disabled = settings.disabled
+    rt.skills = settings.skills.filterIt("skills/" & it.name notin disabled)
+    rt.promptTemplates = settings.templates.filterIt("templates/" & it.name notin disabled)
+    var excluded: HashSet[string]
+    for tool in settings.tools + settings.discoverable:
+      if "tools/" & tool in disabled: excluded.incl(tool)
+    for server in settings.servers:
+      let connection = rt.mcpManager.servers[server]
+      if "mcp/" & server in disabled:
+        connection.state = mcsDisabled
+        for tool in connection.remoteTools: excluded.incl(tool.qualifiedName)
+      elif connection.state == mcsDisabled:
+        connection.state = mcsConnected
+    rt.toolRegistry.activeNames = settings.tools - excluded
+    rt.toolRegistry.discoverableNames = settings.discoverable - excluded
+  catalog["disabled"] = %toSeq(settings.disabled)
+  catalog["activeTools"] = %toSeq(rt.toolRegistry.activeNames)
+  replyOk(catalog)
+
 proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
+  let runtime = session.bundle.rt
+  var settings = ResourceSettings(skills:runtime.skills, templates:runtime.promptTemplates,
+    tools:runtime.toolRegistry.activeNames, discoverable:runtime.toolRegistry.discoverableNames)
+  if not runtime.mcpManager.isNil:
+    for name, server in runtime.mcpManager.servers:
+      if server.state == mcsConnected: settings.servers.incl(name)
   try:
     while not session.closing.load(moAcquire):
       let req = session.commands.recv()
@@ -360,12 +453,8 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
       of "prompt":
         session.busy.store(true, moRelease)
         let emit = proc(record: JsonNode) =
-          publish(session, encodeJsonUtf8(record))
-        let baseOnEvent = makeJsonEventPrinter(emit)
-        let onEvent = proc(ev: AgentEvent) =
-          baseOnEvent(ev)
-          if ev.kind in {aekMessage, aekRunEnd}:
-            {.cast(gcsafe).}: refreshSessionMeta(session)
+          session.publishRecord(record)
+        let onEvent = makeJsonEventPrinter(emit)
         var images: seq[ContentBlock] = @[]
         let imageNodes = payload{"images"}
         if not imageNodes.isNil and imageNodes.kind == JArray:
@@ -382,12 +471,14 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
         except CatchableError as e:
           publish(session, encodeJsonUtf8(%*{"type": "error", "message": e.msg}))
         finally:
+          session.streaming.store(false)
+          session.compacting.store(false)
           session.busy.store(false, moRelease)
 
       of "compact":
         session.abort.aborted = false
         let emit = proc(record: JsonNode) =
-          publish(session, encodeJsonUtf8(record))
+          session.publishRecord(record)
         let onEvent = makeJsonEventPrinter(emit)
         try:
           {.cast(gcsafe).}:
@@ -402,6 +493,34 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
         except CatchableError as e:
           publish(session, encodeJsonUtf8(%*{"type": "error", "message": e.msg}))
           sendWorkerReply(req, replyErr(500, e.msg))
+
+      of "rename", "entries", "export", "diff", "resources":
+        {.cast(gcsafe).}:
+          let rt = session.bundle.rt
+          try:
+            case req.op
+            of "rename":
+              let res = opSetSessionName(rt, payload["name"].getStr)
+              if res.ok:
+                refreshSessionMeta(session)
+                sendWorkerReply(req, replyOk(newJObject()))
+              else: sendWorkerReply(req, replyErr(500, "Rename failed"))
+            of "entries":
+              let since = payload{"sinceEntryId"}.getStr
+              let res = opGetEntries(rt, if since.len > 0: some(since) else: none(string))
+              sendWorkerReply(req, if res.ok: replyOk(res.value) else: replyErr(404, "Unknown entry"))
+            of "export":
+              sendWorkerReply(req, replyOk(%*{"markdown":rt.session.exportSessionMarkdown()}))
+            of "diff":
+              let sections = readWorkspaceDiff(session.cwd, rt.security)
+              let reply = replyOk(%*{"scope":"workspace","sections":sections,"partial":false})
+              withLock session.metaLock: session.workspaceDiff = reply.body
+              sendWorkerReply(req, reply)
+            else:
+              sendWorkerReply(req, resources(rt, settings, payload))
+          except CatchableError:
+            sendWorkerReply(req, if req.op == "diff": replyErr(422, "Cannot read Git worktree")
+              else: replyErr(500, "Session operation failed"))
 
       of "messages":
         {.cast(gcsafe).}:
@@ -613,7 +732,6 @@ proc tryReleaseSessionResources(session: HttpSession) =
     session.commands.close()
     deinitLock(session.metaLock)
     deinitLock(session.subscribersLock)
-    deinitLock(session.dialogsLock)
     session.bundle = nil
 
 proc callWorker(session: HttpSession, op: string, payload: JsonNode = newJObject(),
@@ -631,6 +749,7 @@ proc callWorker(session: HttpSession, op: string, payload: JsonNode = newJObject
       if session.busy.exchange(true, moAcquireRelease):
         return replyErr(409, "Session is busy")
       acquiredBusy = true
+      if op == "compact": session.compacting.store(true)
     let req = WorkerRequest(op: op, payload: encodeJsonUtf8(payload), replyBox: replyBox)
     if not session.commands.trySend(req):
       return replyErr(503, "Session queue is full")
@@ -644,34 +763,46 @@ proc callWorker(session: HttpSession, op: string, payload: JsonNode = newJObject
       await sleepAsync(5)
   finally:
     if acquiredBusy:
+      if op == "compact": session.compacting.store(false)
       session.busy.store(false, moRelease)
     discard session.activeWorkerCalls.fetchSub(1, moRelease)
     tryReleaseSessionResources(session)
 
-proc buildHttpSession(state: ServeState, cwd: string, existingSessionPath = ""): HttpSession =
+proc allowed(opts: ServeOptions, path: string): bool =
+  if isPathWithinDir(opts.workspace, path): return true
+  for root in opts.roots:
+    if isPathWithinDir(root, path): return true
+
+proc buildHttpSession(state: ServeState, cwd: string, existingSessionPath = "", name = ""): HttpSession =
   if not dirExists(cwd):
     raise newException(IOError, "Working directory does not exist: " & cwd)
-  if state.opts.workspace.len > 0 and not isPathWithinDir(state.opts.workspace, cwd):
+  if not state.opts.allowed(cwd):
     raise newException(IOError, "cwd is outside the allowed workspace")
   let preCfg = loadConfigBundle(cwd, state.opts.agentDir, projectTrusted = false, loadContext = false)
   let trusted = resolveProjectTrust(cwd, state.opts.agentDir, preCfg.settings.defaultProjectTrust)
   let cfg = loadConfigBundle(cwd, state.opts.agentDir, projectTrusted = trusted, loadContext = true)
   let session =
     if existingSessionPath.len > 0:
-      loadSessionFile(existingSessionPath, persist = true)
+      let opened = loadSessionFile(existingSessionPath, persist = true)
+      if not pathsEqualPlatform(safeCanonicalPath(opened.cwd), safeCanonicalPath(cwd)):
+        opened.close()
+        raise newException(IOError, "Session workspace mismatch")
+      opened
     else:
-      newSessionManager(cwd, resolveSessionsRoot(cfg, ""), persist = true)
-  let httpSession = HttpSession(cwd: cwd, abort: newAbortFlag())
+      newSessionManager(cwd, resolveSessionsRoot(cfg, ""), persist = true, customSessionId = genSessionUuid(), sessionName = name)
+  let httpSession = HttpSession(cwd: cwd, timeout: state.opts.timeout, abort: newAbortFlag())
   httpSession.commands.open(32)
   initLock(httpSession.metaLock)
   initLock(httpSession.subscribersLock)
-  initLock(httpSession.dialogsLock)
   httpSession.dialogs = initTable[string, DialogInfo]()
   let buildOptions = RuntimeBuildOptions(
     cwd: cwd,
     agentDir: state.opts.agentDir,
     projectTrusted: trusted,
     overrides: RuntimeConfigOverrides(securityMode: state.opts.security),
+    additionalDirs: state.opts.roots,
+    askQuestion: proc(questions: seq[AskQuestionItem]): seq[AskQuestionAnswer] =
+      httpQuestions(httpSession, questions),
     securityPrompt: proc(action: PermissionAction, target, reason: string): PermissionDecision =
       httpPermission(httpSession, action, target, reason),
     sandboxMode: state.opts.sandboxMode,
@@ -698,26 +829,41 @@ proc buildHttpSession(state: ServeState, cwd: string, existingSessionPath = ""):
     httpSession.commands.close()
     deinitLock(httpSession.metaLock)
     deinitLock(httpSession.subscribersLock)
-    deinitLock(httpSession.dialogsLock)
     raise
   result = httpSession
 
-proc sessionDescriptor(session: HttpSession): JsonNode =
-  acquire(session.metaLock)
-  let m = session.meta
-  release(session.metaLock)
-  %*{
-    "sessionId": session.id,
-    "cwd": session.cwd,
-    "model": m.modelId,
-    "modelProvider": m.modelProvider,
-    "thinkingLevel": m.thinkingLevel,
-    "securityMode": m.securityMode,
-    "planMode": m.planMode,
-    "busy": session.busy.load(moAcquire),
-    "messageCount": m.messageCount,
-    "sessionPath": m.sessionPath
-  }
+proc metadata(session: HttpSession): SessionMetadata =
+  withLock session.metaLock: result = session.meta
+
+proc sessionState(session: HttpSession, descriptor = false): JsonNode =
+  let m = session.metadata()
+  result = parseJson(m.stateJson)
+  if descriptor:
+    result["model"] = %m.modelId
+    result["modelProvider"] = %m.modelProvider
+  result["cwd"] = %session.cwd
+  result["name"] = %m.name
+  result["createdAt"] = %m.created
+  result["updatedAt"] = %m.updated
+  result["sessionPath"] = %m.sessionPath
+  result["messageCount"] = %m.messageCount
+  result["busy"] = %session.busy.load()
+  result["isStreaming"] = %session.streaming.load()
+  result["isCompacting"] = %session.compacting.load()
+  let queue = session.bundle.rt.queuedTexts()
+  result["pendingMessageCount"] = %(queue.steering.len + queue.followUp.len)
+  if not descriptor:
+    result["steering"] = %queue.steering
+    result["followUp"] = %queue.followUp
+
+proc sessionDescriptor(session: HttpSession): JsonNode = session.sessionState(true)
+
+proc snapshotLocked(session: HttpSession): string =
+  let m = session.metadata()
+  encodeJsonUtf8(%*{"type":"snapshot","eventId":session.eventSeq,
+    "session":session.sessionDescriptor(), "state":session.sessionState(),
+    "messages":parseJson(m.messages), "leafId":m.leaf, "dialogs":session.dialogsLocked(),
+    "draft": {"text":session.draft, "thinking":session.thinking}})
 
 proc findSession(state: ServeState, id: string): HttpSession =
   state.sessions.getOrDefault(id)
@@ -726,7 +872,7 @@ type
   SessionBuildJob = ref object
     state: ServeState
     cwd: string
-    existingSessionPath: string
+    existingSessionPath, name: string
     done: Atomic[bool]
     session: HttpSession
     errorMsg: string
@@ -734,16 +880,16 @@ type
 proc buildSessionWorker(job: SessionBuildJob) {.thread, gcsafe.} =
   try:
     {.cast(gcsafe).}:
-      job.session = buildHttpSession(job.state, job.cwd, job.existingSessionPath)
+      job.session = buildHttpSession(job.state, job.cwd, job.existingSessionPath, job.name)
   except CatchableError as e:
     job.errorMsg = e.msg
   finally:
     {.cast(gcsafe).}: cleanupThreadAsyncDispatcher()
     job.done.store(true, moRelease)
 
-proc buildHttpSessionAsync(state: ServeState, cwd: string, existingSessionPath = ""): Future[HttpSession] {.async.} =
+proc buildHttpSessionAsync(state: ServeState, cwd: string, existingSessionPath = "", name = ""): Future[HttpSession] {.async.} =
   ## Run blocking config/MCP initialization off the async HTTP event loop.
-  let job = SessionBuildJob(state: state, cwd: cwd, existingSessionPath: existingSessionPath)
+  let job = SessionBuildJob(state: state, cwd: cwd, existingSessionPath: existingSessionPath, name: name)
   job.done.store(false, moRelaxed)
   var thr: Thread[SessionBuildJob]
   createThread(thr, buildSessionWorker, job)
@@ -764,7 +910,8 @@ proc closeHttpSession(state: ServeState, session: HttpSession) {.async.} =
       await sleepAsync(10)
       inc waitClosed
     return
-  state.sessions.del(session.id)
+  if state.sessions.getOrDefault(session.id) == session:
+    state.sessions.del(session.id)
   if not session.workerDone.load(moAcquire):
     session.abort.aborted = true
     var closeSent = session.commands.trySend(WorkerRequest(op: "close"))
@@ -834,7 +981,7 @@ proc handleEvents(state: ServeState, req: Request, session: HttpSession) {.async
         "oldestAvailableId": subscription.oldestAvailableId,
         "latestEventId": subscription.latestEventId
       })
-      if not await sendSseChunk(req.client, "id: " & $subscription.latestEventId & "\ndata: " & resync & "\n\n"):
+      if not await sendSseChunk(req.client, "data: " & resync & "\n\n"):
         return
     for framed in subscription.replay:
       let tab = framed.find('\t')
@@ -853,7 +1000,12 @@ proc handleEvents(state: ServeState, req: Request, session: HttpSession) {.async
           "droppedCount": dropped,
           "latestEventId": latest
         })
-        if not await sendSseChunk(req.client, "id: " & $latest & "\ndata: " & resync & "\n\n"):
+        var replacement: string
+        withLock session.subscribersLock:
+          while subscription.subscriber.channel.tryRecv().dataAvailable: discard
+          subscription.subscriber.overflowed.store(false)
+          replacement = "id: " & $session.eventSeq & "\ndata: " & session.snapshotLocked()
+        if not await sendSseChunk(req.client, "data: " & resync & "\n\n" & replacement & "\n\n"):
           break
       let (available, framed) = subscription.subscriber.channel.tryRecv()
       if available:
@@ -873,6 +1025,33 @@ proc handleEvents(state: ServeState, req: Request, session: HttpSession) {.async
     discard session.activeSubscribers.fetchSub(1, moRelease)
     tryReleaseSessionResources(session)
 
+proc capabilities(opts: ServeOptions): JsonNode =
+  %*{"protocolVersion":1,"niyaVersion":NiyaVersion,"workspace":opts.workspace,
+    "additionalDirs":opts.roots,"subagentsEnabled":opts.subagentsEnabled,
+    "features":["sessions.resume","sessions.rename","sessions.search","sessions.history",
+      "sessions.delete","sessions.export","entries","state","snapshot","steer","followup","queue",
+      "dialogs.permissions","dialogs.questions","changes.workspace","changes.session",
+      "rewind","usage","images","plan","tasks","subagents.partial","providers","resources","resources.toggle","events"],
+    "limits":{"maxSessions":opts.maxSessions,"sseHistory":SseHistoryLimit,
+      "sseQueue":SseSubscriberQueueSize,"maxSubscribers":MaxSseSubscribersPerSession,
+      "maxBodyBytes":8388608,"permissionTimeoutMs":opts.timeout * 1000}}
+
+proc globalEvents(state: ServeState, req: Request) {.async.} =
+  if not await sendSseChunk(req.client, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n"): return
+  var previous = ""
+  var ping = epochTime()
+  while not state.stop.load():
+    let items = newJArray()
+    for sess in state.sessions.values:
+      items.add(sess.sessionDescriptor())
+    let data = encodeJsonUtf8(%*{"type":"sessions","sessions":items})
+    if data != previous or epochTime() - ping > 15:
+      if not await sendSseChunk(req.client, "data: " & data & "\n\n"): break
+      previous = data
+      ping = epochTime()
+    await sleepAsync(250)
+  req.client.close()
+
 proc handleRequest(state: ServeState, req: Request) {.async.} =
   try:
     if not hostAllowed(state, header(req, "host")):
@@ -887,13 +1066,19 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
 
     let path = req.url.path
     if path == "/v1/health":
-      await respondJson(req, Http200, %*{"status": "ok", "version": NiyaVersion})
+      await respondJson(req, Http200, %*{"status": "ok", "version": NiyaVersion, "protocolVersion":1, "capabilities":"/v1/capabilities"})
       return
     if not path.startsWith("/v1/"):
       await respondError(req, Http404, "Not found")
       return
 
-    if path == "/v1/models" and req.reqMethod == HttpGet:
+    if path == "/v1/capabilities" and req.reqMethod == HttpGet:
+      await respondJson(req, Http200, capabilities(state.opts))
+      return
+    if path == "/v1/events" and req.reqMethod == HttpGet:
+      await globalEvents(state, req)
+      return
+    if path in ["/v1/models", "/v1/providers"] and req.reqMethod == HttpGet:
       var models = newJArray()
       let preCfg = loadConfigBundle(state.opts.workspace, state.opts.agentDir,
         projectTrusted = false, loadContext = false)
@@ -902,18 +1087,29 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
       let cfg = loadConfigBundle(state.opts.workspace, state.opts.agentDir,
         projectTrusted = trusted, loadContext = false)
       let registry = newProviderRegistry(cfg)
+      let providers = newJObject()
       for item in registry.listSelectableModels(cfg, state.opts.cliApiKey):
+        let id = item.model.provider
+        let origin = providerOrigin(item.model.baseUrl)
+        if not providers.hasKey(id) or item.configured:
+          providers[id] = %*{"id":id,"name":id,"baseUrl":origin,"configured":item.configured}
         if item.configured:
           models.add(modelToRpcJson(item.model))
-      await respondJson(req, Http200, %*{"models": models})
+      if path == "/v1/providers":
+        let arr = newJArray()
+        for _, provider in providers: arr.add(provider)
+        await respondJson(req, Http200, %*{"providers":arr})
+      else: await respondJson(req, Http200, %*{"models": models})
       return
 
-    if path == "/v1/sessions/search" and req.reqMethod == HttpGet:
+    if path in ["/v1/sessions/search","/v1/sessions/history"] and req.reqMethod == HttpGet:
       var q = ""
-      var allWs = true
+      var allWs = path.endsWith("/search")
+      var workspace = safeCanonicalPath(state.opts.workspace)
       var limit = 50
       for key, val in decodeQuery(req.url.query):
         case key
+        of "cwd": workspace = safeCanonicalPath(val)
         of "q", "query": q = val
         of "all", "allWorkspaces": allWs = val.toLowerAscii() notin ["0", "false", "no"]
         of "limit":
@@ -922,9 +1118,12 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
         else: discard
       let preCfg = loadConfigBundle(state.opts.workspace, state.opts.agentDir,
         projectTrusted = false, loadContext = false)
+      if not state.opts.allowed(workspace):
+        await respondError(req, Http403, "Outside workspace", "outside_workspace")
+        return
       let sessionsRoot = resolveSessionsRoot(preCfg, "")
       let hits = searchSessions(sessionsRoot, q,
-        cwdFilter = (if allWs: "" else: state.opts.workspace), limit = limit)
+        cwdFilter = (if allWs and path.endsWith("/search"): "" else: workspace), limit = limit)
       var arr = newJArray()
       for hit in hits:
         arr.add(searchHitToJson(hit))
@@ -946,12 +1145,47 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
         except CatchableError:
           await respondError(req, Http400, "Invalid JSON body")
           return
-      let cwd = body{"cwd"}.getStr(state.opts.workspace)
+      if body.kind != JObject or (body.hasKey("sessionPath") and body.hasKey("sessionId")):
+        await respondError(req, Http400, "Invalid session parameters")
+        return
+      for key in ["cwd","sessionId","sessionPath","name"]:
+        if body.hasKey(key) and (body[key].kind != JString or '\0' in body[key].getStr):
+          await respondError(req, Http400, "Invalid session parameter")
+          return
+      var cwd = safeCanonicalPath(body{"cwd"}.getStr(state.opts.workspace))
+      if not state.opts.allowed(cwd):
+        await respondError(req, Http403, "Outside workspace", "outside_workspace")
+        return
+      let root = resolveSessionsRoot(loadConfigBundle(cwd, state.opts.agentDir,
+        projectTrusted = false, loadContext = false), "")
+      var existing = body{"sessionPath"}.getStr
+      if body.hasKey("sessionId"):
+        existing = findSessionByExactId(root, cwd, body{"sessionId"}.getStr).get("")
+      if body.hasKey("sessionId") or body.hasKey("sessionPath"):
+        if existing.len == 0:
+          await respondError(req, Http404, "Session not found")
+          return
+        existing = safeCanonicalPath(existing)
+        if not existing.endsWith(".jsonl") or not isPathWithinDir(root, existing):
+          await respondError(req, Http403, "Outside session storage", "outside_workspace")
+          return
+        let info = summarizeSessionFile(existing)
+        if info.isNone:
+          await respondError(req, Http404, "Session not found")
+          return
+        if not body.hasKey("cwd"): cwd = safeCanonicalPath(info.get.cwd)
+        if not state.opts.allowed(cwd) or not pathsEqualPlatform(cwd, safeCanonicalPath(info.get.cwd)) or
+            not isPathWithinDir(root / sanitizeCwdBucket(info.get.cwd), existing):
+          await respondError(req, Http403, "Session workspace mismatch", "outside_workspace")
+          return
+        if state.sessions.hasKey(info.get.id):
+          await respondError(req, Http409, "Session already open", "session_locked")
+          return
       if state.sessions.len >= state.opts.maxSessions:
         await respondError(req, Http429, "Too many sessions")
         return
       try:
-        let session = await buildHttpSessionAsync(state, cwd)
+        let session = await buildHttpSessionAsync(state, cwd, existing, body{"name"}.getStr.strip)
         if state.stop.load(moAcquire):
           await closeHttpSession(state, session)
           await respondError(req, Http503, "Server is shutting down")
@@ -960,10 +1194,16 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
           await closeHttpSession(state, session)
           await respondError(req, Http429, "Too many sessions")
           return
+        if state.sessions.hasKey(session.id):
+          await closeHttpSession(state, session)
+          await respondError(req, Http409, "Session already open", "session_locked")
+          return
         state.sessions[session.id] = session
         await respondJson(req, Http201, sessionDescriptor(session))
       except CatchableError as e:
-        await respondError(req, Http400, e.msg)
+        if "already open for writing" in e.msg:
+          await respondError(req, Http409, "Session already open", "session_locked")
+        else: await respondError(req, Http400, "Cannot open session")
       return
 
     if path == "/v1/admin/shutdown" and req.reqMethod == HttpPost:
@@ -994,6 +1234,73 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
         await respondError(req, Http405, "Method not allowed")
       else:
         await respondJson(req, Http200, sessionDescriptor(session))
+    of "state", "snapshot":
+      if req.reqMethod != HttpGet:
+        await respondError(req, Http405, "Method not allowed")
+      elif action == "state": await respondJson(req, Http200, session.sessionState())
+      else:
+        var data: string
+        withLock session.subscribersLock: data = session.snapshotLocked()
+        await respondRawJson(req, Http200, data)
+    of "entries", "export", "diff", "resources", "rename":
+      let writing = action == "rename" or (action == "resources" and req.reqMethod == HttpPost)
+      if req.reqMethod != (if writing: HttpPost else: HttpGet):
+        await respondError(req, Http405, "Method not allowed")
+        return
+      let args = if writing: parseJson(req.body) else: newJObject()
+      if args.kind != JObject:
+        await respondError(req, Http400, "Expected an object")
+        return
+      if action == "rename" and args{"name"}.getStr.strip.len == 0:
+        await respondError(req, Http400, "Name required")
+        return
+      if action in ["entries","diff"]:
+        for key, val in decodeQuery(req.url.query): args[key] = %val
+      if action == "diff":
+        case args{"scope"}.getStr("workspace")
+        of "session":
+          await respondJson(req, Http200, %*{"scope":"session","partial":session.busy.load(),
+            "changes":parseJson(session.metadata().changes)})
+          return
+        of "workspace":
+          if session.busy.load():
+            var cached: string
+            withLock session.metaLock: cached = session.workspaceDiff
+            let data = if cached.len > 0: parseJson(cached) else: %*{"scope":"workspace","sections":[]}
+            data["partial"] = %true
+            data["cached"] = %(cached.len > 0)
+            await respondJson(req, Http200, data)
+            return
+        else:
+          await respondError(req, Http400, "Invalid scope")
+          return
+      let reply = await callWorker(session, action, args, requireIdle = true)
+      if action == "rename" and reply.status == 200:
+        await respondJson(req, Http200, session.sessionDescriptor())
+      else: await respondRawJson(req, HttpCode(reply.status), reply.body)
+    of "steer", "followup", "queue":
+      if req.reqMethod != HttpPost or (action == "queue" and (parts.len != 6 or parts[5] != "clear")):
+        await respondError(req, Http405, "Method not allowed")
+        return
+      if not session.streaming.load():
+        await respondError(req, Http409, "No running prompt", "not_running")
+        return
+      let rt = session.bundle.rt
+      if action == "queue":
+        discard rt.clearQueuedPrompts()
+      else:
+        let body = parseJson(req.body)
+        var prompt = readPrompt(body)
+        prompt.text = body{"text"}.getStr
+        prompt.literal = true
+        if prompt.text.strip.len == 0 and prompt.images.len == 0:
+          await respondError(req, Http400, "Text or images required")
+          return
+        if action == "steer": rt.enqueueSteering(prompt)
+        else: rt.enqueueFollowUp(prompt)
+      rt.emitQueueUpdate(makeJsonEventPrinter(proc(record: JsonNode) =
+        session.publish(encodeJsonUtf8(record))))
+      await respondJson(req, Http202, %*{"disposition":(if action == "queue": "cleared" else: "queued")})
     of "prompt":
       if req.reqMethod != HttpPost:
         await respondError(req, Http405, "Method not allowed")
@@ -1021,8 +1328,10 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
         await respondError(req, Http409, "Session is busy")
         return
       session.abort.aborted = false
+      session.streaming.store(true)
       let command = %*{"text": text, "images": images}
       if not session.commands.trySend(WorkerRequest(op: "prompt", payload: encodeJsonUtf8(command))):
+        session.streaming.store(false)
         session.busy.store(false, moRelease)
         await respondError(req, Http503, "Session queue is full")
         return
@@ -1039,6 +1348,9 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
         return
       await handleEvents(state, req, session)
     of "dialogs":
+      if req.reqMethod == HttpPost and req.hostname notin ["127.0.0.1","::1","::ffff:127.0.0.1"]:
+        await respondError(req, Http403, "Local dialog responses only")
+        return
       if parts.len == 5:
         if req.reqMethod != HttpGet:
           await respondError(req, Http405, "Method not allowed")
@@ -1055,10 +1367,14 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
         var decision = body{"decision"}.getStr("").toLowerAscii()
         if decision.len == 0:
           decision = body{"optionId"}.getStr("").toLowerAscii()
-        if decision notin ["allow", "allow_session", "deny"]:
+        if body.kind != JObject:
+          await respondError(req, Http400, "Expected an object")
+          return
+        if body.hasKey("answers"): decision = "answer"
+        if decision notin ["allow", "allow_session", "deny", "answer"]:
           await respondError(req, Http400, "decision must be allow, allow_session, or deny")
           return
-        let resolved = try: resolveDialog(session, parts[5], decision)
+        let resolved = try: resolveDialog(session, parts[5], decision, body{"answers"})
           except ValueError as e:
             await respondError(req, Http400, e.msg)
             return
@@ -1097,17 +1413,26 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
       if req.reqMethod != HttpGet:
         await respondError(req, Http405, "Method not allowed")
         return
+      if session.busy.load():
+        await respondJson(req, Http200, %*{"messages":parseJson(session.metadata().messages),"partial":true})
+        return
       let reply = await callWorker(session, "messages", requireIdle = true)
       await respondRawJson(req, HttpCode(reply.status), reply.body)
     of "tree":
       if req.reqMethod != HttpGet:
         await respondError(req, Http405, "Method not allowed")
         return
+      if session.busy.load():
+        await respondRawJson(req, Http200, session.metadata().tree)
+        return
       let reply = await callWorker(session, "tree", requireIdle = true)
       await respondRawJson(req, HttpCode(reply.status), reply.body)
     of "stats":
       if req.reqMethod != HttpGet:
         await respondError(req, Http405, "Method not allowed")
+        return
+      if session.busy.load():
+        await respondRawJson(req, Http200, session.metadata().stats)
         return
       let reply = await callWorker(session, "stats", requireIdle = true)
       await respondRawJson(req, HttpCode(reply.status), reply.body)
@@ -1186,7 +1511,20 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
       else:
         await respondError(req, Http404, "Not found")
     of "agents":
-      if parts.len == 7 and parts[6] in ["merge", "discard"] and req.reqMethod == HttpPost:
+      if (parts.len == 5 and req.reqMethod == HttpGet) or
+          (parts.len == 7 and parts[6] in ["steer","cancel"] and req.reqMethod == HttpPost):
+        let mgr = session.bundle.rt.getSubagentManager()
+        if mgr.isNil:
+          if parts.len == 5: await respondJson(req, Http200, %*{"agents":[]})
+          else: await respondError(req, Http404, "Unknown agent")
+          return
+        let op = if parts.len == 5: "list_agents" elif parts[6] == "cancel": "cancel_agent" else: "send_agent"
+        let id = if parts.len == 5: "" else: parts[5]
+        let task = if op == "send_agent": parseJson(req.body){"text"}.getStr else: ""
+        let output = mgr.manage(op, %*{"id":id,"to":id,"mode":"steer","task":task}, newAbortFlag())
+        if output.isError: await respondError(req, Http400, "Agent operation failed")
+        else: await respondRawJson(req, Http200, collectText(output.content))
+      elif parts.len == 7 and parts[6] in ["merge", "discard"] and req.reqMethod == HttpPost:
         let reply = await callWorker(session, "agents_worktree",
           %*{"id": parts[5], "action": parts[6]}, requireIdle = true)
         await respondRawJson(req, HttpCode(reply.status), reply.body)
@@ -1256,10 +1594,19 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
         await respondJson(req, Http201, sessionDescriptor(forkedSession))
       except CatchableError as e:
         await respondError(req, Http500, e.msg)
-    of "close":
+    of "close", "delete":
       if req.reqMethod != HttpPost:
         await respondError(req, Http405, "Method not allowed")
         return
+      if parts.len != 5:
+        await respondError(req, Http404, "Unknown operation")
+        return
+      let deleteFile = action == "delete" and req.body.strip.len > 0 and parseJson(req.body){"deleteFile"}.getBool
+      if deleteFile:
+        if session.busy.load():
+          await respondError(req, Http409, "Session is busy")
+          return
+        removeFile(session.metadata().sessionPath)
       await closeHttpSession(state, session)
       await respondJson(req, Http202, %*{"closed": true})
     of "rewind":
@@ -1305,9 +1652,11 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
         await respondError(req, Http404, "Not found")
     else:
       await respondError(req, Http404, "Not found")
-  except CatchableError as e:
+  except ValueError, JsonParsingError:
+    await respondError(req, Http400, "Invalid request")
+  except CatchableError:
     try:
-      await respondError(req, Http500, e.msg)
+      await respondError(req, Http500, "Internal server error")
     except CatchableError:
       discard
 
@@ -1318,10 +1667,13 @@ proc parseServeOptions(args: seq[string], ok: var bool): ServeOptions =
   result.workspace = getCurrentDir()
   result.agentDir = getAgentDir("")
   result.maxSessions = 8
+  result.timeout = 600
   result.token = getEnv("NIYA_HTTP_TOKEN")
+  var remoteOptIn = false
   var i = 0
   while i < args.len:
     case args[i]
+    of "--allow-remote": remoteOptIn = true
     of "--host":
       result.host = optionValue(args, i)
       result.allowRemote = result.host.toLowerAscii().strip(chars = {'[', ']'}) notin ["127.0.0.1", "localhost", "::1"]
@@ -1333,6 +1685,14 @@ proc parseServeOptions(args: seq[string], ok: var bool): ServeOptions =
       result.token = readFile(optionValue(args, i)).strip()
       if result.token.len == 0:
         raise newException(CliArgumentError, "--token-file must contain a token")
+    of "--print-ready": result.printReady = true
+    of "--permission-timeout": result.timeout = integerOption(optionValue(args, i), "--permission-timeout", 0, high(int) div 1000)
+    of "--parent-pid": result.parentPid = integerOption(optionValue(args, i), "--parent-pid", 1, high(int32))
+    of "--exit-on-stdin-close": result.stdinClose = true
+    of "--add-dir":
+      let root = resolvePathFrom(optionValue(args, i), getCurrentDir())
+      if not dirExists(root): raise newException(CliArgumentError, "Invalid --add-dir")
+      result.roots.add(root)
     of "--workspace":
       result.workspace = resolvePathFrom(optionValue(args, i), getCurrentDir())
     of "--agent-dir":
@@ -1351,20 +1711,55 @@ proc parseServeOptions(args: seq[string], ok: var bool): ServeOptions =
     of "--max-sessions":
       result.maxSessions = integerOption(optionValue(args, i), "--max-sessions", 1, high(int))
     of "-h", "--help":
-      stdout.writeLine("Usage: niya serve [--host <addr>] [--port <n>] [--token <token>] " &
+      stdout.writeLine("Usage: niya serve [--host <addr>] [--allow-remote] [--port <n>] [--token <token>] " &
         "[--token-file <path>] [--workspace <dir>] [--agent-dir <dir>] [--model <name>] " &
         "[--provider <name>] [--api-key <key>] [--security <mode>] [--sandbox <mode>] " &
-        "[--no-mcp] [--subagents] [--max-sessions <n>]")
+        "[--print-ready] [--permission-timeout <seconds>] [--parent-pid <pid>] [--exit-on-stdin-close] [--add-dir <dir>] [--no-mcp] [--subagents] [--max-sessions <n>]")
       ok = false
       return
     else:
       raise newException(CliArgumentError, "Unknown serve option: " & args[i])
     inc i
+  if result.allowRemote and not remoteOptIn:
+    raise newException(CliArgumentError, "Non-loopback --host requires --allow-remote")
   if result.token.len == 0:
     result.token = randomToken()
     result.tokenGenerated = true
 
+var terminationRequested: Atomic[bool]
+
+when not defined(windows):
+  proc requestTermination(sig: cint) {.noconv.} =
+    terminationRequested.store(true)
+
+proc hostGone(opts: ServeOptions): bool =
+  if opts.stdinClose:
+    let fd = when defined(windows): FileHandle(getStdHandle(STD_INPUT_HANDLE))
+             else: stdin.getFileHandle()
+    if readAvailableFd(fd).eof: return true
+  if opts.parentPid > 0:
+    when defined(windows):
+      let handle = openProcess(0x00100000, 0, int32(opts.parentPid))
+      if handle == 0: return true
+      defer: discard closeHandle(handle)
+      return waitForSingleObject(handle, 0) == 0
+    else:
+      return kill(Pid(opts.parentPid), 0) != 0 and osLastError() == OSErrorCode(ESRCH)
+
+proc monitorHost(state: ServeState) {.async.} =
+  while not state.stop.load():
+    await sleepAsync(250)
+    if terminationRequested.load() or state.opts.hostGone():
+      state.stop.store(true)
+      state.server.close()
+      break
+
 proc runServer*(opts: ServeOptions): int =
+  if not dirExists(opts.workspace): raise newException(CliArgumentError, "Invalid workspace")
+  terminationRequested.store(false)
+  when not defined(windows):
+    let previous = posix.signal(SIGTERM, requestTermination)
+    defer: discard posix.signal(SIGTERM, previous)
   let server = newAsyncHttpServer(maxBody = 8 * 1024 * 1024)
   server.listen(Port(opts.port), opts.host)
   let state = ServeState(opts: opts, sessions: initTable[string, HttpSession](),
@@ -1373,10 +1768,19 @@ proc runServer*(opts: ServeOptions): int =
     $server.getPort() & " (token required)")
   if opts.allowRemote:
     stderr.writeLine("Warning: niya serve speaks plain HTTP without built-in TLS; place it behind a TLS reverse proxy or private mesh on non-loopback interfaces.")
-  if opts.tokenGenerated:
+  if opts.printReady:
+    let host = if ':' in opts.host: "[" & opts.host & "]" else: opts.host
+    let ready = %*{"type":"ready","protocolVersion":1,"niyaVersion":NiyaVersion,
+      "url":"http://" & host & ":" & $server.getPort(), "workspace":opts.workspace,
+      "pid":getCurrentProcessId()}
+    if opts.tokenGenerated: ready["token"] = %opts.token
+    stdout.writeLine(encodeJsonUtf8(ready))
+    stdout.flushFile()
+  elif opts.tokenGenerated:
     stderr.writeLine("Token: " & opts.token)
   try:
     waitFor (proc() {.async.} =
+      asyncCheck monitorHost(state)
       while not state.stop.load(moAcquire):
         try:
           if server.shouldAcceptRequest():

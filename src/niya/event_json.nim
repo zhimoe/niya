@@ -58,15 +58,15 @@ proc makeJsonEventPrinter*(emit: proc(record: JsonNode) {.closure.} = nil): Agen
         "model": ev.modelId, "stopReason": "pending", "timestamp": nowUnixMs()}})
     of aekMessage:
       let message = ev.observedMessage.toJson()
-      sink(%*{"type": "message_start", "message": message})
-      sink(%*{"type": "message_end", "message": message})
+      sink(%*{"type": "message_start", "entryId": ev.observedEntryId, "message": message})
+      sink(%*{"type": "message_end", "entryId": ev.observedEntryId, "message": message})
     of aekAssistantEnd:
       let message = ev.assistantMessage
       let text = collectText(message.assistantBlocks)
       let thinking = collectThinking(message.assistantBlocks)
       if textIndex >= 0: update(%*{"type": "text_end", "contentIndex": textIndex, "content": text})
       if thinkingIndex >= 0: update(%*{"type": "thinking_end", "contentIndex": thinkingIndex, "content": thinking})
-      sink(%*{"type": "message_end", "message": message.toJson()})
+      sink(%*{"type": "message_end", "entryId": ev.assistantEntryId, "message": message.toJson()})
     of aekStream:
       let sev = ev.streamEvent
       case sev.kind
@@ -118,6 +118,7 @@ proc makeJsonEventPrinter*(emit: proc(record: JsonNode) {.closure.} = nil): Agen
       for blockItem in ev.toolOutput.content: content.add(blockItem.toJson())
       sink(%*{"type": "tool_execution_end", "toolCallId": ev.endToolCallId, "toolName": ev.endToolName,
         "isError": ev.toolOutput.isError, "output": collectText(ev.toolOutput.content), "durationMs": ev.toolDurationMs,
+        "diff": ev.toolOutput.diff, "fullOutputPath": ev.toolOutput.fullOutputPath,
         "result": {"content": content}})
     of aekCompactionStart:
       sink(%*{"type": "compaction_start", "reason": ev.compactionReason})
@@ -132,7 +133,7 @@ proc makeJsonEventPrinter*(emit: proc(record: JsonNode) {.closure.} = nil): Agen
     of aekTurnEnd:
       var results = newJArray()
       for message in ev.turnToolResults: results.add(message.toJson())
-      sink(%*{"type": "turn_end", "message": ev.assistantMessage.toJson(), "toolResults": results})
+      sink(%*{"type": "turn_end", "entryId": ev.assistantEntryId, "message": ev.assistantMessage.toJson(), "toolResults": results})
     of aekQueueUpdate:
       sink(%*{"type": "queue_update", "steering": ev.queuedSteering, "followUp": ev.queuedFollowUps})
     of aekNotice:

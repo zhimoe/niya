@@ -5,7 +5,7 @@
 - [运行时与模块](architecture/README.md)记录入口、会话、文件回退、子 Agent、权限边界和客户端。
 - [TUI 渲染约定](conventions/tui-rendering.md)记录全屏帧差量、视口滚动、SGR 鼠标输入、宽字符/ANSI 处理与闪烁回归验收。
 - [Amber 终端配色](architecture/amber-theme.md)列出深浅两套主题的色值、界面用途和切换方式。
-- [嵌入 SDK](architecture/sdk.md)、[Shell hooks](architecture/hooks.md)、[Goal Mode](architecture/goal-mode.md)和[工具输出与脱敏](architecture/transcript-safety.md)记录接口与安全边界。
+- [嵌入 SDK](architecture/sdk.md)、[Shell hooks](architecture/hooks.md)、[Goal Mode](architecture/goal-mode.md)、[工具输出与脱敏](architecture/transcript-safety.md)和[桌面宿主 API v1](architecture/desktop-host-api.md)记录接口与安全边界。
 
 ## 踩坑与验收
 

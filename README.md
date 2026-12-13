@@ -180,6 +180,8 @@ You review; you never edit. Quote the lines you rely on.
 
 ### 6. Local HTTP + SSE Server & Editor ACP
 
+See [Desktop Host API v1](docs/architecture/desktop-host-api.md) for `--print-ready`, capabilities, session recovery, questions, steering and diffs.
+
 ```sh
 # Start local API server (binds 127.0.0.1 by default, prints random Bearer token)
 niya serve --port 4096
@@ -195,7 +197,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 - **Concurrency & Backpressure:** Session initialization (including MCP connections) runs off the HTTP event loop; each session serializes turns and mutations on its own worker thread (`409` while busy, `POST /cancel` to interrupt). SSE streams support `Last-Event-ID` replay (512-event window), bounded per-session subscriber caps, per-write timeouts, and `resync_required` signals.
 - **Endpoints:** `/v1/health`, `/v1/models`, `/v1/admin/shutdown`, and per-session `/prompt`, `/cancel`, `/events`, `/dialogs`, `/messages`, `/tree`, `/stats`, `/model`, `/thinking`, `/compact`, `/fork`, `/close`, `/rewind`, `/rewind/plan`, `/rewind/journal`, and `/goal`.
-- **Network Note:** `niya serve` serves plaintext HTTP; place it behind a TLS reverse proxy if binding remotely with `--host`.
+- **Network Note:** `niya serve` serves plaintext HTTP; place it behind a TLS reverse proxy if binding remotely with `--host` and `--allow-remote`.
 - **ACP:** `niya --acp` negotiates ACP v1 or v2 over stdio on a shared session/permission/tool engine.
 
 ### 7. Headless Exit Codes

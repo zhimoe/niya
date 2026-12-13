@@ -52,6 +52,11 @@ class Provider(http.server.BaseHTTPRequestHandler):
         last_user = max((i for i, m in enumerate(messages) if m["role"] == "user"), default=-1)
         results = [m["content"] for m in messages[last_user + 1:] if m["role"] == "tool"]
         prompt = users[-1] if users else ""
+        if prompt == "question" and not results:
+            call = {"index": 0, "id": "ask", "type": "function",
+                    "function": {"name": "ask_question", "arguments": '{"question":"Why?"}'}}
+            self.send_stream({"tool_calls": [call]}, "tool_calls")
+            return
         if prompt == "hello":
             self.send_stream({"content": "acp hello"}, "stop")
             return
@@ -105,6 +110,11 @@ def wait_response(client, request_id, allow_permission=True, permission_option="
     notifications = []
     while True:
         frame = client.read_frame()
+        if frame.get("method") == "_niya/ask_question":
+            notifications.append(frame)
+            client.send({"jsonrpc": "2.0", "id": frame["id"],
+                         "result": {"answers": [{"id": "q1", "customText": "testing"}]}})
+            continue
         if frame.get("method") == "session/request_permission" and allow_permission:
             assert permission_option in {option["optionId"] for option in frame["params"]["options"]}, frame
             notifications.append(frame)
@@ -180,7 +190,7 @@ def main():
         process, client = start_client(binary, agent, workspace)
         try:
             client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                         "params": {"protocolVersion": 1}})
+                         "params": {"protocolVersion": 1, "_meta": {"niya": {"questions": True}}}})
             response, _ = wait_response(client, 1)
             assert response["result"]["protocolVersion"] == 1, response
             client.send({"jsonrpc": "2.0", "id": 2, "method": "session/new",
@@ -195,6 +205,11 @@ def main():
             assert any(frame.get("params", {}).get("update", {}).get("sessionUpdate") ==
                        "agent_message_chunk" for frame in notifications), notifications
 
+            client.send({"jsonrpc": "2.0", "id": 44, "method": "session/prompt",
+                         "params": {"sessionId": session_id,
+                                    "prompt": [{"type": "text", "text": "question"}]}})
+            _, frames = wait_response(client, 44)
+            assert any(f.get("method") == "_niya/ask_question" for f in frames), frames
             client.send({"jsonrpc": "2.0", "id": 4, "method": "session/prompt",
                          "params": {"sessionId": session_id,
                                     "prompt": [{"type": "text", "text": "permission"}]}})

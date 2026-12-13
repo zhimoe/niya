@@ -74,6 +74,27 @@ class Provider(http.server.BaseHTTPRequestHandler):
                 else:
                     self.send_stream("permission ok")
                 return
+            if prompt == "edit-file":
+                if results:
+                    self.send_stream("edited")
+                else:
+                    args = {"path": "sample.txt", "oldText": "alpha", "newText": "beta"}
+                    call = {"index": 0, "id": "edit1", "type": "function",
+                            "function": {"name": "edit", "arguments": json.dumps(args)}}
+                    self.send_delta({"tool_calls": [call]}, "tool_calls")
+                return
+            if prompt == "question":
+                if results:
+                    self.send_stream("answered")
+                else:
+                    questions = [{"id": "db", "question": "Database?", "options": ["A", "B"]},
+                                 {"id": "flags", "question": "Flags?", "multiSelect": True,
+                                  "options": ["C", "D"]}]
+                    call = {"index": 0, "id": "ask1", "type": "function",
+                            "function": {"name": "ask_question",
+                                         "arguments": json.dumps({"questions": questions})}}
+                    self.send_delta({"tool_calls": [call]}, "tool_calls")
+                return
             if prompt == "burst":
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -220,8 +241,20 @@ def main():
         help_result = subprocess.run([binary, "serve", "--help"], capture_output=True,
                                      text=True, timeout=10, check=True)
         assert "Usage: niya serve" in help_result.stdout
+        with subprocess.Popen([binary, "serve", "--port", "0", "--print-ready",
+                               "--exit-on-stdin-close", "--permission-timeout", "0"],
+                              cwd=workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              env={k: v for k, v in env.items() if k != "NIYA_HTTP_TOKEN"}) as child:
+            handshake = json.loads(child.stdout.readline())
+            assert handshake["token"]
+            child.stdin.close()
+            child.wait(timeout=5)
+            assert child.returncode == 0
+        token_file = root / "token"
+        token_file.write_text("test-token")
         process = subprocess.Popen(
-            [binary, "serve", "--port", "0", "--token", "test-token",
+            [binary, "serve", "--port", "0", "--token-file", str(token_file), "--print-ready",
+             "--permission-timeout", "2",
              "--agent-dir", str(agent), "--workspace", str(workspace),
              "--model", "local-test/http", "--api-key", "test-key", "--no-mcp"],
             cwd=workspace, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -245,6 +278,22 @@ def main():
                 if match:
                     port = int(match.group(1))
             assert port, "server did not print a port"
+            ready = json.loads(process.stdout.readline())
+            assert ready["url"].endswith(f":{port}") and ready["type"] == "ready", ready
+            assert ready["protocolVersion"] == 1 and "token" not in ready, ready
+
+            def api(path, body=None, expected=200):
+                status, data = request(port, "POST" if body is not None else "GET", "/v1/" + path,
+                                       token="test-token", body=body)
+                assert status == expected, (path, status, data)
+                return data
+
+            caps = api("capabilities")
+            assert caps["limits"]["permissionTimeoutMs"] == 2000
+            assert {"dialogs.questions", "snapshot", "steer", "changes.session"} <= set(caps["features"])
+            assert "test-key" not in json.dumps(api("providers"))
+            assert api("sessions", {"cwd": str(root)}, 403)["code"] == "outside_workspace"
+            assert api("sessions", {"sessionPath": str(root / "test.jsonl")}, 403)["code"] == "outside_workspace"
 
             status, health = request(port, "GET", "/v1/health")
             assert status == 200 and health["status"] == "ok", (status, health)
@@ -260,7 +309,7 @@ def main():
 
             # Multiple open sessions must not duplicate /v1/models entries.
             status, created_two = request(port, "POST", "/v1/sessions", token="test-token",
-                                          body={"cwd": str(workspace)})
+                                          body={"cwd": str(workspace), "name": "other"})
             assert status == 201, (status, created_two)
             second_session_id = created_two["sessionId"]
             status, models_two = request(port, "GET", "/v1/models", token="test-token")
@@ -271,6 +320,23 @@ def main():
                                 token="test-token")
             assert status == 202, status
 
+            other = "sessions/" + second_session_id + "/"
+            resumed = api("sessions", {"sessionPath": created_two["sessionPath"]}, 201)
+            assert resumed["sessionId"] == second_session_id
+            assert api("sessions", {"sessionId": second_session_id}, 409)["code"] == "session_locked"
+            assert api(other + "rename", {"name": "desktop"})["name"] == "desktop"
+            assert "desktop" in json.dumps(api("sessions/history"))
+            assert api(other + "entries")["entries"]
+            assert "markdown" in api(other + "export")
+            for enabled in (False, True):
+                resources = api(other + "resources", {"kind": "tools", "name": "read", "enabled": enabled})
+                assert ("read" in resources["activeTools"]) == enabled, resources
+            assert api(other + "agents")["agents"] == []
+            assert api(other + "diff", expected=422)["code"] == "not_a_git_worktree"
+            api(other + "delete", {"deleteFile": True}, 202)
+            assert not os.path.exists(created_two["sessionPath"])
+            base = "sessions/" + session_id + "/"
+            assert api(base + "steer", {"text": "idle"}, 409)["code"] == "not_running"
             events = []
             stop = threading.Event()
             reader = threading.Thread(target=read_sse,
@@ -293,6 +359,33 @@ def main():
             assert ids, events
             replay = read_replay(port, "test-token", session_id, 0)
             assert any(event.get("type") == "agent_end" for event in replay), replay
+
+            assert events[0]["type"] == "snapshot", events[:1]
+            start = len(events)
+            api(base + "prompt", {"text": "question"}, 202)
+            question = wait_for_event(events, "dialog", start)
+            assert question["kind"] == "question", question
+            assert api(base + "snapshot")["dialogs"][0]["questions"] == question["questions"]
+            answer = base + "dialogs/" + question["dialogId"]
+            api(answer, {"answers": []}, 400)
+            api(answer, {"answers": [{"id": "db", "customText": "other"},
+                                      {"id": "flags", "selected": ["C", "D"]}]}, 202)
+            assert wait_for_event(events, "dialog_resolved", start)["decision"] == "answer"
+            wait_for_event(events, "agent_end", start)
+            start = len(events)
+            api(base + "prompt", {"text": "permission-deny"}, 202)
+            assert wait_for_event(events, "dialog_resolved", start)["decision"] == "timeout"
+            wait_for_event(events, "agent_end", start)
+
+            (workspace / "sample.txt").write_text("alpha")
+            start = len(events)
+            api(base + "prompt", {"text": "edit-file"}, 202)
+            edit = wait_for_event(events, "tool_execution_end", start)
+            assert "beta" in edit["diff"], edit
+            wait_for_event(events, "agent_end", start)
+            assert "beta" in json.dumps(api(base + "diff?scope=session")["changes"])
+            subprocess.run(["git", "init", "-q"], cwd=workspace, check=True)
+            assert "sample.txt" in json.dumps(api(base + "diff?scope=workspace")["sections"])
 
             # An existing file outside the workspace requires approval on each write.
             permission_start = len(events)
@@ -407,6 +500,15 @@ def main():
             status, _ = request(port, "POST", f"/v1/sessions/{session_id}/rewind",
                                 token="test-token", body={"entryId": tree["leafId"]})
             assert status == 409, status
+            api(base + "rename", {"name": "blocked"}, 409)
+            for op in ("steer", "followup"):
+                api(base + op, {"text": op}, 202)
+            snap = api(base + "snapshot")
+            assert snap["state"]["pendingMessageCount"] == 2 and snap["state"]["isStreaming"]
+            assert "slow" in json.dumps(snap["messages"])
+            api(base + "queue/clear", {}, 202)
+            assert api(base + "state")["pendingMessageCount"] == 0
+            assert api(base + "diff?scope=session")["partial"]
             provider.release.set()
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
@@ -446,6 +548,7 @@ def main():
                 ev.get("type") == "resync_required" and ev.get("reason") == "history_truncated"
                 for ev in stale_replay
             ), stale_replay[:5]
+            assert stale_replay[1]["type"] == "snapshot", stale_replay[:2]
 
             stop.set()
             reader.join(timeout=5)
@@ -495,6 +598,11 @@ def main():
             status, _ = request(port, "POST", f"/v1/sessions/{session_id}/close",
                                 token="test-token")
             assert status == 202, status
+
+            restored = api("sessions", {"sessionId": session_id}, 201)
+            assert restored["sessionId"] == session_id
+            assert "http hello" in json.dumps(api(base + "messages"))
+            api(base + "close", {}, 202)
 
             # Verify async close does not block health checks while aborting an in-flight turn,
             # and repeated create/close cycles cleanly release locks/channels.

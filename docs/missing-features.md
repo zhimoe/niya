@@ -37,6 +37,8 @@
 - **浏览器与桌面操作**：基于 Skill / MCP 接入本地浏览器自动化（复用任务空间、人工接管停止、截图校验），以及 Responses 原生 Computer Use 动作事件与截图回传协议。 [调研笔记](research/agent-integrations.md)
 - **跨进程后台任务**：当前后台 Shell 任务绑定单次 TUI 进程生命周期，不支持跨会话/跨进程持久化接管。
 
+桌面宿主 HTTP/SSE 接入已移至[桌面宿主 API v1](architecture/desktop-host-api.md)。
+
 ---
 
 ## 三、待补齐的中低危边界项与平台验收
