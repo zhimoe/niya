@@ -321,6 +321,127 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
     check "File changed before write" in collectText(output.content)
     check readFile(outside) == "other editor changed it\n"
 
+  test "Multi-file edit applies atomically and prechecks every file":
+    let ws = createTempDir("niya-edit-multifile-", "")
+    defer: removeDir(ws)
+    let registry = newToolRegistry(DefaultBuiltInTools)
+    let ctx = ToolContext(cwd: ws, settings: defaultSettings(),
+      security: newSecurityPolicy(ws, ws / ".agent", smYolo))
+    writeFile(ws / "api.nim", "proc greet(name: string): string\n")
+    writeFile(ws / "impl.nim", "proc greet(name: string): string =\n  \"hi\"\n")
+    writeFile(ws / "test.nim", "check greet(\"a\") == \"hi\"\n")
+
+    let edited = registry.invokeTool("edit", %*{"files": [
+      {"path": "api.nim", "edits": [
+        {"oldText": "greet(name: string): string", "newText": "greet(name: string, formal: bool = false): string"}]},
+      {"path": "impl.nim", "edits": [
+        {"oldText": "proc greet(name: string): string =", "newText": "proc greet(name: string, formal: bool = false): string ="}]},
+      {"path": "test.nim", "edits": [
+        {"oldText": "greet(\"a\")", "newText": "greet(\"a\", formal = true)"}]}
+    ]}, ctx)
+    check not edited.isError
+    check "Successfully applied 3 block(s) across 3 file(s)." in collectText(edited.content)
+    check "--- a/api.nim" in edited.diff
+    check "--- a/impl.nim" in edited.diff
+    check "--- a/test.nim" in edited.diff
+    require edited.mutations.len == 3
+    check "formal: bool = false" in readFile(ws / "api.nim")
+    check "formal: bool = false" in readFile(ws / "impl.nim")
+    check "formal = true" in readFile(ws / "test.nim")
+
+    # A match failure in any file must leave every file untouched.
+    let apiBefore = readFile(ws / "api.nim")
+    let implBefore = readFile(ws / "impl.nim")
+    let failed = registry.invokeTool("edit", %*{"files": [
+      {"path": "api.nim", "edits": [
+        {"oldText": "formal: bool = false", "newText": "formal: bool = true"}]},
+      {"path": "impl.nim", "edits": [
+        {"oldText": "text that is not present", "newText": "replacement"}]}
+    ]}, ctx)
+    check failed.isError
+    check "files[1].edits[0].oldText" in collectText(failed.content)
+    check readFile(ws / "api.nim") == apiBefore
+    check readFile(ws / "impl.nim") == implBefore
+
+    # The same file twice cannot be applied against two stale snapshots.
+    let duplicated = registry.invokeTool("edit", %*{"files": [
+      {"path": "api.nim", "edits": [{"oldText": "greet", "newText": "greet"}]},
+      {"path": "./api.nim", "edits": [{"oldText": "formal", "newText": "formal"}]}
+    ]}, ctx)
+    check duplicated.isError
+    check "Duplicate file in edit request" in collectText(duplicated.content)
+    check readFile(ws / "api.nim") == apiBefore
+
+    let mixed = registry.invokeTool("edit", %*{"path": "api.nim", "files": [
+      {"path": "api.nim", "edits": [{"oldText": "a", "newText": "b"}]}
+    ]}, ctx)
+    check mixed.isError
+    check "not both" in collectText(mixed.content)
+
+    let noOp = registry.invokeTool("edit", %*{"files": [
+      {"path": "api.nim", "edits": [{"oldText": "formal", "newText": "formal"}]},
+      {"path": "impl.nim", "edits": [{"oldText": "formal", "newText": "formal"}]}
+    ]}, ctx)
+    check not noOp.isError
+    check "No changes needed in the 2 requested files" in collectText(noOp.content)
+    check noOp.mutations.len == 0
+
+    # preview=true returns the combined diff without touching any file, and
+    # also works in read-only Plan Mode.
+    let dryBefore = readFile(ws / "api.nim")
+    let preview = registry.invokeTool("edit", %*{"preview": true, "files": [
+      {"path": "api.nim", "edits": [{"oldText": "formal", "newText": "FORMAL"}]},
+      {"path": "impl.nim", "edits": [{"oldText": "formal", "newText": "FORMAL"}]}
+    ]}, ctx)
+    check not preview.isError
+    check "no files were written" in collectText(preview.content)
+    check "FORMAL" in preview.diff
+    check preview.mutations.len == 0
+    check readFile(ws / "api.nim") == dryBefore
+
+    let readOnlyPolicy = newSecurityPolicy(ws, ws / ".agent", smAuto)
+    readOnlyPolicy.workspaceReadsOnly = true
+    let readOnlyCtx = ToolContext(cwd: ws, settings: defaultSettings(), security: readOnlyPolicy)
+    let readOnlyPreview = registry.invokeTool("edit", %*{"preview": true, "path": "api.nim",
+      "edits": [{"oldText": "formal", "newText": "FORMAL"}]}, readOnlyCtx)
+    check not readOnlyPreview.isError
+    check "no files were written" in collectText(readOnlyPreview.content)
+    let blocked = registry.invokeTool("edit", %*{"path": "api.nim",
+      "edits": [{"oldText": "formal", "newText": "FORMAL"}]}, readOnlyCtx)
+    check blocked.isError
+    check "prohibits editing" in collectText(blocked.content)
+
+  test "Multi-file edit rolls back written files when a later write fails":
+    let root = createTempDir("niya-edit-rollback-", "")
+    defer: removeDir(root)
+    let ws = root / "workspace"
+    let outside = root / "outside"
+    createDir(ws)
+    createDir(outside)
+    let first = outside / "first.txt"
+    let second = outside / "second.txt"
+    writeFile(first, "first original\n")
+    writeFile(second, "second original\n")
+    var prompts = 0
+    let policy = newSecurityPolicy(ws, ws / ".agent", smAuto,
+      proc(action: PermissionAction, target, reason: string): PermissionDecision =
+        inc prompts
+        if target.endsWith("second.txt"):
+          # Another editor changes the file after precheck but before commit.
+          writeFile(second, "second changed by editor\n")
+        pdAllow)
+    let ctx = ToolContext(cwd: ws, settings: defaultSettings(), security: policy)
+    let output = newToolRegistry(DefaultBuiltInTools).invokeTool("edit", %*{"files": [
+      {"path": first, "edits": [{"oldText": "first original", "newText": "first updated"}]},
+      {"path": second, "edits": [{"oldText": "second original", "newText": "second updated"}]}
+    ]}, ctx)
+    check output.isError
+    check "File changed before write" in collectText(output.content)
+    check "Rolled back 1 file(s)" in collectText(output.content)
+    check prompts == 2
+    check readFile(first) == "first original\n"
+    check readFile(second) == "second changed by editor\n"
+
   test "Auto and YOLO file and shell policies enforce boundaries and reuse outside directory grants":
     let root = createTempDir("niya-auto-policy-", "")
     defer: removeDir(root)

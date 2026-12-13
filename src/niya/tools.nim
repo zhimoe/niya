@@ -503,29 +503,30 @@ proc execWriteTool(args: JsonNode, ctx: ToolContext): ToolOutput =
 
 # 3. `edit` tool (exact unique non-overlapping replacements, BOM + CRLF preservation, unified diff)
 
-proc normalizeEditArgs(args: JsonNode): tuple[edits: seq[EditBlock], error: string] =
+proc normalizeEditArgs(args: JsonNode, labelPrefix = ""): tuple[edits: seq[EditBlock], error: string] =
+  let editsLabel = labelPrefix & "edits"
   var editsNode = args{"edits"}
   if not editsNode.isNil and editsNode.kind == JString:
     try:
       editsNode = parseJson(editsNode.getStr())
     except CatchableError:
-      return (@[], "`edits` must contain a valid JSON array of replacements.")
+      return (@[], "`" & editsLabel & "` must contain a valid JSON array of replacements.")
 
   var blocks: seq[JsonNode]
   if not editsNode.isNil:
     case editsNode.kind
     of JArray: blocks = editsNode.elems
     of JObject: blocks.add(editsNode)
-    else: return (@[], "`edits` must be an array of replacements.")
+    else: return (@[], "`" & editsLabel & "` must be an array of replacements.")
   if args.hasKey("oldText") or args.hasKey("newText"):
     blocks.add(args)
   if blocks.len == 0:
-    return (@[], "Edit tool requires a non-empty `edits` array of {oldText, newText}.")
+    return (@[], "Edit tool requires a non-empty `" & editsLabel & "` array of {oldText, newText}.")
 
   for idx, item in blocks.pairs:
     let oldText = item{"oldText"}
     let newText = item{"newText"}
-    let label = "edits[" & $idx & "]"
+    let label = labelPrefix & "edits[" & $idx & "]"
     if oldText.isNil or oldText.kind != JString:
       return (@[], label & ".oldText must be a string copied from the file.")
     if oldText.getStr().len == 0:
@@ -667,93 +668,253 @@ proc applyEditSpans(original, normalized: string, spans: openArray[MatchedSpan])
     cursor = stop
   result.add(original[cursor ..< original.len])
 
-proc execEditTool(args: JsonNode, ctx: ToolContext): ToolOutput =
+const MaxEditFilesPerCall = 32
+
+type
+  EditFileRequest = object
+    displayPath, labelPrefix: string
+    edits: seq[EditBlock]
+
+  EditFilePlan = object
+    displayPath: string
+    fullPath: string
+    rawFile: string
+    finalText: string
+    diffText: string
+    editCount: int
+    changed: bool
+    permit: FileWritePermit
+
+proc normalizeEditRequests(args: JsonNode): tuple[requests: seq[EditFileRequest], error: string] =
+  var filesNode = args{"files"}
   let rawPath = args{"path"}.getStr("").strip()
+  let hasFiles = not filesNode.isNil
+  if hasFiles and rawPath.len > 0:
+    return (@[], "Provide either `path` with `edits` or a `files` array, not both.")
+  if hasFiles:
+    if filesNode.kind == JString:
+      try:
+        filesNode = parseJson(filesNode.getStr())
+      except CatchableError:
+        return (@[], "`files` must contain a valid JSON array of {path, edits} objects.")
+    if filesNode.kind != JArray or filesNode.len == 0:
+      return (@[], "`files` must be a non-empty array of {path, edits} objects.")
+    if filesNode.len > MaxEditFilesPerCall:
+      return (@[], "`files` supports at most " & $MaxEditFilesPerCall & " files per call.")
+    for idx, item in filesNode.elems:
+      if item.isNil or item.kind != JObject:
+        return (@[], "files[" & $idx & "] must be an object with path and edits.")
+      let displayPath = item{"path"}.getStr("").strip()
+      if displayPath.len == 0:
+        return (@[], "files[" & $idx & "].path is required.")
+      let labelPrefix = "files[" & $idx & "]."
+      let (edits, argError) = normalizeEditArgs(item, labelPrefix)
+      if argError.len > 0:
+        return (@[], argError)
+      result.requests.add(EditFileRequest(
+        displayPath: displayPath, labelPrefix: labelPrefix, edits: edits))
+    return
   if rawPath.len == 0:
-    return errorOutput("Missing required parameter: path")
+    return (@[], "Edit tool requires `path` with `edits`, or a non-empty `files` array.")
   let (edits, argError) = normalizeEditArgs(args)
   if argError.len > 0:
-    return errorOutput(argError)
+    return (@[], argError)
+  result.requests.add(EditFileRequest(displayPath: rawPath, edits: edits))
 
-  let fullPath = resolvePathFrom(rawPath, ctx.cwd)
-  if not fileExists(fullPath):
-    return errorOutput("Could not edit file (not found): " & rawPath)
+proc prepareEditFilePlan(req: EditFileRequest, ctx: ToolContext, previewOnly: bool):
+    tuple[plan: EditFilePlan, error: string] =
+  result.plan.displayPath = req.displayPath
+  result.plan.editCount = req.edits.len
+  result.plan.fullPath = resolvePathFrom(req.displayPath, ctx.cwd)
+  if not fileExists(result.plan.fullPath):
+    return (result.plan, "Could not edit file (not found): " & req.displayPath)
 
-  var permit = ctx.security.beginFileMutation(fullPath, isEdit = true)
-  if permit.error.len > 0:
-    return errorOutput(permit.error)
+  if previewOnly:
+    let readError = ctx.security.checkFileRead(result.plan.fullPath)
+    if readError.len > 0:
+      return (result.plan, readError)
+  else:
+    result.plan.permit = ctx.security.beginFileMutation(result.plan.fullPath, isEdit = true)
+    if result.plan.permit.error.len > 0:
+      return (result.plan, result.plan.permit.error)
 
-  var rawFile = ""
   try:
-    rawFile = readFile(fullPath)
+    result.plan.rawFile = readFile(result.plan.fullPath)
   except CatchableError as e:
-    return errorOutput("Failed to read " & rawPath & ": " & e.msg)
+    return (result.plan, "Failed to read " & req.displayPath & ": " & e.msg)
 
+  let rawFile = result.plan.rawFile
   let hasBom = rawFile.startsWith("\xEF\xBB\xBF")
   let withoutBom = if hasBom: rawFile[3 .. ^1] else: rawFile
   let normContent = withoutBom.replace("\r\n", "\n")
 
   var spans: seq[MatchedSpan] = @[]
-  for idx, ed in edits.pairs:
+  for idx, ed in req.edits.pairs:
+    let label = req.labelPrefix & "edits[" & $idx & "]"
     let needle = ed.oldText.replace("\r\n", "\n")
     var replacement = ed.newText.replace("\r\n", "\n")
     let firstPos = normContent.find(needle)
     if firstPos >= 0:
       let secondPos = normContent.find(needle, firstPos + 1)
       if secondPos >= 0:
-        return errorOutput("edits[" & $idx & "].oldText matched multiple locations in " & rawPath &
-                           ". Include more surrounding context lines to make it unique.")
-      spans.add(MatchedSpan(startIdx: firstPos, endIdx: firstPos + needle.len, newText: replacement))
+        return (result.plan, label & ".oldText matched multiple locations in " &
+          req.displayPath & ". Include more surrounding context lines to make it unique.")
+      spans.add(MatchedSpan(startIdx: firstPos, endIdx: firstPos + needle.len,
+        newText: replacement))
     else:
       let fuzzy = findFuzzyLineMatchSpan(normContent, needle)
       if fuzzy.count == 0:
-        return errorOutput("Could not find exact or fuzzy match for edits[" & $idx & "].oldText in " & rawPath &
+        return (result.plan, "Could not find exact or fuzzy match for " & label &
+          ".oldText in " & req.displayPath &
           ".\nNo edits in this call were written. Read the target section again and retry with a short, " &
           "unique excerpt copied from the current file as oldText.")
       if fuzzy.count > 1:
-        return errorOutput("edits[" & $idx & "].oldText matched multiple locations (fuzzy) in " & rawPath &
-                           ". Include more surrounding context lines to make it unique.")
-      if fuzzy.trailingLf and not replacement.endsWith("\n") and fuzzy.endIdx <= normContent.len and
-         fuzzy.endIdx > 0 and normContent[fuzzy.endIdx - 1] == '\n':
+        return (result.plan, label & ".oldText matched multiple locations (fuzzy) in " &
+          req.displayPath & ". Include more surrounding context lines to make it unique.")
+      if fuzzy.trailingLf and not replacement.endsWith("\n") and
+          fuzzy.endIdx <= normContent.len and fuzzy.endIdx > 0 and
+          normContent[fuzzy.endIdx - 1] == '\n':
         replacement.add("\n")
-      spans.add(MatchedSpan(startIdx: fuzzy.startIdx, endIdx: fuzzy.endIdx, newText: replacement))
+      spans.add(MatchedSpan(startIdx: fuzzy.startIdx, endIdx: fuzzy.endIdx,
+        newText: replacement))
 
   spans.sort(proc(a, b: MatchedSpan): int = cmp(a.startIdx, b.startIdx))
   for i in 1 ..< spans.len:
     if spans[i].startIdx < spans[i - 1].endIdx:
-      return errorOutput("Overlapping edits detected in " & rawPath & ". Merge nearby replacements into a single edit.")
+      return (result.plan, "Overlapping edits detected in " & req.displayPath &
+        ". Merge nearby replacements into a single edit.")
 
   let updated = applyEditSpans(withoutBom, normContent, spans)
   if updated == withoutBom:
-    return okTextOutput("No changes needed in " & rawPath & ". The content already matches the requested edits.")
-  let diffText = buildSimpleUnifiedDiff(rawPath, normContent, updated.replace("\r\n", "\n"))
-  let finalText = (if hasBom: "\xEF\xBB\xBF" else: "") & updated
+    result.plan.finalText = rawFile
+    return (result.plan, "")
+  result.plan.changed = true
+  result.plan.finalText = (if hasBom: "\xEF\xBB\xBF" else: "") & updated
+  result.plan.diffText = buildSimpleUnifiedDiff(req.displayPath, normContent,
+    updated.replace("\r\n", "\n"))
+  (result.plan, "")
 
-  let preview = if permit.needsConfirmation():
-      redactToolText(if diffText.len <= 3000 and '\0' notin diffText: diffText
-        else: "Replace " & $rawFile.len & " bytes with " & $finalText.len & " bytes", ctx.settings.safety)
-    else: ""
-  let denial = ctx.security.confirmFileMutation(permit, preview)
-  if denial.len > 0:
-    return errorOutput(denial)
+proc execEditTool(args: JsonNode, ctx: ToolContext): ToolOutput =
+  let (requests, argError) = normalizeEditRequests(args)
+  if argError.len > 0:
+    return errorOutput(argError)
+  let previewOnly = args{"preview"}.getBool(false)
 
-  try:
-    ctx.security.commitFileMutation(permit, finalText, expectedContent = some(rawFile))
-  except CatchableError as e:
-    return errorOutput("Failed to write edited file " & rawPath & ": " & e.msg)
+  # Reject duplicates before permissions or reads so the same file is never
+  # prompted or snapshotted twice.
+  var seenPaths = initHashSet[string]()
+  for req in requests:
+    let fullPath = resolvePathFrom(req.displayPath, ctx.cwd)
+    let canonicalPath = try:
+        safeCanonicalPath(fullPath)
+      except CatchableError:
+        fullPath
+    if canonicalPath in seenPaths:
+      return errorOutput("Duplicate file in edit request: " & req.displayPath &
+        ". Combine its edits into one entry.")
+    seenPaths.incl(canonicalPath)
 
-  var outp = okTextOutput("Successfully replaced " & $edits.len & " block(s) in " & rawPath & ".", diff = diffText)
-  let skipped = if rawFile.len > MaxFileSnapshotBytes or finalText.len > MaxFileSnapshotBytes:
-      "file exceeds the snapshot size limit"
+  var plans: seq[EditFilePlan] = @[]
+  for req in requests:
+    let (plan, planError) = prepareEditFilePlan(req, ctx, previewOnly)
+    if planError.len > 0:
+      return errorOutput(planError)
+    plans.add(plan)
+
+  var changedCount = 0
+  var combinedDiff = ""
+  for plan in plans:
+    if not plan.changed:
+      continue
+    inc changedCount
+    if combinedDiff.len > 0:
+      combinedDiff.add("\n")
+    combinedDiff.add(plan.diffText)
+
+  if changedCount == 0:
+    if plans.len == 1:
+      return okTextOutput("No changes needed in " & plans[0].displayPath &
+        ". The content already matches the requested edits.")
+    return okTextOutput("No changes needed in the " & $plans.len &
+      " requested files. Their content already matches the requested edits.")
+
+  if previewOnly:
+    var previewBlocks = 0
+    for plan in plans:
+      if plan.changed:
+        inc previewBlocks, plan.editCount
+    return okTextOutput("Preview: " & $previewBlocks & " block(s) across " &
+      $changedCount & " file(s); no files were written.", diff = combinedDiff)
+
+  for i in 0 ..< plans.len:
+    if not plans[i].changed:
+      continue
+    var permit = plans[i].permit
+    let preview = if permit.needsConfirmation():
+        redactToolText(if plans[i].diffText.len <= 3000 and '\0' notin plans[i].diffText:
+            plans[i].diffText
+          else:
+            "Replace " & $plans[i].rawFile.len & " bytes with " &
+              $plans[i].finalText.len & " bytes", ctx.settings.safety)
+      else:
+        ""
+    let denial = ctx.security.confirmFileMutation(permit, preview)
+    if denial.len > 0:
+      return errorOutput(denial)
+    plans[i].permit = permit
+
+  var committed: seq[int] = @[]
+  for i in 0 ..< plans.len:
+    if not plans[i].changed:
+      continue
+    try:
+      ctx.security.commitFileMutation(plans[i].permit, plans[i].finalText,
+        expectedContent = some(plans[i].rawFile))
+      committed.add(i)
+    except CatchableError as e:
+      var rollbackFailures: seq[string] = @[]
+      for j in committed:
+        try:
+          ctx.security.commitFileMutation(plans[j].permit, plans[j].rawFile,
+            expectedContent = some(plans[j].finalText))
+        except CatchableError as rollbackError:
+          rollbackFailures.add(plans[j].displayPath & ": " & rollbackError.msg)
+      var message = "Failed to write " & plans[i].displayPath & ": " & e.msg
+      if committed.len > 0:
+        message.add("\nRolled back " & $committed.len &
+          " file(s) written earlier in this call.")
+      if rollbackFailures.len > 0:
+        message.add("\nRollback failed for " & rollbackFailures.join("; ") &
+          ". Inspect these files before retrying.")
+      return errorOutput(message)
+
+  var mutations: seq[FileMutation] = @[]
+  var totalBlocks = 0
+  for plan in plans:
+    if not plan.changed:
+      continue
+    inc totalBlocks, plan.editCount
+    let skipped = if plan.rawFile.len > MaxFileSnapshotBytes or
+        plan.finalText.len > MaxFileSnapshotBytes:
+        "file exceeds the snapshot size limit"
+      else:
+        ""
+    mutations.add(FileMutation(
+      path: plan.fullPath,
+      displayPath: plan.displayPath,
+      before: (if skipped.len == 0: some(plan.rawFile) else: none(string)),
+      after: (if skipped.len == 0: some(plan.finalText) else: none(string)),
+      skippedReason: skipped
+    ))
+
+  let message = if plans.len == 1:
+      "Successfully replaced " & $plans[0].editCount & " block(s) in " &
+        plans[0].displayPath & "."
     else:
-      ""
-  outp.mutations = @[FileMutation(
-    path: fullPath,
-    displayPath: rawPath,
-    before: (if skipped.len == 0: some(rawFile) else: none(string)),
-    after: (if skipped.len == 0: some(finalText) else: none(string)),
-    skippedReason: skipped
-  )]
+      "Successfully applied " & $totalBlocks & " block(s) across " &
+        $changedCount & " file(s)."
+  var outp = okTextOutput(message, diff = combinedDiff)
+  outp.mutations = mutations
   outp
 
 # 4. `bash` & `powershell` tools (cross-platform POSIX + native Windows Git Bash & PowerShell)
@@ -1435,11 +1596,16 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
 
   reg.tools["edit"] = AgentTool(
     name: "edit",
-    description: "Edit an existing file using exact, unique, non-overlapping text replacements. Preserves UTF-8 BOM and untouched line endings, including mixed LF/CRLF files.",
-    snippet: "Make precise file edits with exact text replacement, including multiple disjoint edits in one call",
+    description: "Edit one file with path+edits, or several files atomically with files. " &
+      "Every replacement is matched against the original content before any write. Set preview=true to return " &
+      "the combined diff without writing. If a write fails, files written earlier in the same call are rolled back. " &
+      "Preserves UTF-8 BOM and untouched line endings, including mixed LF/CRLF files.",
+    snippet: "Make precise single- or multi-file edits with exact text replacement",
     guidelines: @[
       "Read the target section before editing. Copy a short, unique oldText from the current file without using placeholders or line numbers.",
       "Batch disjoint changes to one file. Every oldText matches the original file in that call. Merge nearby changes if their matches would overlap.",
+      "Use files for related changes across several files (for example interface, implementation, and test). All files are prechecked before the first write.",
+      "Use preview=true for a dry run of a multi-file patch; it reports the combined diff and writes nothing.",
       "To insert after an existing line, use oldText=\"anchor\\n\" and newText=\"anchor\\nadded\\n\", with the actual line in place of anchor. To delete oldText, use an empty newText."
     ],
     exposure: teDirect,
@@ -1447,7 +1613,7 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
     parameters: %*{
       "type": "object",
       "properties": {
-        "path": { "type": "string", "description": "Path to the file to edit (relative or absolute)" },
+        "path": { "type": "string", "description": "Path to the single file to edit (relative or absolute)" },
         "edits": {
           "type": "array",
           "minItems": 1,
@@ -1462,9 +1628,40 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
             },
             "required": ["oldText", "newText"]
           }
+        },
+        "preview": {
+          "type": "boolean",
+          "description": "Return the combined diff and write nothing. Useful before applying a multi-file patch."
+        },
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "description": "Atomic multi-file edit. Provide either path+edits or files, not both.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": { "type": "string", "description": "Path to the file to edit (relative or absolute)" },
+              "edits": {
+                "type": "array",
+                "minItems": 1,
+                "description": "List of non-overlapping {oldText, newText} replacements matched against this file",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "oldText": { "type": "string", "minLength": 1,
+                      "description": "Non-empty, unique text copied exactly from the current file." },
+                    "newText": { "type": "string",
+                      "description": "Replacement text. Use an empty string for deletion." }
+                  },
+                  "required": ["oldText", "newText"]
+                }
+              }
+            },
+            "required": ["path", "edits"]
+          }
         }
-      },
-      "required": ["path", "edits"]
+      }
     },
     execute: execEditTool
   )
