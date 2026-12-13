@@ -1109,3 +1109,291 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
       timeoutSeconds: 1
     ))
     check timeoutCode == 5
+
+  test "literalPrompt preserves extraImages without expanding @file tokens (including queued prompts)":
+    let tmp = getTempDir() / ("niya_literal_images_" & $nowUnixMs())
+    let agentDir = tmp / "agent"
+    createDir(agentDir)
+    defer: removeDir(tmp)
+    writeFile(tmp / "secret.txt", "DO_NOT_INLINE_ME\n")
+    writeFile(agentDir / "models.json", """{
+      "providers": {
+        "local": {
+          "baseUrl": "http://127.0.0.1:1/v1",
+          "api": "openai-completions",
+          "apiKey": "k",
+          "models": [{"id": "m", "input": ["text", "image"]}]
+        }
+      }
+    }""")
+
+    var capturedBodies: seq[JsonNode] = @[]
+    var callNum = 0
+    let img1 = imageBlock("iVBORw0KGgo=", "image/png")
+    let img2 = imageBlock("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "image/gif")
+    var rtRef: AgentRuntime = nil
+    let transport: HttpStreamTransport = proc(
+      url, httpMethod: string, headers: Table[string, string],
+      body, proxyUrl: string, timeoutMs: int, abort: AbortFlag,
+      onLine: HttpLineChunkCallback
+    ): HttpStreamResponse =
+      inc callNum
+      capturedBodies.add(parseJson(body))
+      if callNum == 1 and not rtRef.isNil:
+        rtRef.enqueueFollowUp(QueuedPrompt(
+          text: "followup @secret.txt",
+          images: @[img2],
+          literal: true
+        ))
+      onLine("""data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}""")
+      onLine("data: [DONE]")
+      HttpStreamResponse(statusCode: 200)
+
+    let cfg = loadConfigBundle(tmp, agentDir, projectTrusted = true, loadContext = false)
+    let reg = newProviderRegistry(cfg, transport)
+    let (model, _) = reg.resolveModel(cfg, "local/m", "", "")
+    let sess = newSessionManager(tmp, tmp / "sessions", persist = false)
+    defer: sess.close()
+    let rt = newAgentRuntime(cfg, reg, newToolRegistry(["read"]), nil, @[],
+      newSecurityPolicy(tmp, agentDir, smAuto), sess, model, tlOff)
+    defer: rt.close()
+    rtRef = rt
+
+    let reply = rt.runPrompt("describe @secret.txt", extraImages = @[img1], literalPrompt = true)
+    check reply.stopReason == srStop
+    check capturedBodies.len == 2
+
+    # First call: literal text + image preserved, @secret.txt NOT expanded.
+    let firstUser = capturedBodies[0]["messages"][^1]
+    check firstUser["role"].getStr() == "user"
+    check firstUser["content"].kind == JArray
+    check firstUser["content"].len == 2
+    check firstUser["content"][0]["text"].getStr() == "describe @secret.txt"
+    check "DO_NOT_INLINE_ME" notin $firstUser
+    check firstUser["content"][1]["type"].getStr() == "image_url"
+    check "data:image/png;base64,iVBORw0KGgo=" in firstUser["content"][1]["image_url"]["url"].getStr()
+
+    # Second call: queued literal follow-up also preserves its image and skips @file expansion.
+    let secondUser = capturedBodies[1]["messages"][^1]
+    check secondUser["role"].getStr() == "user"
+    check secondUser["content"].kind == JArray
+    check secondUser["content"].len == 2
+    check secondUser["content"][0]["text"].getStr() == "followup @secret.txt"
+    check "DO_NOT_INLINE_ME" notin $secondUser
+    check secondUser["content"][1]["type"].getStr() == "image_url"
+    check "data:image/gif;base64," in secondUser["content"][1]["image_url"]["url"].getStr()
+
+  test "Plan Mode captures only final srStop replies, clears drafts on exit/session reset, and permits preview-only edit":
+    let tmp = getTempDir() / ("niya_plan_capture_" & $nowUnixMs())
+    let ws = tmp / "ws"
+    let agentDir = tmp / "agent"
+    createDir(ws)
+    createDir(agentDir)
+    defer: removeDir(tmp)
+    writeFile(ws / "demo.txt", "before\n")
+    writeFile(agentDir / "models.json", """{
+      "providers": {
+        "local": {
+          "baseUrl": "http://127.0.0.1:1/v1",
+          "api": "openai-completions",
+          "apiKey": "k",
+          "models": [{"id": "m"}]
+        }
+      }
+    }""")
+
+    var scenario = 0
+    var turnStep = 0
+    let transport: HttpStreamTransport = proc(
+      url, httpMethod: string, headers: Table[string, string],
+      body, proxyUrl: string, timeoutMs: int, abort: AbortFlag,
+      onLine: HttpLineChunkCallback
+    ): HttpStreamResponse =
+      inc turnStep
+      if scenario == 1:
+        if turnStep == 1:
+          let calls = %*[{"index": 0, "id": "c1", "type": "function",
+            "function": {"name": "read", "arguments": "{\"path\":\"demo.txt\"}"}}]
+          onLine("data: " & $(%*{"choices": [{"delta": {"content": "Let me inspect demo.txt first.", "tool_calls": calls}, "finish_reason": "tool_calls"}]}))
+        else:
+          return HttpStreamResponse(statusCode: 500, errorBody: "boom")
+      else:
+        onLine("data: " & $(%*{"choices": [{"delta": {"content": "# Final Plan\n1. Update demo.txt"}, "finish_reason": "stop"}]}))
+      onLine("data: [DONE]")
+      HttpStreamResponse(statusCode: 200)
+
+    let cfg = loadConfigBundle(ws, agentDir, projectTrusted = true, loadContext = false)
+    let reg = newProviderRegistry(cfg, transport)
+    let (model, _) = reg.resolveModel(cfg, "local/m", "", "")
+    let sess = newSessionManager(ws, tmp / "sessions", persist = false)
+    defer: sess.close()
+    let rt = newAgentRuntime(cfg, reg, newToolRegistry(DefaultBuiltInTools), nil, @[],
+      newSecurityPolicy(ws, agentDir, smAuto), sess, model, tlOff)
+    defer: rt.close()
+
+    rt.enterPlanMode()
+    check "edit" in rt.toolRegistry.activeNames
+    check "tool_search" notin rt.toolRegistry.activeNames
+    # edit(preview=true) works in Plan Mode; edit(preview=false) is blocked.
+    let toolCtx = ToolContext(cwd: ws, settings: rt.cfg.settings, security: rt.security, abort: newAbortFlag())
+    let prevRes = rt.toolRegistry.invokeTool("edit", %*{
+      "path": "demo.txt", "edits": [{"oldText": "before", "newText": "after"}], "preview": true
+    }, toolCtx)
+    check not prevRes.isError
+    check readFile(ws / "demo.txt") == "before\n"
+    let writeRes = rt.toolRegistry.invokeTool("edit", %*{
+      "path": "demo.txt", "edits": [{"oldText": "before", "newText": "after"}]
+    }, toolCtx)
+    check writeRes.isError
+    check readFile(ws / "demo.txt") == "before\n"
+
+    # Intermediate tool-narration + subsequent API error must NOT produce a plan draft.
+    scenario = 1
+    turnStep = 0
+    discard rt.runPrompt("plan this")
+    check rt.planDraftVersion == 0
+    check rt.lastPlanText.len == 0
+
+    # Clean srStop final answer without tool calls DOES capture a plan draft.
+    scenario = 2
+    turnStep = 0
+    discard rt.runPrompt("plan this cleanly")
+    check rt.planDraftVersion == 1
+    check "# Final Plan" in rt.lastPlanText
+
+    # Session reset (restoreSessionState) clears the stale plan draft.
+    rt.restoreSessionState()
+    check rt.planDraftVersion == 0
+    check rt.lastPlanText.len == 0
+
+    # reapplyPlanMode keeps Plan Mode locked after toolRegistry replacement.
+    rt.toolRegistry = newToolRegistry(DefaultBuiltInTools)
+    rt.reapplyPlanMode()
+    check "write" notin rt.toolRegistry.activeNames
+    check "bash" notin rt.toolRegistry.activeNames
+    rt.exitPlanMode()
+    check "write" in rt.toolRegistry.activeNames
+
+  test "Compaction budgets carried user messages, honors reported tokens on split, and tracks multi-file edit carry":
+    let tmp = getTempDir() / ("niya_compact_p1_" & $nowUnixMs())
+    let ws = tmp / "ws"
+    let agentDir = tmp / "agent"
+    createDir(ws)
+    createDir(agentDir)
+    defer: removeDir(tmp)
+    writeFile(agentDir / "models.json", """{
+      "providers": {
+        "local": {
+          "baseUrl": "http://127.0.0.1:1/v1",
+          "api": "openai-completions",
+          "apiKey": "k",
+          "models": [{"id": "small", "contextWindow": 8000}]
+        }
+      }
+    }""")
+
+    let summaryTransport: HttpStreamTransport = proc(
+      url, httpMethod: string, headers: Table[string, string],
+      body, proxyUrl: string, timeoutMs: int, abort: AbortFlag,
+      onLine: HttpLineChunkCallback
+    ): HttpStreamResponse =
+      onLine("""data: {"choices":[{"delta":{"content":"Concise summary of earlier work."},"finish_reason":"stop"}]}""")
+      onLine("data: [DONE]")
+      HttpStreamResponse(statusCode: 200)
+
+    let cfg = loadConfigBundle(ws, agentDir, projectTrusted = true, loadContext = false)
+    let reg = newProviderRegistry(cfg, summaryTransport)
+    let (model, _) = reg.resolveModel(cfg, "local/small", "", "")
+    let sess = newSessionManager(ws, tmp / "sessions", persist = false)
+    defer: sess.close()
+    let rt = newAgentRuntime(cfg, reg, newToolRegistry(DefaultBuiltInTools), nil, @[],
+      newSecurityPolicy(ws, agentDir, smAuto), sess, model, tlOff)
+    defer: rt.close()
+
+    # Populate small-estimate turns whose reported provider usage exceeds threshold (8000 - 4000 = 4000),
+    # including a multi-file edit, a preview-only edit, a failed write, and a ./ relative read.
+    discard sess.appendMessage(newUserMessage("User goal 1: " & "x".repeat(3000)))
+    discard sess.appendMessage(AgentMessage(
+      role: mrAssistant, provider: "local", model: "small", stopReason: srToolUse,
+      assistantBlocks: @[
+        toolCallBlock("t1", "read", %*{"path": "./src/a.nim"}),
+        toolCallBlock("t2", "edit", %*{"files": [
+          {"path": ws / "src/a.nim", "edits": []},
+          {"path": "src/b.nim", "edits": []}
+        ]}),
+        toolCallBlock("t3", "edit", %*{"path": "src/preview_only.nim", "edits": [], "preview": true}),
+        toolCallBlock("t4", "write", %*{"path": "src/failed.nim", "content": "x"})
+      ]
+    ))
+    discard sess.appendMessage(AgentMessage(role: mrToolResult, toolCallId: "t1", toolName: "read", resultBlocks: @[textBlock("ok")]))
+    discard sess.appendMessage(AgentMessage(role: mrToolResult, toolCallId: "t2", toolName: "edit", resultBlocks: @[textBlock("ok")]))
+    discard sess.appendMessage(AgentMessage(role: mrToolResult, toolCallId: "t3", toolName: "edit", resultBlocks: @[textBlock("diff")]))
+    discard sess.appendMessage(AgentMessage(role: mrToolResult, toolCallId: "t4", toolName: "write", resultBlocks: @[textBlock("denied")], isError: true))
+
+    discard sess.appendMessage(newUserMessage("User goal 2: " & "y".repeat(3000)))
+    discard sess.appendMessage(AgentMessage(
+      role: mrAssistant, provider: "local", model: "small", stopReason: srStop,
+      usage: Usage(inputTokens: 5200, outputTokens: 200, totalTokens: 5400),
+      assistantBlocks: @[textBlock("done turn 2")]
+    ))
+    discard sess.appendMessage(newUserMessage("User goal 3: short"))
+    discard sess.appendMessage(AgentMessage(
+      role: mrAssistant, provider: "local", model: "small", stopReason: srStop,
+      usage: Usage(inputTokens: 5600, outputTokens: 150, totalTokens: 5750),
+      assistantBlocks: @[textBlock("done turn 3")]
+    ))
+
+    # Non-forced compaction must trigger using reported tokens even though char estimate < keepRecentTokens.
+    let compacted = rt.compactSession(force = false)
+    check compacted.isSome
+    let summary = compacted.get
+    check "src/a.nim" in summary
+    check "src/b.nim" in summary
+    check "src/preview_only.nim" notin summary
+    check "src/failed.nim" notin summary
+    # Carried summary must stay budgeted well below the 8000-token context window (no re-compaction loop).
+    let (postMsgs, _, _) = sess.buildActiveContext()
+    check estimateContextTokens(rt.runtimeSystemPrompt(), postMsgs) < 4000
+
+  test "OpenAI Completions and Responses subtract cached_tokens from inputTokens without double billing":
+    let pricing = ModelPricing(input: 10.0, output: 20.0, cacheRead: 1.0, cacheWrite: 0.0)
+    let compModel = ModelConfig(
+      id: "gpt-4o", provider: "openai", api: "openai-completions",
+      baseUrl: "https://api.openai.com/v1", maxTokens: 1024, cost: pricing
+    )
+    let compTransport: HttpStreamTransport = proc(
+      url, httpMethod: string, headers: Table[string, string],
+      body, proxyUrl: string, timeoutMs: int, abort: AbortFlag,
+      onLine: HttpLineChunkCallback
+    ): HttpStreamResponse =
+      onLine("""data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":100,"total_tokens":1100,"prompt_tokens_details":{"cached_tokens":800}}}""")
+      onLine("data: [DONE]")
+      HttpStreamResponse(statusCode: 200)
+    let compMsg = openAICompletionsAdapter(ProviderRequest(model: compModel, messages: @[newUserMessage("hi")]),
+      compTransport, nil, nil)
+    check compMsg.usage.cacheReadTokens == 800
+    check compMsg.usage.inputTokens == 200
+    check compMsg.usage.outputTokens == 100
+    check compMsg.usage.totalTokens == 1100
+    # Cost: 200*10/1e6 + 800*1/1e6 + 100*20/1e6 = 0.002 + 0.0008 + 0.002 = 0.0048
+    check abs(compMsg.usage.costTotal - 0.0048) < 1e-9
+
+    let respModel = ModelConfig(
+      id: "gpt-5", provider: "openai", api: "openai-responses",
+      baseUrl: "https://api.openai.com/v1", maxTokens: 1024, cost: pricing
+    )
+    let respTransport: HttpStreamTransport = proc(
+      url, httpMethod: string, headers: Table[string, string],
+      body, proxyUrl: string, timeoutMs: int, abort: AbortFlag,
+      onLine: HttpLineChunkCallback
+    ): HttpStreamResponse =
+      onLine("""data: {"type":"response.output_text.delta","delta":"ok"}""")
+      onLine("""data: {"type":"response.completed","response":{"usage":{"input_tokens":1000,"output_tokens":100,"total_tokens":1100,"input_tokens_details":{"cached_tokens":800}}}}""")
+      HttpStreamResponse(statusCode: 200)
+    let respMsg = openAIResponsesAdapter(ProviderRequest(model: respModel, messages: @[newUserMessage("hi")]),
+      respTransport, nil, nil)
+    check respMsg.usage.cacheReadTokens == 800
+    check respMsg.usage.inputTokens == 200
+    check respMsg.usage.outputTokens == 100
+    check respMsg.usage.totalTokens == 1100
+    check abs(respMsg.usage.costTotal - 0.0048) < 1e-9

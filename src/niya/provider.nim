@@ -370,6 +370,11 @@ proc streamHttpAsync(
 
 var threadUsedAsyncDisp {.threadvar.}: bool
 
+proc markThreadUsedAsyncDispatcher*() =
+  ## Record that the current thread initialized std/asyncdispatch so
+  ## `cleanupThreadAsyncDispatcher` releases its selector/IOCP handles on exit.
+  threadUsedAsyncDisp = true
+
 proc cleanupThreadAsyncDispatcher*() =
   ## Release this worker thread's thread-local asyncdispatch selector/IOCP
   ## handles, FD array, and OpenSSL context before exit so worker threads do not leak.
@@ -767,13 +772,14 @@ proc openAICompletionsAdapter*(
     # Usage block (arrives in final streaming chunk or non-stream response)
     if chunk.hasKey("usage") and chunk["usage"].kind == JObject:
       let u = chunk["usage"]
-      usage.inputTokens = u{"prompt_tokens"}.getInt(usage.inputTokens)
+      let rawInput = u{"prompt_tokens"}.getInt(usage.inputTokens + usage.cacheReadTokens)
       usage.outputTokens = u{"completion_tokens"}.getInt(usage.outputTokens)
-      usage.totalTokens = u{"total_tokens"}.getInt(usage.inputTokens + usage.outputTokens)
       if u.hasKey("prompt_tokens_details") and u["prompt_tokens_details"].kind == JObject:
-        usage.cacheReadTokens = u["prompt_tokens_details"]{"cached_tokens"}.getInt(0)
+        usage.cacheReadTokens = u["prompt_tokens_details"]{"cached_tokens"}.getInt(usage.cacheReadTokens)
       if u.hasKey("prompt_cache_hit_tokens"):
         usage.cacheReadTokens = u{"prompt_cache_hit_tokens"}.getInt(usage.cacheReadTokens)
+      usage.inputTokens = max(0, rawInput - usage.cacheReadTokens)
+      usage.totalTokens = u{"total_tokens"}.getInt(usage.inputTokens + usage.cacheReadTokens + usage.outputTokens)
 
     if not chunk.hasKey("choices") or chunk["choices"].kind != JArray or chunk["choices"].len == 0:
       return
@@ -1070,11 +1076,12 @@ proc openAIResponsesAdapter*(
   proc applyResponsesUsage(respObj: JsonNode) =
     if not respObj.isNil and respObj.kind == JObject and respObj.hasKey("usage") and respObj["usage"].kind == JObject:
       let u = respObj["usage"]
-      usage.inputTokens = u{"input_tokens"}.getInt(usage.inputTokens)
+      let rawInput = u{"input_tokens"}.getInt(usage.inputTokens + usage.cacheReadTokens)
       usage.outputTokens = u{"output_tokens"}.getInt(usage.outputTokens)
-      usage.totalTokens = u{"total_tokens"}.getInt(usage.inputTokens + usage.outputTokens)
       if u.hasKey("input_tokens_details") and u["input_tokens_details"].kind == JObject:
         usage.cacheReadTokens = u["input_tokens_details"]{"cached_tokens"}.getInt(usage.cacheReadTokens)
+      usage.inputTokens = max(0, rawInput - usage.cacheReadTokens)
+      usage.totalTokens = u{"total_tokens"}.getInt(usage.inputTokens + usage.cacheReadTokens + usage.outputTokens)
 
   proc handleResponsesPayload(payload: string) =
     if payload == "[DONE]" or payload.len == 0:

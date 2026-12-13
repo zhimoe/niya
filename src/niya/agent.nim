@@ -8,7 +8,7 @@ import ./[types, config, trust, provider, tools, skills, mcp, session, prompt, s
 const MaxAgentTurnsPerRun* = 0 # No default turn limit for the primary agent.
 const EmptyReplyNudge* = "Continue the task. Your previous reply was empty; if the work is complete, briefly confirm what changed."
 const ParallelReadOnlyTools* = ["read", "ls", "find", "grep"]
-const PlanReadOnlyTools* = ["read", "grep", "find", "ls", "ask_question", "tool_search", "list_mcp_resources", "read_mcp_resource"]
+const PlanReadOnlyTools* = ["read", "grep", "find", "ls", "edit", "ask_question", "list_mcp_resources", "read_mcp_resource"]
 const MaxParallelReadTools* = 8
 
 type
@@ -261,6 +261,14 @@ proc buildUserPromptMessage*(
     allBlocks.add(img)
   newUserBlocksMessage(allBlocks)
 
+proc buildLiteralUserMessage(text: string, extraImages: openArray[ContentBlock] = []): AgentMessage =
+  if extraImages.len == 0:
+    return newUserMessage(text)
+  var allBlocks: seq[ContentBlock] = @[textBlock(text)]
+  for img in extraImages:
+    allBlocks.add(img)
+  newUserBlocksMessage(allBlocks)
+
 # Token estimation & automatic/manual context compaction
 
 proc estimateMessageTokens*(msg: AgentMessage): int =
@@ -350,10 +358,10 @@ proc normalizeCarryPath(cwd, raw: string): string =
     try:
       let rel = relativePath(p, cwd)
       if rel.len > 0 and not rel.startsWith(".."):
-        return rel
+        return normalizedPath(rel)
     except CatchableError:
       discard
-  p
+  normalizedPath(p)
 
 proc stripCarrySections(summary: string): string =
   var cut = summary.len
@@ -398,9 +406,31 @@ proc parseCarryFromSummary(summary: string): CompactionCarry =
         else:
           touchPath(result.readFiles, item)
 
+proc extractEditPaths(args: JsonNode): seq[string] =
+  if args.isNil or args.kind != JObject:
+    return
+  let topPath = args{"path"}.getStr("").strip()
+  if topPath.len > 0:
+    result.add(topPath)
+  var filesNode = args{"files"}
+  if not filesNode.isNil and filesNode.kind == JString:
+    try: filesNode = parseJson(filesNode.getStr())
+    except CatchableError: filesNode = nil
+  if not filesNode.isNil and filesNode.kind == JArray:
+    for item in filesNode.items:
+      if item.kind == JObject:
+        let p = item{"path"}.getStr("").strip()
+        if p.len > 0:
+          result.add(p)
+
 proc collectCompactionCarry(priorSummary: string, entries: openArray[SessionEntry],
                             cwd: string): CompactionCarry =
   result = parseCarryFromSummary(priorSummary)
+  var failedToolIds = initHashSet[string]()
+  for e in entries:
+    if e.kind == sekMessage and e.message.role == mrToolResult and e.message.isError and
+        e.message.toolCallId.len > 0:
+      failedToolIds.incl(e.message.toolCallId)
   for e in entries:
     if e.kind != sekMessage:
       continue
@@ -421,13 +451,24 @@ proc collectCompactionCarry(priorSummary: string, entries: openArray[SessionEntr
       for tc in collectToolCalls(m.assistantBlocks):
         if tc.arguments.isNil or tc.arguments.kind != JObject:
           continue
-        let p = normalizeCarryPath(cwd, tc.arguments{"path"}.getStr(""))
-        if p.len == 0:
+        if tc.id.len > 0 and tc.id in failedToolIds:
           continue
         if tc.name == "read":
-          touchPath(result.readFiles, p)
-        elif tc.name in ["write", "edit"]:
-          touchPath(result.modifiedFiles, p)
+          let p = normalizeCarryPath(cwd, tc.arguments{"path"}.getStr(""))
+          if p.len > 0:
+            touchPath(result.readFiles, p)
+        elif tc.name == "write":
+          let p = normalizeCarryPath(cwd, tc.arguments{"path"}.getStr(""))
+          if p.len > 0:
+            touchPath(result.modifiedFiles, p)
+        elif tc.name == "edit":
+          let previewNode = tc.arguments{"preview"}
+          if not previewNode.isNil and previewNode.kind == JBool and previewNode.getBool():
+            continue
+          for rawPath in extractEditPaths(tc.arguments):
+            let p = normalizeCarryPath(cwd, rawPath)
+            if p.len > 0:
+              touchPath(result.modifiedFiles, p)
     else:
       discard
 
@@ -439,6 +480,29 @@ proc collectCompactionCarry(priorSummary: string, entries: openArray[SessionEntr
   keepTail(result.userMessages, MaxCarryUserMessages)
   keepTail(result.readFiles, MaxCarryFiles)
   keepTail(result.modifiedFiles, MaxCarryFiles)
+
+proc budgetCarryUserMessages(carry: var CompactionCarry, maxBytes: int) =
+  ## Keep the newest verbatim user messages that fit within `maxBytes`.
+  if maxBytes <= 0:
+    carry.userMessages.setLen(0)
+    return
+  var total = 0
+  var keptRev: seq[string] = @[]
+  for i in countdown(carry.userMessages.high, 0):
+    var msg = carry.userMessages[i]
+    let remaining = maxBytes - total
+    if remaining <= 0:
+      break
+    if msg.len > remaining:
+      if keptRev.len > 0 or remaining < 64:
+        break
+      let cut = utf8BoundaryBefore(msg, remaining)
+      msg = msg[0 ..< cut] & "\n[… truncated for context budget]"
+    keptRev.add(msg)
+    total += msg.len
+  carry.userMessages.setLen(0)
+  for i in countdown(keptRev.high, 0):
+    carry.userMessages.add(keptRev[i])
 
 proc appendCarryToSummary(summary: string, carry: CompactionCarry): string =
   result = summary
@@ -692,6 +756,8 @@ proc enterPlanMode*(rt: AgentRuntime) =
   if rt.isNil or rt.planMode:
     return
   rt.planMode = true
+  rt.lastPlanText = ""
+  rt.planDraftVersion = 0
   rt.prePlanActiveTools = rt.toolRegistry.activeNames
   var allowed = initHashSet[string]()
   for name in rt.toolRegistry.activeNames:
@@ -703,11 +769,27 @@ proc enterPlanMode*(rt: AgentRuntime) =
     rt.security.workspaceReadsOnly = true
   rt.refreshStatusSnapshot()
 
+proc reapplyPlanMode*(rt: AgentRuntime) =
+  ## Re-apply Plan Mode restrictions after `rt.toolRegistry` or config is reloaded.
+  if rt.isNil or not rt.planMode:
+    return
+  rt.prePlanActiveTools = rt.toolRegistry.activeNames
+  var allowed = initHashSet[string]()
+  for name in rt.toolRegistry.activeNames:
+    if name in PlanReadOnlyTools:
+      allowed.incl(name)
+  rt.toolRegistry.activeNames = allowed
+  if not rt.security.isNil:
+    rt.security.workspaceReadsOnly = true
+  rt.refreshStatusSnapshot()
+
 proc exitPlanMode*(rt: AgentRuntime) =
   ## Restore active tools and security policy after leaving Plan Mode.
   if rt.isNil or not rt.planMode:
     return
   rt.planMode = false
+  rt.lastPlanText = ""
+  rt.planDraftVersion = 0
   rt.toolRegistry.activeNames = rt.prePlanActiveTools
   rt.prePlanActiveTools.clear()
   if not rt.security.isNil:
@@ -769,13 +851,23 @@ proc compactSession*(rt: AgentRuntime, force = false, onEvent: AgentEventCallbac
     entries.add(entry)
   if starts.len < 2:
     return none(string)
-  let keepBudget = if force: min(4000, rt.cfg.settings.compaction.keepRecentTokens)
+  var totalEstTokens = 0
+  for entry in entries:
+    totalEstTokens += estimateMessageTokens(entry.message)
+  var keepBudget = if force: min(4000, rt.cfg.settings.compaction.keepRecentTokens)
     elif overflow: min(rt.cfg.settings.compaction.keepRecentTokens, max(1, estTokens div 4))
     else: min(rt.cfg.settings.compaction.keepRecentTokens, threshold div 2)
+  # When provider-reported tokens crossed the threshold while character-based
+  # estimates still fit inside keepBudget (e.g., CJK, dense JSON, images, or
+  # large schemas), scale keepBudget to the estimated pool so older groups compact.
+  let triggeredByReported = reportedTokens >= threshold
+  if not force and not overflow and triggeredByReported and totalEstTokens <= keepBudget:
+    keepBudget = max(1, totalEstTokens div 2)
   var splitIdx = starts[^1]
   var keptTokens = 0
   var boundary = entries.len
-  for group in countdown(starts.high, (if force or overflow: 1 else: 0)):
+  let minGroup = if force or overflow or triggeredByReported: 1 else: 0
+  for group in countdown(starts.high, minGroup):
     let start = starts[group]
     var tokens = 0
     for i in start ..< boundary:
@@ -826,6 +918,12 @@ proc compactSession*(rt: AgentRuntime, force = false, onEvent: AgentEventCallbac
   if overflow:
     # Avoid re-injecting oversized verbatim user messages during emergency overflow recovery.
     effectiveCarry.userMessages.setLen(0)
+  else:
+    let sysTokens = max(1, rt.runtimeSystemPrompt().len div 4)
+    let summaryTokens = max(1, summaryText.len div 4)
+    let availableCarryTokens = max(0, (threshold - sysTokens - summaryTokens - keptTokens) div 2)
+    let maxCarryUserBytes = min(MaxCarryUserMessages * CarryUserMessageBytes, availableCarryTokens * 4)
+    budgetCarryUserMessages(effectiveCarry, maxCarryUserBytes)
   summaryText = appendCarryToSummary(summaryText, effectiveCarry)
 
   let firstKeptId = entries[splitIdx].id
@@ -858,6 +956,8 @@ proc restoreSessionState*(rt: AgentRuntime, keepModel = false, keepThinking = fa
   var savedThinking = selectedThinking
   rt.lastAssistantText = ""
   rt.lastDiff = ""
+  rt.lastPlanText = ""
+  rt.planDraftVersion = 0
   let entries = rt.session.activeBranchEntries()
   for i in countdown(entries.high, 0):
     if entries[i].kind != sekMessage: continue
@@ -884,11 +984,38 @@ proc restoreSessionState*(rt: AgentRuntime, keepModel = false, keepThinking = fa
   rt.refreshStatusSnapshot()
   rt.thinkingLevel = clampThinkingLevel(rt.currentModel, rt.thinkingLevel)
 
+proc getSubagentManager*(rt: AgentRuntime): SubagentManager =
+  ## Thread-safe read of the active subagent manager reference.
+  if rt.isNil or rt.locksClosed:
+    return nil
+  acquire(rt.statusLock)
+  result = rt.subagentManager
+  release(rt.statusLock)
+
+proc ensureSubagentManager*(rt: AgentRuntime): SubagentManager =
+  ## Lazily create and return the subagent manager under `statusLock`.
+  if rt.isNil or not rt.subagentsEnabled or rt.locksClosed:
+    return nil
+  acquire(rt.statusLock)
+  if rt.subagentManager.isNil:
+    rt.subagentManager = newSubagentManager(rt.cfg.cwd, rt.cfg.agentDir, rt.session.id,
+      rt.cfg.settings.safety)
+  result = rt.subagentManager
+  release(rt.statusLock)
+
 proc switchSession*(rt: AgentRuntime, session: SessionManager) =
   if rt.session != session:
-    if not rt.subagentManager.isNil:
-      rt.subagentManager.close()
+    var oldSubagents: SubagentManager = nil
+    if not rt.locksClosed:
+      acquire(rt.statusLock)
+      oldSubagents = rt.subagentManager
       rt.subagentManager = nil
+      release(rt.statusLock)
+    else:
+      oldSubagents = rt.subagentManager
+      rt.subagentManager = nil
+    if not oldSubagents.isNil:
+      oldSubagents.close()
     rt.shellTasks.clear()
     rt.security.resetSessionPermissions()
     rt.session.close()
@@ -1112,7 +1239,7 @@ proc appendQueuedPrompts(rt: AgentRuntime, isSteering: bool,
   if prompts.len == 0:
     return false
   for prompt in prompts:
-    let msg = if prompt.literal: newUserMessage(prompt.text)
+    let msg = if prompt.literal: buildLiteralUserMessage(prompt.text, prompt.images)
       else: rt.buildUserPromptMessage(prompt.text, extraImages = prompt.images)
     discard rt.appendObservedMessage(msg, onEvent)
   rt.emitQueueUpdate(onEvent)
@@ -1141,13 +1268,15 @@ proc prepareSubagent(rt: AgentRuntime, profile: AgentProfile,
   result.model.maxTokens = if modelLimit > 0: min(modelLimit, SubagentMaxOutputTokens) else: SubagentMaxOutputTokens
   result.thinking = if profile.thinking.isSome: profile.thinking.get else: rt.thinkingLevel
   result.agentDir = rt.cfg.agentDir
+  let parentReadOnly = not rt.security.isNil and
+    (rt.security.workspaceReadsOnly or rt.security.sandboxMode == sandboxReadOnly)
   result.security = effectiveSecurityMode(profile, rt.security.mode)
-  result.readOnly = effectiveReadOnly(profile, rt.security.mode)
+  result.readOnly = effectiveReadOnly(profile, rt.security.mode, parentReadOnly)
   result.taintData = rt.cfg.settings.safety.taintData
   result.redactSecrets = rt.cfg.settings.safety.redactSecrets
   result.network = profile.network
   result.sandboxMode = rt.security.sandboxMode
-  result.tools = effectiveTools(profile, rt.toolRegistry.activeNames)
+  result.tools = effectiveTools(profile, rt.toolRegistry.activeNames, result.readOnly)
   let parentLimit = if rt.maxTurnsPerRun > 0: int(rt.maxTurnsPerRun) else: SubagentHardMaxTurns
   result.maxTurns = effectiveMaxTurns(profile, parentLimit)
   result.timeoutSeconds = SubagentRunSeconds
@@ -1171,8 +1300,22 @@ proc prepareSubagent(rt: AgentRuntime, profile: AgentProfile,
   result.retry = rt.cfg.settings.retry
   if contextMode == scFork:
     result.forkSystemPrompt = rt.runtimeSystemPrompt()
+    var forkedMsgs = rt.session.buildActiveContext().messages
+    # Drop any trailing synthetic recovery tool results + the in-flight assistant
+    # tool-call turn that triggered this `spawn_agent(context="fork")` call so
+    # the child does not receive a fake interrupted-tool error.
+    var recoveredCount = 0
+    var trimIdx = forkedMsgs.high
+    while trimIdx >= 0 and forkedMsgs[trimIdx].role == mrToolResult and
+        forkedMsgs[trimIdx].isError and
+        collectText(forkedMsgs[trimIdx].resultBlocks).startsWith("[recovered] Tool call was interrupted"):
+      inc recoveredCount
+      dec trimIdx
+    if recoveredCount > 0 and trimIdx >= 0 and forkedMsgs[trimIdx].role == mrAssistant and
+        collectToolCalls(forkedMsgs[trimIdx].assistantBlocks).len > 0:
+      forkedMsgs.setLen(trimIdx)
     var arr = newJArray()
-    for msg in rt.session.buildActiveContext().messages:
+    for msg in forkedMsgs:
       arr.add(msg.toJson())
     let encoded = encodeJsonUtf8(arr)
     if encoded.len > SubagentMaxContextBytes:
@@ -1217,11 +1360,9 @@ proc runPrompt*(
   let costBefore = rt.session.totalUsage.costTotal
   var pool: SubagentManager = nil
   if rt.subagentsEnabled:
-    if rt.subagentManager.isNil:
-      rt.subagentManager = newSubagentManager(rt.cfg.cwd, rt.cfg.agentDir, rt.session.id,
-        rt.cfg.settings.safety)
-    pool = rt.subagentManager
-    pool.beginRun()
+    pool = rt.ensureSubagentManager()
+    if not pool.isNil:
+      pool.beginRun()
   if not pool.isNil or hasDeadline:
     turnAbort.onIdle = makeRunIdleCallback(previousIdle, pool, hasDeadline, runDeadline, timedOutFlag)
   defer: turnAbort.onIdle = previousIdle
@@ -1299,7 +1440,7 @@ proc runPrompt*(
       onEvent(AgentEvent(kind: aekNotice,
         text: "Recovered " & $missingTools.len & " incomplete tool call(s) from an interrupted previous turn."))
 
-  let userMsg = if literalPrompt: newUserMessage(promptText)
+  let userMsg = if literalPrompt: buildLiteralUserMessage(promptText, extraImages)
     else: rt.buildUserPromptMessage(promptText, explicitFiles, extraImages)
   discard rt.appendObservedMessage(userMsg, onEvent)
   let snapshotStore = openFileSnapshotStore(rt.session)
@@ -1378,9 +1519,12 @@ proc runPrompt*(
 
     lastAssistant = assistantMsg
     let txt = collectText(assistantMsg.assistantBlocks)
-    if txt.strip().len > 0:
+    let hasVisibleText = txt.strip().len > 0
+    let hasToolCalls = collectToolCalls(assistantMsg.assistantBlocks).len > 0
+    if hasVisibleText:
       rt.lastAssistantText = txt
-      if rt.planMode and not rt.suppressPlanCapture:
+      if rt.planMode and not rt.suppressPlanCapture and
+          assistantMsg.stopReason == srStop and not hasToolCalls:
         rt.lastPlanText = txt
         inc rt.planDraftVersion
 
@@ -1393,8 +1537,6 @@ proc runPrompt*(
     if not onEvent.isNil:
       onEvent(AgentEvent(kind: aekAssistantEnd, assistantMessage: assistantMsg, assistantEntryId: assistantEntryId))
 
-    let hasVisibleText = txt.strip().len > 0
-    let hasToolCalls = collectToolCalls(assistantMsg.assistantBlocks).len > 0
     if hasVisibleText or hasToolCalls:
       emptyReplyRetries = 0
     if assistantMsg.stopReason == srStop and not hasVisibleText and not hasToolCalls and
@@ -1737,7 +1879,11 @@ proc runPrompt*(
 
       let toolStarted = getMonoTime()
       let hookFile = if tc.arguments.isNil: ""
-        else: tc.arguments{"path"}.getStr(tc.arguments{"file"}.getStr(""))
+        else:
+          let single = tc.arguments{"path"}.getStr(tc.arguments{"file"}.getStr(""))
+          if single.len > 0: single
+          elif tc.name == "edit": extractEditPaths(tc.arguments).join(",")
+          else: ""
       var outp: ToolOutput
       var toolRan = false
       if rt.cfg.settings.hooks.enabled and rt.cfg.settings.hooks.beforeTool.len > 0:
