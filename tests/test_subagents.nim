@@ -190,6 +190,32 @@ suite "Structured reports":
     check "unsupported keyword 'pattern'" in issues[0]
     check "$.properties.name" in issues[0]
 
+    # Unknown keywords, draft-07 leftovers, and malformed constraints must not
+    # silently weaken validation.
+    let typo = parseJson("""{"type":"object","requird":["name"]}""")
+    check unsupportedKeywords(typo).anyIt("unknown keyword 'requird'" in it)
+    let dependencies = parseJson("""{"type":"object","dependencies":{"a":["b"]}}""")
+    check unsupportedKeywords(dependencies).anyIt("unsupported keyword 'dependencies'" in it)
+    let malformed = parseJson("""
+      {"type":"array","minItems":-1,"items":{"type":"string","required":"name"}}
+    """)
+    let malformedIssues = unsupportedKeywords(malformed)
+    check malformedIssues.anyIt("minItems" in it and "non-negative integer" in it)
+    check malformedIssues.anyIt("required" in it and "array of property names" in it)
+    let nestedDefs = parseJson("""
+      {"$defs":{"item":{"type":"string","format":"email"}},"type":"string"}
+    """)
+    check unsupportedKeywords(nestedDefs).anyIt("format" in it and ".$defs.item" in it)
+    let emptyAllOf = parseJson("""{"allOf":[]}""")
+    check unsupportedKeywords(emptyAllOf).anyIt("at least one schema" in it)
+    let annotated = parseJson("""
+      {"$schema":"https://json-schema.org/draft/2020-12/schema","title":"Result",
+       "description":"report","default":{},"examples":[{}],"x-owner":"team",
+       "type":"object","properties":{"name":{"type":"string","minLength":1}},
+       "required":["name"],"additionalProperties":false}
+    """)
+    check unsupportedKeywords(annotated).len == 0
+
   test "anyOf and fenced JSON extraction":
     let schema = parseJson("""{"anyOf":[{"type":"string"},{"type":"integer"}]}""")
     check isValid(schema, %"ok")

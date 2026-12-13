@@ -1,20 +1,36 @@
 # Minimal JSON Schema validation for sub-agent structured reports.
-# Supports the common subset used by agent profiles: type, properties,
-# required, items, enum, anyOf/allOf, and additionalProperties.
+# Supports the common subset used by agent profiles: type, const, enum,
+# properties, required, items, anyOf/allOf, additionalProperties, and the
+# length/range bounds below. Any other validation keyword is rejected before
+# a model call instead of being silently ignored.
 
-import std/[json, options, strutils, unicode]
+import std/[json, options, sets, strutils, unicode]
 
 const
   MaxSchemaDepth = 32
   UnsupportedValidationKeywords = [
-    "$ref", "$dynamicRef", "oneOf", "not", "if", "then", "else",
+    "$ref", "$dynamicRef", "$recursiveRef", "$recursiveAnchor",
+    "$dynamicAnchor", "$vocabulary", "oneOf", "not", "if", "then", "else",
     "pattern", "format", "patternProperties", "propertyNames",
     "multipleOf", "exclusiveMinimum", "exclusiveMaximum", "uniqueItems",
     "contains", "minContains", "maxContains", "dependentRequired",
-    "dependentSchemas", "unevaluatedProperties", "unevaluatedItems",
-    "prefixItems", "minProperties", "maxProperties", "contentEncoding",
+    "dependentSchemas", "dependencies", "additionalItems",
+    "unevaluatedProperties", "unevaluatedItems", "prefixItems",
+    "minProperties", "maxProperties", "contentEncoding",
     "contentMediaType", "contentSchema"
   ]
+  SupportedValidationKeywords = [
+    "type", "const", "enum", "anyOf", "allOf", "required", "properties",
+    "additionalProperties", "items", "minItems", "maxItems", "minLength",
+    "maxLength", "minimum", "maximum"
+  ]
+  AnnotationKeywords = [
+    "$schema", "$id", "$anchor", "$comment", "title", "description",
+    "default", "examples", "example", "deprecated", "readOnly", "writeOnly"
+  ]
+  ContainerKeywords = ["definitions", "$defs"]
+  AllowedTypeNames = ["object", "array", "string", "integer", "number",
+                      "boolean", "null"]
 
 proc typeMatches(schemaType: string, value: JsonNode): bool =
   case schemaType
@@ -182,37 +198,143 @@ proc validateNode(schema, value: JsonNode, path: string, depth: int, errors: var
   else:
     discard
 
+proc isSchemaNode(node: JsonNode): bool =
+  not node.isNil and node.kind in {JObject, JBool}
+
+proc isNonNegativeInteger(node: JsonNode): bool =
+  not node.isNil and node.kind == JInt and node.getInt() >= 0
+
+proc isNumber(node: JsonNode): bool =
+  not node.isNil and node.kind in {JInt, JFloat}
+
 proc collectUnsupportedKeywords(schema: JsonNode, path: string, depth: int,
                                 found: var seq[string]) =
-  if schema.isNil or depth > MaxSchemaDepth or schema.kind != JObject:
+  if schema.isNil:
+    found.add(errorAt(path, "schema must not be null"))
     return
-  for keyword in UnsupportedValidationKeywords:
-    if schema.hasKey(keyword):
-      found.add(errorAt(path, "unsupported keyword '" & keyword & "'"))
+  if depth > MaxSchemaDepth:
+    found.add(errorAt(path, "schema nesting exceeds the limit"))
+    return
+  if schema.kind == JBool:
+    return
+  if schema.kind != JObject:
+    found.add(errorAt(path, "schema must be an object or boolean"))
+    return
 
-  for key in ["anyOf", "allOf", "oneOf"]:
-    if schema.hasKey(key) and schema[key].kind == JArray:
-      for index, child in schema[key].elems:
-        collectUnsupportedKeywords(child, path & "." & key & "[" & $index & "]",
-          depth + 1, found)
-  for key in ["not", "if", "then", "else", "additionalProperties"]:
-    if schema.hasKey(key) and schema[key].kind == JObject:
-      collectUnsupportedKeywords(schema[key], path & "." & key, depth + 1, found)
-  if schema.hasKey("properties") and schema["properties"].kind == JObject:
-    for name, child in schema["properties"].pairs:
-      collectUnsupportedKeywords(child, path & ".properties." & name, depth + 1, found)
+  for key, _ in schema.pairs:
+    if key in UnsupportedValidationKeywords:
+      found.add(errorAt(path, "unsupported keyword '" & key & "'"))
+    elif key notin SupportedValidationKeywords and key notin AnnotationKeywords and
+        key notin ContainerKeywords and not key.startsWith("x-") and
+        not key.startsWith("X-"):
+      found.add(errorAt(path, "unknown keyword '" & key & "'"))
+
+  if schema.hasKey("type"):
+    let typeNode = schema["type"]
+    if typeNode.kind == JString:
+      if typeNode.getStr() notin AllowedTypeNames:
+        found.add(errorAt(path & ".type", "unknown type '" & typeNode.getStr() & "'"))
+    elif typeNode.kind == JArray:
+      for index, item in typeNode.elems:
+        if item.kind != JString or item.getStr() notin AllowedTypeNames:
+          found.add(errorAt(path & ".type[" & $index & "]", "must be a supported type name"))
+    else:
+      found.add(errorAt(path & ".type", "must be a string or an array of strings"))
+
+  if schema.hasKey("enum") and schema["enum"].kind != JArray:
+    found.add(errorAt(path & ".enum", "must be an array"))
+
+  for key in ["anyOf", "allOf"]:
+    if schema.hasKey(key):
+      let value = schema[key]
+      if value.kind != JArray:
+        found.add(errorAt(path & "." & key, "must be an array of schemas"))
+      elif value.len == 0:
+        found.add(errorAt(path & "." & key, "must contain at least one schema"))
+      else:
+        for index, child in value.elems:
+          if not isSchemaNode(child):
+            found.add(errorAt(path & "." & key & "[" & $index & "]",
+              "must be an object or boolean schema"))
+          else:
+            collectUnsupportedKeywords(child, path & "." & key & "[" & $index & "]",
+              depth + 1, found)
+
+  if schema.hasKey("required"):
+    let required = schema["required"]
+    if required.kind != JArray:
+      found.add(errorAt(path & ".required", "must be an array of property names"))
+    else:
+      var seen = initHashSet[string]()
+      for index, item in required.elems:
+        if item.kind != JString:
+          found.add(errorAt(path & ".required[" & $index & "]", "must be a string"))
+        elif item.getStr() in seen:
+          found.add(errorAt(path & ".required[" & $index & "]",
+            "duplicate property name '" & item.getStr() & "'"))
+        else:
+          seen.incl(item.getStr())
+
+  if schema.hasKey("properties"):
+    let properties = schema["properties"]
+    if properties.kind != JObject:
+      found.add(errorAt(path & ".properties", "must be an object of schemas"))
+    else:
+      for name, child in properties.pairs:
+        if not isSchemaNode(child):
+          found.add(errorAt(path & ".properties." & name,
+            "must be an object or boolean schema"))
+        else:
+          collectUnsupportedKeywords(child, path & ".properties." & name, depth + 1, found)
+
+  if schema.hasKey("additionalProperties"):
+    let additional = schema["additionalProperties"]
+    if additional.kind == JObject:
+      collectUnsupportedKeywords(additional, path & ".additionalProperties", depth + 1, found)
+    elif additional.kind != JBool:
+      found.add(errorAt(path & ".additionalProperties",
+        "must be a boolean or a schema object"))
+
   if schema.hasKey("items"):
     let items = schema["items"]
     if items.kind == JObject:
       collectUnsupportedKeywords(items, path & ".items", depth + 1, found)
     elif items.kind == JArray:
       for index, child in items.elems:
-        collectUnsupportedKeywords(child, path & ".items[" & $index & "]", depth + 1, found)
+        if not isSchemaNode(child):
+          found.add(errorAt(path & ".items[" & $index & "]",
+            "must be an object or boolean schema"))
+        else:
+          collectUnsupportedKeywords(child, path & ".items[" & $index & "]", depth + 1, found)
     elif items.kind == JBool:
-      found.add(errorAt(path & ".items", "unsupported keyword 'items' (boolean form)"))
+      found.add(errorAt(path & ".items", "boolean form is not supported"))
+    else:
+      found.add(errorAt(path & ".items", "must be a schema object or an array of schemas"))
+
+  for key in ["minItems", "maxItems", "minLength", "maxLength"]:
+    if schema.hasKey(key) and not isNonNegativeInteger(schema[key]):
+      found.add(errorAt(path & "." & key, "must be a non-negative integer"))
+
+  for key in ["minimum", "maximum"]:
+    if schema.hasKey(key) and not isNumber(schema[key]):
+      found.add(errorAt(path & "." & key, "must be a number"))
+
+  for key in ContainerKeywords:
+    if schema.hasKey(key):
+      let container = schema[key]
+      if container.kind != JObject:
+        found.add(errorAt(path & "." & key, "must be an object of schemas"))
+      else:
+        for name, child in container.pairs:
+          if not isSchemaNode(child):
+            found.add(errorAt(path & "." & key & "." & name,
+              "must be an object or boolean schema"))
+          else:
+            collectUnsupportedKeywords(child, path & "." & key & "." & name,
+              depth + 1, found)
 
 proc unsupportedKeywords*(schema: JsonNode): seq[string] =
-  ## Return validation keywords this subset cannot enforce, with their paths.
+  ## Return validation keywords or malformed constraints this subset cannot enforce.
   collectUnsupportedKeywords(schema, "$", 0, result)
 
 proc validate*(schema, value: JsonNode): seq[string] =
