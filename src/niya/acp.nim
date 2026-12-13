@@ -566,10 +566,13 @@ proc handleSessionList(state: AcpState, id: JsonNode, params: JsonNode) =
   let preCfg = loadConfigBundle(cwd, state.opts.agentDir, projectTrusted = false, loadContext = false)
   let sessionsRoot = resolveSessionsRoot(preCfg, "")
   var sessions = newJArray()
+  let activeId = if not state.session.isNil: state.session.rt.session.id else: ""
   if not state.session.isNil:
-    sessions.add(%*{"sessionId": state.session.rt.session.id, "cwd": state.session.rt.session.cwd,
+    sessions.add(%*{"sessionId": activeId, "cwd": state.session.rt.session.cwd,
       "title": state.session.rt.session.displayName})
   for info in listSessions(sessionsRoot, cwd):
+    if activeId.len > 0 and info.id == activeId:
+      continue
     sessions.add(%*{"sessionId": info.id, "cwd": info.cwd, "title": info.displayName,
       "updatedAt": info.timestamp})
   sendResult(id, %*{"sessions": sessions})

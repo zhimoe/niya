@@ -225,75 +225,111 @@ proc close*(a: NiyaAgent) =
   if not toClose.isNil:
     toClose.close()
 
+template acquireIdleBundle(a: NiyaAgent, runBundle: untyped, body: untyped) =
+  if a.isClosed():
+    raise newException(IOError, "NiyaAgent is closed.")
+  var runBundle: RuntimeBundle = nil
+  acquire(a.stateLock.raw)
+  if a.closed.load(moAcquire) or a.bundle.isNil:
+    release(a.stateLock.raw)
+    raise newException(IOError, "NiyaAgent is closed.")
+  if a.busy:
+    release(a.stateLock.raw)
+    raise newException(IOError, "NiyaAgent already has an active turn.")
+  a.busy = true
+  runBundle = a.bundle
+  release(a.stateLock.raw)
+  defer:
+    acquire(a.stateLock.raw)
+    a.busy = false
+    release(a.stateLock.raw)
+  body
+
 proc sessionId*(a: NiyaAgent): string =
-  if a.isClosed(): "" else: a.bundle.rt.session.id
+  if a.isNil:
+    return ""
+  acquire(a.stateLock.raw)
+  defer: release(a.stateLock.raw)
+  if a.closed.load(moAcquire) or a.bundle.isNil: "" else: a.bundle.rt.session.id
 
 proc sessionPath*(a: NiyaAgent): string =
-  if a.isClosed(): "" else: a.bundle.rt.session.filePath
+  if a.isNil:
+    return ""
+  acquire(a.stateLock.raw)
+  defer: release(a.stateLock.raw)
+  if a.closed.load(moAcquire) or a.bundle.isNil: "" else: a.bundle.rt.session.filePath
 
 proc loadSession*(a: NiyaAgent, path: string) =
   ## Switch to a persisted session; the previous session is closed.
-  if a.isClosed():
-    raise newException(IOError, "NiyaAgent is closed.")
-  let resolved = resolvePathFrom(path, a.bundle.cfg.cwd)
-  let session = loadSessionFile(resolved, persist = a.bundle.rt.session.persist)
-  a.bundle.rt.switchSession(session)
+  acquireIdleBundle(a, b):
+    let resolved = resolvePathFrom(path, b.cfg.cwd)
+    let session = loadSessionFile(resolved, persist = b.rt.session.persist)
+    b.rt.switchSession(session)
 
 proc forkSession*(a: NiyaAgent, entryId: string): string =
-  if a.isClosed():
-    raise newException(IOError, "NiyaAgent is closed.")
-  let res = opForkSession(a.bundle.rt, entryId)
-  if not res.ok:
-    raise newException(IOError, res.error)
-  res.value.sessionId
+  acquireIdleBundle(a, b):
+    let res = opForkSession(b.rt, entryId)
+    if not res.ok:
+      raise newException(IOError, res.error)
+    return res.value.sessionId
 
 proc setModel*(a: NiyaAgent, providerModel: string) =
-  if a.isClosed():
-    raise newException(IOError, "NiyaAgent is closed.")
-  let res = opSetModel(a.bundle.rt, "", providerModel, allowPatternFallback = true)
-  if not res.ok:
-    raise newException(ValueError, res.error)
+  acquireIdleBundle(a, b):
+    let res = opSetModel(b.rt, "", providerModel, allowPatternFallback = true)
+    if not res.ok:
+      raise newException(ValueError, res.error)
 
 proc setThinking*(a: NiyaAgent, level: ThinkingLevel) =
-  if a.isClosed():
-    raise newException(IOError, "NiyaAgent is closed.")
-  a.bundle.rt.switchThinkingLevel(clampThinkingLevel(a.bundle.rt.currentModel, level))
+  acquireIdleBundle(a, b):
+    b.rt.switchThinkingLevel(clampThinkingLevel(b.rt.currentModel, level))
 
 proc setGoal*(a: NiyaAgent, text: string, verifierModel = ""): bool =
   ## Arm a verified goal; the next prompt and later turns run the verifier.
-  if a.isClosed():
-    raise newException(IOError, "NiyaAgent is closed.")
-  opSetGoal(a.bundle.rt, text, verifierModel).ok
+  acquireIdleBundle(a, b):
+    return opSetGoal(b.rt, text, verifierModel).ok
 
 proc goal*(a: NiyaAgent): JsonNode =
   ## Return the current goal state, or JSON null when none is set.
-  if a.isClosed():
+  if a.isNil:
+    return newJNull()
+  acquire(a.stateLock.raw)
+  defer: release(a.stateLock.raw)
+  if a.closed.load(moAcquire) or a.bundle.isNil:
     return newJNull()
   opGetGoal(a.bundle.rt)
 
 proc cancelGoal*(a: NiyaAgent) =
-  if not a.isClosed():
-    discard opUpdateGoal(a.bundle.rt, "cancel")
+  if a.isNil or a.isClosed():
+    return
+  acquireIdleBundle(a, b):
+    discard opUpdateGoal(b.rt, "cancel")
 
 proc pauseGoal*(a: NiyaAgent) =
-  if not a.isClosed():
-    discard opUpdateGoal(a.bundle.rt, "pause")
+  if a.isNil or a.isClosed():
+    return
+  acquireIdleBundle(a, b):
+    discard opUpdateGoal(b.rt, "pause")
 
 proc resumeGoal*(a: NiyaAgent) =
-  if not a.isClosed():
-    discard opUpdateGoal(a.bundle.rt, "resume")
+  if a.isNil or a.isClosed():
+    return
+  acquireIdleBundle(a, b):
+    discard opUpdateGoal(b.rt, "resume")
 
 proc listModels*(a: NiyaAgent): JsonNode =
   ## Return configured models in the same shape as the RPC model list.
-  if a.isClosed():
+  if a.isNil:
+    return newJArray()
+  acquire(a.stateLock.raw)
+  defer: release(a.stateLock.raw)
+  if a.closed.load(moAcquire) or a.bundle.isNil:
     return newJArray()
   opListModelsJson(a.bundle.rt)
 
 proc rewind*(a: NiyaAgent, entryId: string, files = true, force = false): RewindResult =
   ## Move the conversation branch and tracked files in this agent's session.
-  if a.isClosed():
-    raise newException(IOError, "NiyaAgent is closed.")
-  let res = opRewindSession(a.bundle.rt, entryId, moveFiles = files, force = force)
-  if not res.ok:
-    return RewindResult(targetEntryId: entryId, errorMessage: res.error)
-  res.value
+  acquireIdleBundle(a, b):
+    let res = opRewindSession(b.rt, entryId, moveFiles = files, force = force)
+    if not res.ok:
+      return RewindResult(targetEntryId: entryId, errorMessage: res.error)
+    return res.value

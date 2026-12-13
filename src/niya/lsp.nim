@@ -201,6 +201,7 @@ proc ensureSession(mgr: LspManager, name: string, cfg: LspServerConfig): LspServ
       return existing
     if not existing.process.isNil:
       killProcessTree(existing.process)
+      try: discard existing.process.waitForExit(timeout = 500) except CatchableError: discard
       try: existing.process.close() except CatchableError: discard
     mgr.sessions.del(name)
 
@@ -250,6 +251,7 @@ proc ensureSession(mgr: LspManager, name: string, cfg: LspServerConfig): LspServ
   }
   if not sess.writeLspFrame(initReq) or not sess.pollLspUntil(max(1500, cfg.timeoutMs), expectedRespId = initId):
     killProcessTree(procObj)
+    try: discard procObj.waitForExit(timeout = 500) except CatchableError: discard
     try: procObj.close() except CatchableError: discard
     return nil
 

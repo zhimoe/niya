@@ -74,6 +74,8 @@ proc readAvailableFd*(fd: FileHandle): tuple[data: string, eof: bool] =
         return (buf, false)
       elif n == 0:
         return ("", true)
+      elif osLastError() == OSErrorCode(EINTR):
+        return ("", false)
     if (pfd.revents and POLLHUP) != 0:
       return ("", true)
     ("", false)
@@ -143,6 +145,13 @@ proc runProcessCapture*(
     if hasDeadline and elapsedSec >= timeoutSec:
       timedOut = true
       killProcessTree(p)
+      discard p.waitForExit(timeout = 500)
+      for _ in 0 ..< 64:
+        let (tailChunk, hitEof) = readAvailableFd(outFd)
+        if tailChunk.len > 0:
+          addOutput(tailChunk)
+        if hitEof or tailChunk.len == 0:
+          break
       break
 
     if eof:

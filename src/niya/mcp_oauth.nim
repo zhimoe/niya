@@ -141,6 +141,7 @@ proc oauthRequest(url: string, verb: HttpMethod, proxyUrl: string, body = "",
     tuple[status: int, challenge: string, node: JsonNode] =
   discard checkOAuthUrl(url, allowLoopback = allowLoopback, allowPrivate = allowPrivate)
   let proxy = if proxyUrl.len > 0: newProxy(proxyUrl) else: nil
+  markThreadUsedAsyncDispatcher()
   let client = when defined(ssl):
     newAsyncHttpClient(maxRedirects = 0,
       sslContext = acquireThreadSslContext(url, proxyUrl), proxy = proxy)

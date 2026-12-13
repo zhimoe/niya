@@ -216,7 +216,7 @@ proc generateShellCompletions*(shell: string): string =
   case shell.toLowerAscii().strip()
   of "bash":
     result = """# bash completion for niya
-_ni_completions() {
+_niya_completions() {
   local cur prev words cword
   COMPREPLY=()
   cur="${COMP_WORDS[COMP_CWORD]}"
@@ -263,7 +263,7 @@ _ni_completions() {
     COMPREPLY=( $(compgen -f -- "$cur") )
   fi
 }
-complete -F _ni_completions niya
+complete -F _niya_completions niya
 """
   of "zsh":
     result = """#compdef niya

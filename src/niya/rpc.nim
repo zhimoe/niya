@@ -41,7 +41,7 @@ proc readRpcInput(box: ptr RpcInputBox) {.thread.} =
   except IOError:
     discard
   finally:
-    discard box.ch.trySend(RpcInput(kind: rikEof))
+    box.ch.send(RpcInput(kind: rikEof))
     releaseInputBox(box)
 
 proc writeRpcLine(node: JsonNode) =

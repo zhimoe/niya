@@ -1046,6 +1046,9 @@ proc main(): int =
     if outputMode != "rpc" and initialPrompt.strip().len == 0:
       initialPrompt = goalKickoffPrompt(goalText)
   defer: rt.close()
+  defer:
+    if not rt.mcpManager.isNil:
+      rt.mcpManager.closeAll()
   defer: rt.session.close()
   defer:
     if not rt.subagentManager.isNil:

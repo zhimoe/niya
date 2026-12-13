@@ -592,6 +592,7 @@ proc requestMcpHttp(sess: McpServerSession, payload: JsonNode, expectResponse: b
 
   if abort.pollAbort():
     raise newException(McpAbortError, "MCP request cancelled")
+  markThreadUsedAsyncDispatcher()
   let client = when defined(ssl):
     newAsyncHttpClient(maxRedirects = 0, userAgent = "niya-mcp-client/" & NiyaVersion,
       sslContext = acquireThreadSslContext(sess.config.url, sess.proxyUrl), proxy = proxy)
@@ -861,6 +862,7 @@ proc connectServer*(sess: McpServerSession, cfgBundle: ConfigBundle, security: S
       else: mcfNetwork
     if not sess.process.isNil:
       killProcessTree(sess.process)
+      try: discard sess.process.waitForExit(timeout = 1000) except CatchableError: discard
       try: sess.process.close() except CatchableError: discard
       sess.process = nil
 
@@ -872,9 +874,10 @@ proc closeServer*(sess: McpServerSession) =
   of mtkStdio:
     if not sess.process.isNil:
       try: sess.process.inputStream.close() except CatchableError: discard
-      sleep(60)
+      try: discard sess.process.waitForExit(timeout = 100) except CatchableError: discard
       if sess.process.running():
         killProcessTree(sess.process)
+        try: discard sess.process.waitForExit(timeout = 1000) except CatchableError: discard
       try: sess.process.close() except CatchableError: discard
       sess.process = nil
   of mtkHttp:
