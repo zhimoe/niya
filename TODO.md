@@ -1,6 +1,6 @@
 # 当前状态与能力缺口
 
-当前工作树基于 Niya 0.8.2（发布标签 `v0.8.2`），2026-12-13 在 `a5ba1f5` 上检视并修复。`main` 已包含 0.8.2 与 compaction/fork cache；本分支另有后台 Shell、pi-web-access MCP 和子 Agent 批量/steer/提问。使用方法见 [README](README.md)，缺陷复现和四款 CLI 的对照见[工程评估](docs/research/niya-0.8-review.md)。
+当前工作树为 Niya 0.8.4，基于 0.8.2（`177ad3c`）之后的功能分支。`main` 仍为 0.8.2 与 compaction/fork cache；本分支另有后台 Shell、pi-web-access MCP、子 Agent 批量/steer/提问和本轮修复。使用方法见 [README](README.md)，缺陷复现和四款 CLI 的对照见[工程评估](docs/research/niya-0.8-review.md)。
 
 ## 已可用
 
@@ -19,12 +19,12 @@
 | 环境 | 对应版本与证据 |
 | --- | --- |
 | 本机 macOS ARM64 | `a5ba1f5` + 本轮修复、Nim 2.4.2，`nimble test` 156 项通过。`check_subagents`、`check_subagent_advanced`、ACP、HTTP、Goal/hooks、TUI 滚动与 rewind 均通过。 [工程评估](docs/research/niya-0.8-review.md) |
-| GitHub Actions | 0.8.2（`177ad3c`）与 `b5b1fa9` 的 CI 成功：[run 48495341989](https://github.com/zhimoe/niya/actions/runs/48495341989) · [run 48672471729](https://github.com/zhimoe/niya/actions/runs/48672471729)。`b842c54`/`a5ba1f5` 尚未推送；推送后重跑同一矩阵。 |
+| GitHub Actions | 0.8.2（`177ad3c`）与 `b5b1fa9` 的 CI 成功：[run 48495341989](https://github.com/zhimoe/niya/actions/runs/48495341989) · [run 48672471729](https://github.com/zhimoe/niya/actions/runs/48672471729)。0.8.4 功能分支尚未运行同一矩阵；合并或推送 `main` 前重跑。 |
 | 历史包与编辑器 | 0.6.0 构建、校验值、Wine 和 Linux 容器验证见[构建记录](docs/lessons/package-validation.md)。Zed 1.30.2 的对话、流式和审批实测对应 `e8e7f83`。当前发行包的原生 Windows IME、剪贴板以及真实编辑器的取消、恢复仍需复测。 [ACP 验收](docs/lessons/acp-acceptance.md) |
 
 ## 发布与正确性
 
-- 0.8.2 的 CI 已恢复绿色；推送本分支前重跑 `nimble test` 和 `tests/check_subagent_advanced.py`，再记录 ACP、HTTP、PTY 和 Windows 控制台步骤。 [发布验收](docs/lessons/release-checks.md)
+- 0.8.2 的 CI 已恢复绿色；发布 0.8.4 前重跑 `nimble test` 和 `tests/check_subagent_advanced.py`，再记录 ACP、HTTP、PTY 和 Windows 控制台步骤。 [发布验收](docs/lessons/release-checks.md)
 - 分别覆盖模型工具、用户 `!`、RPC、附件、MCP、hooks 的权限和取消路径。补充损坏父链与外部 Pi 条目的跨协议对照，以及只读卷、权限错误下 rewind journal 的中断恢复。
 - 在原生 Windows、Zed 和 Neovim 用待发布版本验证终端恢复、关闭、权限响应与会话续接。 [Windows](docs/lessons/windows-console.md) · [编辑器](docs/lessons/acp-acceptance.md)
 
