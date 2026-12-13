@@ -63,7 +63,7 @@ tool / shell / MCP / subagent / hook
         └─ 模型组装 ──► taint frame ──► provider request
 ```
 
-- `ToolOutput` 在进入 `runPrompt` 的工具结果消息前 redact。
+- `ToolOutput` 在进入 `runPrompt` 的工具结果消息前 redact。前台大输出经 `ShellSpillCapture` 按行流式脱敏后落盘（遵守 `redactSecrets` 开关，并在未闭合私钥头时自动退出抑制），启用沙箱时 spill 文件写入 `sandboxTempDir` 以便只读工具在沙箱内继续读取。
 - 子 Agent worker 的 result 在父进程读取时 redact；worker 自己也会 redact 一次，避免诊断输出泄漏。
 - MCP 结果经过同一入口。
 - 用户 Shell 的 `!` 输出在 TUI/RPC 写入 `<user_shell>` 时 redact 并 taint。

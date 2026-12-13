@@ -77,7 +77,7 @@ NIYA_FILE
 NIYA_MESSAGE
 ```
 
-Hook 的 stdout 用于回答，stderr 在退出码 2 时作为反馈。回传文本按 256 KiB 截断。
+`NIYA_FILE`（及 stdin JSON 的 `file` 字段）来自工具参数 `path`/`file`；对于多文件 `edit({files: [...]})` 调用，按逗号拼接本次涉及的文件路径。Hook 的 stdout 用于回答，stderr 在退出码 2 时作为反馈。回传文本按 256 KiB 截断。
 
 退出码：
 

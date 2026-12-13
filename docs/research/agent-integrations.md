@@ -10,7 +10,7 @@ Niya 已具备 Skills 和 stdio MCP 入口。可先用 Skill 调用本机安装�
 
 Codex CLI 的参考点是独立线程、并发上限和状态管理。子 Agent 继承父任务的沙箱与审批设置，启动、发送任务、等待和中断各有入口，启动时可选择继承的上下文。 [Codex 子 Agent 文档](https://learn.chatgpt.com/docs/agent-configuration/subagents?surface=cli) · [Codex 启动处理器](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs)
 
-oi 的事件树、文件快照、checkpoint 与子 Agent 相互关联。Niya 的设计取舍是把文件快照留在 Pi JSONL 外的 sidecar，使用独立子进程执行子任务，并将改变过的 worktree 留作审查。父会话可用 `/agents merge <id>` 把已提交的 worktree 变更以 `--no-ff` 合并回父仓库，或用 `/agents discard <id>` 丢弃；两者都要求子 Agent 已结束，合并还要求父仓库和 worktree 没有未提交改动。父会话的回退和跨 worktree 的结果整合是各自的状态问题。 [oi 设计](https://github.com/egoist/oi/blob/main/DESIGN.md) · [oi 架构](https://github.com/egoist/oi/blob/main/docs/architecture.md) · [oi Rewind](https://github.com/egoist/oi/blob/main/docs/rewind.md) · [oi Sub-agents](https://github.com/egoist/oi/blob/main/docs/subagents.md) · [Niya 架构](../architecture/README.md#child-processes)
+oi 的事件树、文件快照、checkpoint 与子 Agent 相互关联。Niya 的设计取舍是把文件快照留在 Pi JSONL 外的 sidecar，使用独立子进程执行子任务，并将改变过的 worktree 留作审查。父会话可用 `/agents merge <id>` 把已提交的 worktree 变更以 `--no-ff` 合并回父仓库，或用 `/agents discard <id>` 丢弃；两者均先关闭保活 worker 并拒绝运行中任务、活跃轮次及 Plan Mode，合并还要求父仓库非 detached HEAD、worktree `HEAD` 仍指向该任务分支且双方没有未提交改动。父会话的回退和跨 worktree 的结果整合是各自的状态问题。 [oi 设计](https://github.com/egoist/oi/blob/main/DESIGN.md) · [oi 架构](https://github.com/egoist/oi/blob/main/docs/architecture.md) · [oi Rewind](https://github.com/egoist/oi/blob/main/docs/rewind.md) · [oi Sub-agents](https://github.com/egoist/oi/blob/main/docs/subagents.md) · [Niya 架构](../architecture/README.md#child-processes)
 
 ## Computer Use
 
@@ -49,6 +49,6 @@ Niya 的 supervisor 补齐了 pi-subagents 的三种常用工作流：
 
 - 批量启动：`spawn_agent` 的 `tasks` 数组一次启动多个 worker。任一任务非法、profile 不存在或并发槽位不足时整批不启动，并按 index 返回错误。
 - 中途 steer：`send_agent` 的 `mode: "steer"` 向运行中的 worker 注入字面文本（不展开 `@file`/`/skill:`），只在工具轮次边界生效，不新增一次运行。`steersApplied` 和 `steer_ack` 用于确认投递；旧 run 代次的 steer 会被丢弃。
-- 子→父提问：worker 的 `ask_parent` 发送 `question` 帧并阻塞；父模型通过 `wait_agent` 提前拿到问题，再用 `answer_agent` 回答。后台子 Agent 在父会话空闲时最多阻塞到运行超时（默认 120s），跨轮提问应及时处理。
+- 子→父提问：worker 的 `ask_parent` 发送 `question` 帧并阻塞；父模型通过 `wait_agent` 提前拿到问题，再用 `answer_agent` 回答。等待回答期间暂停 120 s 运行计时并按 `SubagentQuestionTimeoutSeconds`（默认 300 s）控制超时，超时或取消时发送 `question_closed` 通知父进程清理 `pendingQuestions`。
 
 线协议和锁边界见[架构文档](../architecture/README.md#child-processes)。

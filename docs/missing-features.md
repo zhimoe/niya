@@ -1,0 +1,63 @@
+# 关键缺失功能与能力缺口
+
+本文集中记录 Niya 当前尚未实现的关键能力、跨前端一致性缺口、遗留边界项与 P2 架构债务。已实现模块见 [架构文档](architecture/README.md)，已修复的关键缺陷见 [运行时与安全历史缺陷](lessons/runtime-defects.md)。
+
+---
+
+## 一、多前端能力缺口（TUI 与 RPC / ACP / HTTP / SDK 不一致）
+
+| 能力 | TUI | RPC | ACP | HTTP (`serve`) | Nim SDK |
+| --- | --- | --- | --- | --- | --- |
+| 运行时 `auto`/`yolo` 权限切换（`/mode`） | 已有 | 缺失（无命令，状态 JSON 未暴露） | 缺失（无 `--yolo`，`set_config_option` 仅模型/思考） | 缺失（无 `/mode` 端点与启动项） | 缺失 |
+| Plan Mode 与计划审批流 | 已有 | 缺失（未下沉至 `session_ops.nim`） | 缺失 | 缺失 | 缺失 |
+| 后台 Shell 任务（`background: true` / `/tasks`） | 已有 | 缺失（`rt.shellTasks` 未启用） | 缺失 | 缺失 | 缺失 |
+| Worktree `merge` / `discard` | 已有（`/agents`） | 缺失 | 缺失 | 缺失 | 缺失 |
+| `ask_question` 交互桥接 | 已有 | 部分（丢弃 `multiSelect` / `description` / `allowOther`） | 缺失（工具仍对模型暴露但运行报错） | 缺失（工具仍对模型暴露但运行报错） | 缺失（工具仍对模型暴露但运行报错） |
+| 权限审批桥接（`security.prompt`） | 已有 | 缺失（`rpc.nim` 未开启 `bridgePermission`） | 已有 | 已有 | 缺失（未暴露回调选项） |
+| 图片提示输入 | 已有 | 已有 | 已有 | 拒绝纯图无文本提示（`serve.nim:898`） | 缺失（`prompt()` 无 `images` 参数） |
+| `--output-schema` / `--output-file` | 仅 `-p` / `--mode json` | 静默忽略 | N/A | N/A | N/A |
+
+---
+
+## 二、尚未开发的关键功能
+
+### 1. 平台安全与隔离
+- **Windows 进程沙箱后端**：`sandbox.nim` 目前仅实现 macOS Seatbelt 与 Linux bubblewrap；Windows 尚无受限子进程隔离后端（`sbWindowsJob` 为未实现枚举）。
+- **POSIX 新建文件 `umask` 继承**：`commitFileMutation` 通过 `createTempFile` 新建的文件默认权限为 `0600`，尚未按进程 `umask` 计算默认权限。
+
+### 2. 编程工作流与自动化
+- **CI 结构化代码评审**：支持选择基线或 commit，输出包含文件路径、行号、严重度与修复建议的机器可读 JSON 评审结果。
+- **Plan 草案持久化与阶段 Handoff**：当前计划草案仅保存在内存中；缺乏跨会话持久化、批准版本历史、以及阶段总结交接（handoff）后清理上下文的能力。
+- **独立侧问（`/btw`）与交互式 Shell PTY**：当前无不污染主对话上下文的独立侧问通道；Shell 命令仅支持管道捕获，不支持交互式 PTY（如 `vim`、交互式向导）。
+- **多目录工作区与可锁版本资源包**：目前运行时绑定单个 `cwd`，不支持多根工作区及锁定版本的团队 Skills / Profiles / MCP 资源包。
+- **TUI 交互补全**：键盘选区复制、通用键位定制、逐请求用量归因、模型目录刷新与原生 OAuth 登录、跨工作区会话搜索与归档。
+
+### 3. 扩展协议与生态集成
+- **MCP 进阶能力**：延迟连接、动态工具列表通知刷新、资源模板（Resource Templates）与结构化工具结果。
+- **浏览器与桌面操作**：基于 Skill / MCP 接入本地浏览器自动化（复用任务空间、人工接管停止、截图校验），以及 Responses 原生 Computer Use 动作事件与截图回传协议。 [调研笔记](research/agent-integrations.md)
+- **跨进程后台任务**：当前后台 Shell 任务绑定单次 TUI 进程生命周期，不支持跨会话/跨进程持久化接管。
+
+---
+
+## 三、待补齐的中低危边界项与平台验收
+
+### 1. 已知中低危边界项
+- **Windows 多行粘贴健壮性**：`terminal_io.nim` 的 `takeConsolePaste` 要求剪贴板文本在单次 `PeekConsoleInputW` 完整就绪，且未处理 `wRepeatCount > 1` 或穿插鼠标/焦点事件，大段分包粘贴可能退化为逐行回车提交。
+- **多文件 `edit` 审批体验**：对 `.env`/`.git` 与 `ask` 规则的审批发生在 `beginFileMutation` 阶段（早于 `oldText` 匹配预检且无 diff 预览）。
+- **活跃轮次 `Shift+Tab` 与状态可见性**：活跃轮次中 `Shift+Tab` 无锁改写 `rt.security.mode`，且窄终端下 `[YOLO]` 标识会被截断。
+- **后台 Shell 浮层与日志边界**：`/tasks` 浮层按列表索引而非 task ID 跟踪，日志视图不支持上下滚动，且后台任务日志尚未脱敏和限制磁盘上限。
+- **长等待重试 OAuth 刷新与 HTTP 加固**：`provider.nim` 在 `patient = true` 长等待重试期间不会重新刷新过期 OAuth token；`serve.nim` 的 `GET /v1/models` 在异步循环内执行同步配置与 `!command` 调用，且 `asynchttpserver` 缺少连接数上限与读超时（Slowloris）保护。
+- **Profile `output_schema` 预检失败放行**：`subagent_profiles.nim` 对非法或含不支持关键字的 profile `output_schema` 仅记启动诊断并清空 schema，运行期无校验。
+
+### 2. 平台与客户端验收缺口
+- **远端 CI 矩阵**：`0.8.4` 及后续主线修复尚未在 GitHub Actions 完整重跑 macOS / Linux / Windows 矩阵。
+- **原生 Windows 手动复测**：待发布运行包在传统 CMD 与 Windows Terminal 下的中文 IME 候选窗口、系统剪贴板与退出恢复仍需实机复测。 [Windows 控制台说明](lessons/windows-console.md)
+- **真实编辑器 ACP 联调**：Zed / Neovim 下的取消恢复、权限对话框与会话续接需用待发布包实测。 [发布验收清单](lessons/release-checks.md)
+
+---
+
+## 四、架构重构待办（P2）
+
+1. **统一运行时装配**：让 `src/niya.nim` 复用 `src/niya/runtime_factory.nim`，消除双轨初始化（同步解决 CLI/TUI/RPC 启动时 MCP 早于 `secPolicy.rules` 加载、以及 `discoverSubagentProfiles` 重复扫描问题），并将无头模式（`runPrintMode` / `runJsonMode`）从 `tui.nim` 拆出。
+2. **共享操作层下沉**：将 `/mode`、Plan 状态机、Worktree `merge`/`discard` 下沉至 `src/niya/session_ops.nim`，让 TUI / RPC / ACP / HTTP / SDK 共享同一套契约；在未提供 `askQuestion` 桥接的前端中自动隐藏 `ask_question` 工具。
+3. **拆分超大模块与收敛并发边界**：按职责拆分 `tui.nim`（3,775 行）、`provider.nim`（2,940 行，按协议适配器拆分）与 `terminal_io.nim`（2,105 行）；逐步消除 22 处 `{.cast(gcsafe).}:` 并在 HTTP/RPC/TUI 边界明确单写者所有权。

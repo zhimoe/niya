@@ -54,7 +54,7 @@ main()
 - `nieRunEnd` (stop reason, turns, usage from the final assistant message)
 - `nieError`
 
-Only one turn may be active per `NiyaAgent`. Call `interrupt` to stop it, and `close` to release the session, MCP processes, sandbox temp directory, and subagent manager.
+Only one turn or mutating session operation may be active per `NiyaAgent`; all public getters and mutating methods synchronize through `stateLock` against concurrent `prompt` and `close` calls. Call `interrupt` to stop an active turn, and `close` to release the session, MCP processes, sandbox temp directory, and subagent manager.
 
 ## Sessions, models, and rewind
 
