@@ -94,6 +94,10 @@ jobs:
       - name: Compile lint
         run: nim check --hints:off --styleCheck:error src/niya.nim
 
+      - name: Check installer script
+        if: runner.os != 'Windows'
+        run: sh -n install.sh
+
       - name: Build and run the test suite
         run: nimble test
 

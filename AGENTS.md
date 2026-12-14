@@ -10,6 +10,7 @@ Niya 是基于 Nim（`>= 2.4.0`，`--mm:yrc`、`--threads:on`、`-d:ssl`）开�
 - 嵌入 SDK 示例检查：`nim check --hints:off examples/embed_niya.nim`
 - 构建发布二进制：`nim c -d:release -o:niya src/niya.nim`（或 `nimble build`）
 - 完整构建并运行单元测试与集成测试：`nimble test`
+- 发布版本：先同步 `src/niya/release_info.nim`，再推送 `vX.Y.Z` 标签。标签会触发 [Release 工作流](.github/workflows/release.yml)，自动构建 macOS / Linux / Windows x64 包、生成 `SHA256SUMS` 并发布 GitHub Release。已有标签可在 Actions 中手动输入标签补发。安装脚本为 [install.sh](install.sh)。
 - 按改动面运行 Python 端到端 / PTY 回归（需先构建可执行文件）：
   - TUI 滚动、鼠标与拖选（macOS/Linux）：`python3 tests/check_tui_scroll.py "$PWD/niya"`
   - TUI 文件回退（macOS/Linux）：`python3 tests/check_tui_rewind.py "$PWD/niya"`

@@ -32,6 +32,16 @@ Niya is a multi-interface coding agent runtime built for terminal workflows, edi
 
 ## Quick Start
 
+### Install a Prebuilt Release
+
+macOS 11+ (Intel, or Apple Silicon with Rosetta 2) and Linux x64:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/zhimoe/niya/main/install.sh | sh
+```
+
+The installer downloads the latest GitHub release, verifies it against the published `SHA256SUMS`, and installs `niya` to `~/.local/bin`. Set `NIYA_INSTALL_DIR` to choose another directory, or pin a version with `NIYA_VERSION=0.8.6`. Windows users can use the zip package below.
+
 ### Build from Source
 
 Requires **Nim 2.4.0+** (tested on **Nim 2.4.2**, using `--mm:yrc` for thread-safe cycle collection) and OpenSSL 3.
@@ -79,6 +89,8 @@ Packaging writes archives to `dist/<platform>/` and unpacked files to `dist/<pla
 | **Windows** | `niya-windows-<arch>.zip` | Keep bundled OpenSSL DLLs and `cacert.pem` beside `niya.exe`. Git for Windows provides Bash for shell tools. |
 
 Default packaging builds x64 only. Build ARM64 archives with `scripts/package_arm64.py` when verifying in a UTM VM.
+
+Pushing a `v*` tag runs the [release workflow](.github/workflows/release.yml), which checks that `src/niya/release_info.nim` matches the tag, runs the unit and integration suite, builds the macOS, Linux, and Windows x64 packages, smoke-tests them, and publishes them with `SHA256SUMS`. The `install.sh` script consumes those assets. See the [release checklist](docs/lessons/release-checks.md) for the manual verification steps that remain.
 
 Verify an extracted package with `./niya --version` (`.\niya.exe --version` in PowerShell). See the [packaging checklist](docs/lessons/release-checks.md#打包) and [Windows console notes](docs/lessons/windows-console.md).
 

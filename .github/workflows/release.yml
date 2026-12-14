@@ -1,0 +1,405 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to publish (for example v0.8.6)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  validate:
+    name: Validate release tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      latest: ${{ steps.version.outputs.latest }}
+    steps:
+      - name: Check out tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+
+      - name: Check tag and version
+        id: version
+        run: |
+          case "$RELEASE_TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *)
+              echo "::error::Release tags must look like v1.2.3, got '$RELEASE_TAG'."
+              exit 1
+              ;;
+          esac
+
+          version=$(sed -n 's/.*NiyaVersion\* = "\([^"]*\)".*/\1/p' src/niya/release_info.nim)
+          if [ -z "$version" ]; then
+            echo "::error::Could not read NiyaVersion from src/niya/release_info.nim."
+            exit 1
+          fi
+          if [ "v$version" != "$RELEASE_TAG" ]; then
+            echo "::error::Tag $RELEASE_TAG does not match NiyaVersion $version. Bump src/niya/release_info.nim before tagging."
+            exit 1
+          fi
+
+          git fetch --tags --force origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::$RELEASE_TAG is not reachable from origin/main."
+            exit 1
+          fi
+
+          latest_tag=$(git tag --list 'v[0-9]*' --sort=-v:refname | sed -n '1p')
+          if [ "$latest_tag" = "$RELEASE_TAG" ]; then
+            latest=true
+          else
+            latest=false
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "Publishing Niya $version from $RELEASE_TAG (latest=$latest)."
+
+  linux:
+    name: Package Linux x64
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Install Nim
+        uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: "2.4.2"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install Zig
+        env:
+          ZIG_VERSION: "0.17.1"
+          ZIG_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+        run: |
+          archive="$RUNNER_TEMP/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          curl --fail --show-error --silent --location --retry 2 --max-time 120 \
+            "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz" \
+            --output "$archive"
+          printf '%s  %s\n' "$ZIG_SHA256" "$archive" | sha256sum -c -
+          tar -xJf "$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/zig-x86_64-linux-$ZIG_VERSION" >> "$GITHUB_PATH"
+
+      - name: Install Linux sandbox backend
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap apparmor-profiles
+          if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true)" = 1 ]; then
+            sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+          fi
+          bwrap --unshare-user --unshare-ipc --unshare-pid --unshare-net \
+            --ro-bind / / --proc /proc --dev /dev -- /bin/true
+
+      - name: Compile lint
+        run: nim check --hints:off --styleCheck:error src/niya.nim
+
+      - name: Build and run the test suite
+        run: nimble test
+
+      - name: Compile embedding SDK example
+        run: nim check --hints:off examples/embed_niya.nim
+
+      - name: Build package
+        run: python3 scripts/package_unix.py linux --arch x64
+
+      - name: Smoke test package
+        run: |
+          version="${{ needs.validate.outputs.version }}"
+          smoke="$RUNNER_TEMP/niya-smoke"
+          mkdir -p "$smoke"
+          tar -xzf dist/linux/niya-linux-x64.tar.gz -C "$smoke"
+          file "$smoke/niya" | tee "$RUNNER_TEMP/niya-file.txt"
+          grep -q 'ELF 64-bit' "$RUNNER_TEMP/niya-file.txt"
+          grep -q 'x86-64' "$RUNNER_TEMP/niya-file.txt"
+          "$smoke/niya" --version | tee "$RUNNER_TEMP/niya-version.txt"
+          grep -qF "$version" "$RUNNER_TEMP/niya-version.txt"
+          "$smoke/niya" --help > /dev/null
+
+      - name: Upload package
+        uses: actions/upload-artifact@v7
+        with:
+          name: niya-linux-x64
+          path: dist/linux/niya-linux-x64.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: Package Windows x64
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Install Nim
+        uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: "2.4.2"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install Zig
+        env:
+          ZIG_VERSION: "0.17.1"
+          ZIG_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+        run: |
+          archive="$RUNNER_TEMP/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          curl --fail --show-error --silent --location --retry 2 --max-time 120 \
+            "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz" \
+            --output "$archive"
+          printf '%s  %s\n' "$ZIG_SHA256" "$archive" | sha256sum -c -
+          tar -xJf "$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/zig-x86_64-linux-$ZIG_VERSION" >> "$GITHUB_PATH"
+
+      - name: Build package
+        run: python3 scripts/package_windows.py --arch x64
+
+      - name: Inspect package
+        run: |
+          python3 - <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          archive = Path("dist/windows/niya-windows-x64.zip")
+          expected = {
+              "niya.exe",
+              "libssl-3-x64.dll",
+              "libcrypto-3-x64.dll",
+              "cacert.pem",
+              "OpenSSL-LICENSE.txt",
+              "LICENSE",
+              "README.md",
+          }
+          with zipfile.ZipFile(archive) as package:
+              names = set(package.namelist())
+          missing = sorted(expected - names)
+          if missing:
+              raise SystemExit(f"Missing package members: {', '.join(missing)}")
+          print(f"{archive.name} contains {len(names)} expected files")
+          PY
+
+      - name: Upload package
+        uses: actions/upload-artifact@v7
+        with:
+          name: niya-windows-x64
+          path: dist/windows/niya-windows-x64.zip
+          if-no-files-found: error
+
+  macos:
+    name: Package macOS x64
+    needs: validate
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    env:
+      NIM_VERSION: "2.4.2"
+      NIM_RELEASE: 2026-11-13-version-2-4-b27dcb4f70883978e984e427cc24b64eeb7c875f
+      NIM_SHA256: "eb0486d36828027a84e36ad3747798adb1132fb42adec08cb759907c3e287d19"
+      OPENSSL_VERSION: "3.5.10"
+      OPENSSL_SHA256: "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
+    steps:
+      - name: Check out tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Install Nim
+        run: |
+          nim_dir="$RUNNER_TEMP/nim-$NIM_VERSION"
+          archive="$RUNNER_TEMP/nim-macos.tar.xz"
+          curl --fail --show-error --silent --location --retry 2 --max-time 90 \
+            "https://github.com/nim-lang/nightlies/releases/download/$NIM_RELEASE/nim-$NIM_VERSION-macosx_x64.tar.xz" \
+            --output "$archive"
+          printf '%s  %s\n' "$NIM_SHA256" "$archive" | shasum -a 256 -c -
+          mkdir -p "$nim_dir"
+          tar -xJf "$archive" -C "$nim_dir" --strip-components=1
+          echo "$nim_dir/bin" >> "$GITHUB_PATH"
+
+      - name: Install Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Build OpenSSL static libraries
+        run: |
+          archive="$RUNNER_TEMP/openssl.tar.gz"
+          source_dir="$RUNNER_TEMP/openssl-$OPENSSL_VERSION"
+          curl --fail --show-error --silent --location --retry 2 --max-time 120 \
+            "https://www.openssl.org/source/openssl-$OPENSSL_VERSION.tar.gz" \
+            --output "$archive"
+          printf '%s  %s\n' "$OPENSSL_SHA256" "$archive" | shasum -a 256 -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          cd "$source_dir"
+          MACOSX_DEPLOYMENT_TARGET=11.0 ./Configure darwin64-x86_64-cc no-shared no-module no-tests
+          make -j"$(sysctl -n hw.ncpu)" build_libs
+          test -f libssl.a
+          test -f libcrypto.a
+
+      - name: Build package
+        run: |
+          python3 scripts/package_unix.py macos --arch x64 \
+            --openssl-lib-dir "$RUNNER_TEMP/openssl-$OPENSSL_VERSION" \
+            --openssl-license "$RUNNER_TEMP/openssl-$OPENSSL_VERSION/LICENSE.txt"
+
+      - name: Smoke test package
+        run: |
+          version="${{ needs.validate.outputs.version }}"
+          smoke="$RUNNER_TEMP/niya-smoke"
+          mkdir -p "$smoke"
+          tar -xzf dist/macos/niya-macos-x64.tar.gz -C "$smoke"
+          lipo -info "$smoke/niya" | tee "$RUNNER_TEMP/niya-lipo.txt"
+          grep -q x86_64 "$RUNNER_TEMP/niya-lipo.txt"
+          minos=$(otool -l "$smoke/niya" |
+            awk '/LC_BUILD_VERSION/ { found = 1 } found && /minos/ { print $2; exit }')
+          echo "Minimum macOS version: ${minos:-unknown}"
+          if [ "$minos" != "11.0" ]; then
+            echo "::error::Expected a minimum macOS version of 11.0, got '${minos:-unknown}'."
+            exit 1
+          fi
+          "$smoke/niya" --version | tee "$RUNNER_TEMP/niya-version.txt"
+          grep -qF "$version" "$RUNNER_TEMP/niya-version.txt"
+          "$smoke/niya" --help > /dev/null
+          if otool -L "$smoke/niya" | grep -Eq 'libssl|libcrypto'; then
+            echo "::error::The macOS package still links OpenSSL dynamically."
+            exit 1
+          fi
+
+      - name: Upload package
+        uses: actions/upload-artifact@v7
+        with:
+          name: niya-macos-x64
+          path: dist/macos/niya-macos-x64.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [validate, linux, windows, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+      IS_LATEST: ${{ needs.validate.outputs.latest }}
+    steps:
+      - name: Check out tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+
+      - name: Download packages
+        uses: actions/download-artifact@v8
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          cd release
+          ls -lh
+          sha256sum \
+            niya-linux-x64.tar.gz \
+            niya-macos-x64.tar.gz \
+            niya-windows-x64.zip \
+            > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Write release notes preamble
+        run: |
+          cat > "$RUNNER_TEMP/release-notes.md" <<'EOF'
+          ## Install
+
+          ```sh
+          curl -fsSL https://raw.githubusercontent.com/zhimoe/niya/main/install.sh | sh
+          ```
+
+          The installer verifies `SHA256SUMS` and installs to `~/.local/bin`.
+          Windows users can download the zip package below.
+          EOF
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          want_latest=$IS_LATEST
+          case "$RELEASE_TAG" in
+            *-*) want_latest=false ;;
+          esac
+
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; replacing its assets."
+            gh release upload "$RELEASE_TAG" \
+              release/niya-linux-x64.tar.gz \
+              release/niya-macos-x64.tar.gz \
+              release/niya-windows-x64.zip \
+              release/SHA256SUMS \
+              --clobber
+            if [ "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = "true" ]; then
+              gh release edit "$RELEASE_TAG" --draft=false --latest="$want_latest"
+            elif [ "$(gh release view "$RELEASE_TAG" --json isLatest --jq .isLatest)" != "$want_latest" ]; then
+              gh release edit "$RELEASE_TAG" --latest="$want_latest"
+            fi
+            exit 0
+          fi
+
+          args=(--verify-tag --title "Niya $VERSION" --generate-notes)
+          if [ "$want_latest" = "true" ]; then
+            args+=(--latest)
+          else
+            args+=(--latest=false)
+          fi
+          case "$RELEASE_TAG" in
+            *-*) args+=(--prerelease) ;;
+          esac
+          gh release create "$RELEASE_TAG" \
+            release/niya-linux-x64.tar.gz \
+            release/niya-macos-x64.tar.gz \
+            release/niya-windows-x64.zip \
+            release/SHA256SUMS \
+            --notes "$(cat "$RUNNER_TEMP/release-notes.md")" \
+            "${args[@]}"
+
+      - name: Write summary
+        run: |
+          {
+            echo "## Niya $VERSION released"
+            echo
+            echo "- Tag: \`$RELEASE_TAG\`"
+            echo "- Assets: Linux x64, macOS x64, Windows x64, \`SHA256SUMS\`"
+            echo "- Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG"
+          } >> "$GITHUB_STEP_SUMMARY"
