@@ -10,6 +10,11 @@ on:
         description: "Existing git tag to publish (for example v0.8.6)"
         required: true
         type: string
+      skip_lint:
+        description: "Skip the style check when backfilling a tag that predates a lint fix"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -120,6 +125,7 @@ jobs:
             --ro-bind / / --proc /proc --dev /dev -- /bin/true
 
       - name: Compile lint
+        if: ${{ github.event_name == 'push' || inputs.skip_lint != true }}
         run: nim check --hints:off --styleCheck:error src/niya.nim
 
       - name: Build and run the test suite

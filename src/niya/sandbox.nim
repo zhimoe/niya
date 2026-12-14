@@ -1,6 +1,8 @@
 # OS process sandbox profiles.
 
-import std/[json, os, strutils, tempfiles]
+import std/[os, strutils, tempfiles]
+when defined(macosx):
+  import std/json
 import ./trust
 
 proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "") =

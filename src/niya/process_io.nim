@@ -11,7 +11,7 @@ else:
     const TiocswinszVal = culong(0x80087467)
   else:
     const PtyHeader = "<pty.h>"
-    {.passL: "-lutil".}
+    {.passl: "-lutil".}
     const TiocscttyVal = culong(0x540E)
     const TiocswinszVal = culong(0x5414)
   type
