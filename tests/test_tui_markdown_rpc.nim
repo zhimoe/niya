@@ -410,6 +410,26 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
         check visibleWidth(history[i]) == width
       check history[^1] == ""
 
+  test "A user prompt bar is separated from the previous turn's receipt":
+    let t = newTranscript()
+    discard t.beginSegment(segAssistant)
+    t.addLines(@["  answer", ""])
+    let noticeSeg = t.beginSegment(segNotice)
+    t.addLines(@["  ↳ ↑1.2k · ↓898 · 6.1s"])
+    # The separator joins the block that already ended, not the user segment,
+    # so the pinned header still starts at the gray bar.
+    t.separateUserBlock()
+    check t.lines == @["  answer", "", "  ↳ ↑1.2k · ↓898 · 6.1s", ""]
+    check t.lineSeg[^1] == noticeSeg
+    let userSeg = t.beginSegment(segUser, "问题")
+    t.addLines(renderUserPromptBlock("问题", 20))
+    check t.segStart[userSeg] == 4
+    check stripAnsi(t.lines[t.segStart[userSeg]]).strip() == "问题"
+    # A block that already ends in a blank row gains no second blank.
+    t.separateUserBlock()
+    t.separateUserBlock()
+    check t.lines.len == 6
+
   test "Transcript pins the owning message header while scrolled":
     let prevColors = colorsActive()
     setColorsEnabled(true)

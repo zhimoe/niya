@@ -903,6 +903,15 @@ proc renderUserPromptBlock*(displayText: string, cols: int): seq[string] =
   result = wrapUserPrompt(displayText, cols - 1)
   result.add("")
 
+proc separateUserBlock*(t: Transcript) =
+  ## Keep a gray prompt bar from butting against the previous turn's rows. The blank
+  ## row lands in the segment that is already open, so a user segment still starts
+  ## at its own bar and the pinned header keeps pointing at the same message.
+  if t.isNil:
+    return
+  if t.lines.len > 0 and stripAnsi(t.lines[^1]).strip().len > 0:
+    t.addLines(@[""])
+
 proc promptTitle(displayText: string): string =
   ## First meaningful prompt line, used for the pinned transcript header.
   for line in displayText.replace("\r\n", "\n").split('\n'):
@@ -927,11 +936,13 @@ proc beginUserTurn*(vp: DockViewport, displayText: string, cols: int) =
   if vp.isNil:
     return
   if not vp.fullScreen:
+    stdout.writeLine("")
     for line in wrapUserPrompt(displayText, cols - 1):
       stdout.writeLine(userBarRow(line, cols - 1))
     stdout.writeLine("")
     stdout.flushFile()
     return
+  vp.transcript.separateUserBlock()
   discard vp.transcript.beginSegment(segUser, promptTitle(displayText),
     prompt = promptEchoText(displayText))
   vp.redrawDock(renderUserPromptBlock(displayText, cols))
@@ -1248,6 +1259,7 @@ proc restoreTranscript*(vp: DockViewport, banner: openArray[string] = []) =
     case msg.role
     of mrUser:
       let text = stripAnsi(collectText(msg.userBlocks))
+      vp.transcript.separateUserBlock()
       discard vp.transcript.beginSegment(segUser, promptTitle(text), entry.id,
         prompt = promptEchoText(text))
       vp.transcript.addLines(renderUserPromptBlock(text, cols))
