@@ -3569,51 +3569,23 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
       of "/login":
         let loginParts = arg.splitWhitespace()
         let prov = if loginParts.len > 0: loginParts[0] else: rt.currentModel.provider
-        let forceApiKey = loginParts.len > 1 and loginParts[1].toLowerAscii() in ["--api-key", "apikey", "key"]
         suspendEditor()
         var savedMsg = ""
         var loginStatus = psError
         try:
           programStatus.report(psWaitAuth)
-          if supportsNativeOAuthLogin(prov) and not forceApiKey:
-            let device = requestKimiDeviceCode(rt.cfg)
-            if device.error.len > 0:
-              savedMsg = "  " & styleError(device.error)
-            else:
-              let url = if device.verificationUriComplete.len > 0: device.verificationUriComplete
-                else: device.verificationUri
-              stdout.writeLine("  " & styleBrand("Open this URL to sign in to '" & prov & "':"))
-              stdout.writeLine("    " & url)
-              if device.userCode.len > 0:
-                stdout.writeLine("  " & styleBrand("Code: ") & styleBold(device.userCode))
-              stdout.writeLine("  " & styleMuted("Waiting for browser authorization (Ctrl+C to cancel)..."))
-              stdout.flushFile()
-              let oauthAbort = newAbortFlag()
-              oauthAbort.onIdle = proc(): bool =
-                sigintAbortRequested.load(moAcquire) or sigintExitRequested.load(moAcquire)
-              let pollErr = pollKimiDeviceToken(rt.cfg, device, abort = oauthAbort)
-              if pollErr.isSome:
-                savedMsg = "  " & styleError(pollErr.get)
-                loginStatus = if oauthAbort.aborted: psIdle else: psError
-              else:
-                rt.cfg.auth = loadAuthFile(rt.cfg.agentDir / "auth.json", rt.cfg.diagnostics)
-                rt.refreshStatusSnapshot()
-                ed.modelItems = buildModelAutocompleteItems(rt)
-                savedMsg = "  " & styleSuccess("✓ Saved OAuth credential for '" & prov & "' in " & (rt.cfg.agentDir / "auth.json"))
-                loginStatus = psDone
+          stdout.write("  " & styleBrand("Enter API key for '" & prov & "' (or !command / $ENV_VAR): "))
+          stdout.flushFile()
+          var k = ""
+          if readSecretTerminalLine(k) and k.strip().len > 0:
+            saveApiKeyCredential(rt.cfg.agentDir, prov, k.strip())
+            rt.cfg.auth = loadAuthFile(rt.cfg.agentDir / "auth.json", rt.cfg.diagnostics)
+            rt.refreshStatusSnapshot()
+            ed.modelItems = buildModelAutocompleteItems(rt)
+            savedMsg = "  " & styleSuccess("✓ Saved credential for '" & prov & "' in " & (rt.cfg.agentDir / "auth.json"))
+            loginStatus = psDone
           else:
-            stdout.write("  " & styleBrand("Enter API key for '" & prov & "' (or !command / $ENV_VAR): "))
-            stdout.flushFile()
-            var k = ""
-            if readSecretTerminalLine(k) and k.strip().len > 0:
-              saveApiKeyCredential(rt.cfg.agentDir, prov, k.strip())
-              rt.cfg.auth = loadAuthFile(rt.cfg.agentDir / "auth.json", rt.cfg.diagnostics)
-              rt.refreshStatusSnapshot()
-              ed.modelItems = buildModelAutocompleteItems(rt)
-              savedMsg = "  " & styleSuccess("✓ Saved credential for '" & prov & "' in " & (rt.cfg.agentDir / "auth.json"))
-              loginStatus = psDone
-            else:
-              loginStatus = psIdle
+            loginStatus = psIdle
         finally:
           programStatus.report(loginStatus)
           resumeEditor()

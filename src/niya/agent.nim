@@ -1140,9 +1140,8 @@ proc refreshStatusSnapshot*(rt: AgentRuntime) =
       clamp((estTok * 100) div rt.currentModel.contextWindow, 1, 100)
     else:
       0
-  let oauthBacked = rt.currentModel.provider == "kimi-coding" or
-    (not rt.cfg.isNil and rt.cfg.auth.hasKey(rt.currentModel.provider) and
-     rt.cfg.auth[rt.currentModel.provider].kind == ckOAuth)
+  let oauthBacked = not rt.cfg.isNil and rt.cfg.auth.hasKey(rt.currentModel.provider) and
+    rt.cfg.auth[rt.currentModel.provider].kind == ckOAuth
   let snap = RuntimeStatusSnapshot(
     sessionId: rt.session.id,
     sessionFile: rt.session.filePath,
