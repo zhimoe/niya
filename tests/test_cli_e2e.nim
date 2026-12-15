@@ -419,3 +419,52 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       check "Finished reading all 80 lines" in longOut
       check "\"type\":\"compaction_end\",\"reason\":\"threshold\"" in longOut
       check "\"turns\":81,\"stopReason\":\"stop\",\"exitCode\":0" in longOut
+
+  test "CLI top-level and subcommand --help outputs are structured and command-specific":
+    let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)
+    if not fileExists(niyaBin):
+      echo "  (Skipping CLI help test: requires compiled ./niya)"
+    else:
+      let (topHelp, topCode) = execCmdEx(quoteShellCommand([niyaBin, "--help"]))
+      check topCode == 0
+      check "Examples:" in topHelp
+      check "Commands:" in topHelp
+      check "Mode & Output:" in topHelp
+      check "Model & Credentials:" in topHelp
+      check "Permissions & Workspace:" in topHelp
+      check "-nt, --no-tools" in topHelp
+      check "--add-dir <dir>" in topHelp
+
+      let (authHelp, authCode) = execCmdEx(quoteShellCommand([niyaBin, "auth", "--help"]))
+      check authCode == 0
+      check "niya auth login" in authHelp
+      check "Mode & Output:" notin authHelp
+
+      let (mcpHelp, mcpCode) = execCmdEx(quoteShellCommand([niyaBin, "mcp", "add", "--help"]))
+      check mcpCode == 0
+      check "--bearer-token-env-var" in mcpHelp
+      check "Mode & Output:" notin mcpHelp
+
+      let (rewindHelp, rewindCode) = execCmdEx(quoteShellCommand([niyaBin, "rewind", "--help"]))
+      check rewindCode == 0
+      check "niya rewind recover" in rewindHelp
+      check "Mode & Output:" notin rewindHelp
+
+      let (logHelp, logCode) = execCmdEx(quoteShellCommand([niyaBin, "log", "--help"]))
+      check logCode == 0
+      check "niya log" in logHelp
+      check "Mode & Output:" notin logHelp
+
+      let (cpHelp, cpCode) = execCmdEx(quoteShellCommand([niyaBin, "checkpoint", "--help"]))
+      check cpCode == 0
+      check "--cwd <dir>" in cpHelp
+      check "Mode & Output:" notin cpHelp
+
+      let (serveHelp, serveCode) = execCmdEx(quoteShellCommand([niyaBin, "serve", "--help"]))
+      check serveCode == 0
+      check "Usage: niya serve" in serveHelp
+      check "--yolo" in serveHelp
+
+      let (doctorHelp, doctorCode) = execCmdEx(quoteShellCommand([niyaBin, "doctor", "--help"]))
+      check doctorCode == 0
+      check "--check-mcp" in doctorHelp

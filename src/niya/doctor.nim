@@ -243,7 +243,7 @@ proc formatDoctorReport*(checks: seq[DoctorCheck]): string =
 proc generateShellCompletions*(shell: string): string =
   ## Generate shell autocompletion script for bash, zsh, or fish.
   const subcmds = "serve log rewind checkpoint browser mcp auth doctor completions"
-  const flags = "-p --print --mode --no-alt-screen --max-turns --max-cost --timeout --output-schema --output-file --goal -m --model --provider --api-key --thinking --list-models -c --continue -r --resume --session --session-id --fork --session-dir --no-session -n --name -t --tools --no-tools --subagents --no-mcp --skill --no-skills --prompt-template --no-prompt-templates --no-context-files --system-prompt --append-system-prompt -a --approve -na --no-approve --security --sandbox --yolo --agent-dir --acp -v --version -h --help"
+  const flags = "-p --print --mode --no-alt-screen --max-turns --max-cost --timeout --output-schema --output-file --goal -m --model --provider --api-key --thinking --list-models -c --continue -r --resume --session --session-id --fork --session-dir --no-session -n --name -t --tools -nt --no-tools --subagents --no-mcp --skill -ns --no-skills --prompt-template -np --no-prompt-templates -nc --no-context-files --system-prompt --append-system-prompt -a --approve -na --no-approve --security --sandbox --add-dir --yolo --agent-dir --acp -v --version -h --help"
 
   case shell.toLowerAscii().strip()
   of "bash":
@@ -336,7 +336,9 @@ _niya() {
     '--provider[Select provider]:provider:(openai anthropic google deepseek kimi-coding openrouter)' \
     '--thinking[Set reasoning effort]:level:(off minimal low medium high xhigh max)' \
     '--security[Security policy]:mode:(auto yolo)' \
+    '--yolo[Alias for --security yolo]' \
     '--sandbox[Process sandbox]:mode:(off read-only workspace-write)' \
+    '--add-dir[Authorize additional workspace root]:dir:_directories' \
     '--subagents[Enable parallel subagents]' \
     '--acp[Run ACP v1/v2 over stdio]' \
     '--agent-dir[Override agent config dir]:dir:_directories' \

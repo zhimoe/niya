@@ -1837,10 +1837,34 @@ proc parseServeOptions(args: seq[string], ok: var bool): ServeOptions =
     of "--max-sessions":
       result.maxSessions = integerOption(optionValue(args, i), "--max-sessions", 1, high(int))
     of "-h", "--help":
-      stdout.writeLine("Usage: niya serve [--host <addr>] [--allow-remote] [--port <n>] [--token <token>] " &
-        "[--token-file <path>] [--workspace <dir>] [--agent-dir <dir>] [--model <name>] " &
-        "[--provider <name>] [--api-key <key>] [--security <mode>] [--sandbox <mode>] " &
-        "[--print-ready] [--permission-timeout <seconds>] [--parent-pid <pid>] [--exit-on-stdin-close] [--add-dir <dir>] [--no-mcp] [--subagents] [--max-sessions <n>]")
+      stdout.writeLine("""Usage: niya serve [options]
+
+Network & Auth:
+      --host <addr>                 Bind address (default: 127.0.0.1)
+      --allow-remote                Allow binding to non-loopback --host addresses
+      --port <n>                    TCP port (default: 4096; 0 picks an ephemeral port)
+      --token <token>               Bearer auth token (or NIYA_HTTP_TOKEN; random if omitted)
+      --token-file <path>           Read Bearer auth token from file
+
+Host Integration:
+      --print-ready                 Print single-line JSON readiness handshake on stdout
+      --permission-timeout <sec>    Seconds before pending dialogs auto-reject (default: 600; 0 disables)
+      --parent-pid <pid>            Exit automatically when host PID terminates
+      --exit-on-stdin-close         Exit automatically when stdin closes
+      --max-sessions <n>            Maximum concurrent active sessions (default: 8)
+
+Runtime & Security:
+      --workspace <dir>             Default workspace root (default: cwd)
+      --add-dir <dir>               Authorize an additional workspace root (repeatable)
+      --agent-dir <dir>             Override ~/.pi/agent directory
+      --model <pattern>             Default model (`provider/id` or pattern)
+      --provider <name>             Default provider override
+      --api-key <key>               Runtime API key override
+      --security <auto|yolo>        Permission policy: auto (default) or yolo
+      --yolo                        Alias for --security yolo
+      --sandbox <mode>              Process sandbox: off (default), read-only, workspace-write
+      --no-mcp                      Skip connecting MCP servers
+      --subagents                   Enable parallel subagents""")
       ok = false
       return
     else:

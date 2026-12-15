@@ -9,81 +9,168 @@ niya v""" & NiyaVersion & """ — Minimal, extensible coding agent in Nim (Pi co
 
 Usage:
   niya [options] [--] [@files...] [prompt...]
-  niya --acp                         ACP v1/v2 over stdio for editors
-  niya serve [--host <addr>] [--port <n>] [--token <token>]  Local HTTP API + SSE
-  niya log [--session <id|path>] [--json]
-  niya rewind <entry-id> [--session <id|path>] [--no-files] [--force] [--dry-run]
-  niya checkpoint export <session> <dir>
-  niya checkpoint import <dir> [--force]
-  niya browser <status|mode|cdp|headed|profile-dir|executable-path|env|connect|login|reset|debug> [options]
-  niya mcp <list|add|remove> [options]
-  niya auth <login|logout|check> [options]
-  niya doctor [--json] [--check-mcp] [--agent-dir <dir>]
-  niya completions <bash|zsh|fish>
+  niya <command> [options]
 
-Options:
+Examples:
+  niya                                     Start interactive TUI
+  niya "Explain @src/niya.nim"             Start TUI and send an initial prompt
+  niya -- "--flag-like prompt"             Pass prompt text starting with '-' or matching a command
+  niya -p "Summarize git diff"             Run once, print final reply, and exit
+  niya -c                                  Continue most recent session in this directory
+  niya serve --port 4096                   Start local HTTP API + SSE server
+
+Commands:
+  serve         Start local HTTP API + SSE server
+  auth          Manage provider API credentials (login, logout, check)
+  mcp           Manage MCP servers and OAuth (list, add, remove, login, logout, enable, disable, reconnect)
+  browser       Manage agent-browser connection, profile, and login
+  log           Show the session tree for a workspace session
+  rewind        Rewind conversation branch and tracked files (or recover a journal)
+  checkpoint    Export or import portable session checkpoints
+  doctor        Check environment, auth, sandbox, TLS, browser, and MCP
+  completions   Generate bash, zsh, or fish shell completions
+
+Mode & Output:
   -p, --print                      Run prompt once, print final assistant text, and exit
-      --mode <text|json|rpc>       Output interface (`text` default, `json` JSONL events, `rpc` headless JSONL RPC)
+      --mode <text|json|rpc>       Interface: text (default), json (JSONL events), rpc (JSONL RPC)
+      --acp                        Run ACP v1/v2 over stdio for editors (`niya --acp --help`)
       --no-alt-screen              Use the terminal's regular scrollback in interactive mode
-      --max-turns <N>              Limit agent turns per run (unlimited by default)
-      --max-cost <USD>             Stop run when total run USD cost reaches this limit (exit code 4)
+      --max-turns <N>              Limit agent turns per run (exit code 3; unlimited by default)
+      --max-cost <USD>             Stop run when total USD cost reaches this limit (exit code 4)
       --timeout <seconds>          Wall-clock run timeout in seconds (exit code 5)
-      --output-schema <path|json>  Validate final headless output against a JSON Schema (exit code 6 on mismatch)
-      --output-file <path>         Write final headless output (or validated JSON) atomically to file
+      --output-schema <path|json>  Validate final headless output against a JSON Schema (exit code 6)
+      --output-file <path>         Write final headless output atomically to file
       --goal <condition>           Arm a verified completion goal for this run
+
+Model & Credentials:
   -m, --model <pattern>            Select model (`provider/id` or pattern, optional `:thinking` suffix)
       --provider <name>            Select provider (`deepseek`, `anthropic`, `openai`, `google`, or custom ID)
       --api-key <key>              Runtime API key override (not written to disk)
-      --thinking <level>           Set thinking level: off, minimal, low, medium, high, xhigh, max
+      --thinking <level>           Reasoning effort: off, minimal, low, medium, high, xhigh, max
       --list-models [filter]       List configured providers and models, then exit
+
+Session:
   -c, --continue                   Continue most recent session for current directory
   -r, --resume                     Interactively pick a session to resume
       --session <id|path>          Open session by file path or ID prefix
-      --session-id <id>            Continue or create the session with this ID in the current workspace
+      --session-id <id>            Continue or create the session with this ID in this workspace
       --fork <id|path>             Fork an existing session into a new session
       --session-dir <dir>          Override session storage root directory
       --no-session                 Run in-memory without writing session JSONL
   -n, --name <title>               Set session display title
-  -t, --tools <list>               Comma-separated tool allowlist or `+tool,-tool` deltas
-      --no-tools                   Disable all tools
-      --subagents                  Enable parallel read-only subagents for this run
-      --no-mcp                     Skip connecting MCP servers for this run
-      --skill <path>               Load extra skill file or directory (repeatable)
-      --no-skills                  Disable automatic skill discovery
-      --prompt-template <path>     Load extra prompt template file or directory (repeatable)
-      --no-prompt-templates        Disable automatic prompt template discovery
-      --no-context-files           Disable AGENTS.md / CLAUDE.md discovery
-      --system-prompt <text|file>  Replace base system prompt
-      --append-system-prompt <v>   Append text or file contents to system prompt (repeatable)
-  -a, --approve                    Trust project .pi / .agents configuration for this run
+
+Tools & Context:
+  -t,  --tools <list>              Comma-separated tool allowlist or `+tool,-tool` deltas
+  -nt, --no-tools                  Disable all tools
+       --subagents                 Enable parallel subagents for this run
+       --no-mcp                    Skip connecting MCP servers for this run
+       --skill <path>              Load extra skill file or directory (repeatable)
+  -ns, --no-skills                 Disable automatic skill discovery
+       --prompt-template <path>    Load extra prompt template file or directory (repeatable)
+  -np, --no-prompt-templates       Disable automatic prompt template discovery
+  -nc, --no-context-files          Disable AGENTS.md / CLAUDE.md discovery
+       --system-prompt <text|file> Replace base system prompt
+       --append-system-prompt <v>  Append text or file contents to system prompt (repeatable)
+
+Permissions & Workspace:
+  -a,  --approve                   Trust project .pi / .agents configuration for this run
   -na, --no-approve                Ignore project .pi / .agents configuration for this run
-      --security <mode>            Security policy: auto (default), yolo
-      --sandbox <mode>             Process sandbox: off (default), read-only, workspace-write
-      --add-dir <dir>              Authorize an additional workspace root directory (repeatable)
-      --yolo                       Alias for --security yolo
-      --agent-dir <dir>            Override ~/.pi/agent directory
+       --security <auto|yolo>      Permission policy: auto (default) or yolo
+       --yolo                      Alias for --security yolo
+       --sandbox <mode>            Process sandbox: off (default), read-only, workspace-write
+       --add-dir <dir>             Authorize an additional workspace root directory (repeatable)
+       --agent-dir <dir>           Override ~/.pi/agent directory
+
+General:
   -v, --version                    Print version and exit
   -h, --help                       Print help and exit
 
-Subcommands:
-  niya mcp list [--json]
-  niya mcp add <name> [-l|--local] [--exposure <mode>] [--lazy] [--description <text>]
-                    [--env KEY=VAL] [--header KEY=VAL] [--url <url>] [-- <cmd> <args...>]
-  niya mcp remove <name> [-l|--local]
-  niya mcp login <name> [--no-browser]
-  niya mcp logout <name>
-  niya mcp enable|disable <name> [--tool <tool-name>]
-  niya mcp reconnect <name>
-  niya browser status [--json] [--agent-dir <dir>]
-  niya browser mode [auto-connect|profile|cdp|isolated] [--cdp <port|url>]
-  niya browser connect [--timeout <seconds>]
-  niya browser login [url]
-  niya browser reset
-  niya browser debug
-  niya auth login <provider> [--api-key <key>]
-  niya auth logout <provider>
-  niya auth check --provider <provider> [--json]
-""")
+Run `niya <command> --help` or `niya --acp --help` for command-specific options.""")
+
+proc hasHelpFlagBeforeDash(args: openArray[string]): bool =
+  for a in args:
+    if a == "--":
+      return false
+    if a in ["-h", "--help"]:
+      return true
+  false
+
+proc printAuthHelp() =
+  stdout.writeLine("""Usage:
+  niya auth login <provider> [--api-key <key>] [--agent-dir <dir>]
+  niya auth logout <provider> [--agent-dir <dir>]
+  niya auth check --provider <provider> [--json] [--agent-dir <dir>]
+
+Options:
+      --provider <name>   Provider ID (may also be passed positionally)
+      --api-key <key>     API key value (or !command / $ENV_VAR); prompts securely if omitted
+      --json              Emit machine-readable JSON for `check`
+      --agent-dir <dir>   Override ~/.pi/agent directory""")
+
+proc printMcpHelp() =
+  stdout.writeLine("""Usage:
+  niya mcp list [--json] [--agent-dir <dir>]
+  niya mcp add <name> [options] (--url <url> | -- <cmd> [args...])
+  niya mcp remove <name> [-l|--local] [--agent-dir <dir>]
+  niya mcp login <name> [--no-browser] [-a|--approve] [--agent-dir <dir>]
+  niya mcp logout <name> [-a|--approve] [--agent-dir <dir>]
+  niya mcp enable|disable <name> [--tool <tool-name>] [-a|--approve] [--agent-dir <dir>]
+  niya mcp reconnect <name> [-a|--approve] [--agent-dir <dir>]
+
+Options for `add`:
+  -l, --local                       Write to .pi/mcp.json instead of ~/.pi/agent/mcp.json
+      --url <url>                   Streamable HTTP MCP endpoint URL
+      --exposure <mode>             Tool exposure: codemode (default) or direct
+      --lazy                        Defer connecting until first tool_search or resource read
+      --description <text>          Human-readable server description
+      --env KEY=VAL                 Environment variable for stdio server (repeatable)
+      --header KEY=VAL              HTTP header for HTTP server (repeatable)
+      --bearer-token-env-var <VAR>  Add Authorization: Bearer ${VAR} header""")
+
+proc printLogHelp() =
+  stdout.writeLine("""Usage:
+  niya log [--session <id|path>] [--session-dir <dir>] [--agent-dir <dir>] [--json]
+
+Options:
+      --session <id|path>   Inspect a specific session (defaults to most recent for cwd)
+      --session-dir <dir>   Override session storage root directory
+      --agent-dir <dir>     Override ~/.pi/agent directory
+      --json                Emit session tree as JSON""")
+
+proc printRewindHelp() =
+  stdout.writeLine("""Usage:
+  niya rewind <entry-id> [--session <id|path>] [--no-files] [--force] [--dry-run] [--json]
+  niya rewind recover [status|resume|rollback|clear] [--session <id|path>] [--force] [--json]
+
+Options:
+      --session <id|path>   Target a specific session (defaults to most recent for cwd)
+      --session-dir <dir>   Override session storage root directory
+      --agent-dir <dir>     Override ~/.pi/agent directory
+      --no-files            Move the conversation branch without restoring tracked files
+      --force               Overwrite files modified outside Niya
+      --dry-run             Preview file actions without modifying disk or branch
+      --json                Emit machine-readable JSON""")
+
+proc printCheckpointHelp() =
+  stdout.writeLine("""Usage:
+  niya checkpoint export <session> <dir> [--cwd <dir>] [--session-dir <dir>] [--agent-dir <dir>] [--json]
+  niya checkpoint import <dir> [--force] [--cwd <dir>] [--session-dir <dir>] [--agent-dir <dir>] [--json]
+
+Options:
+      --cwd <dir>           Resolve session lookup and target workspace against <dir>
+      --force               Overwrite an existing session with the same ID on import
+      --session-dir <dir>   Override session storage root directory
+      --agent-dir <dir>     Override ~/.pi/agent directory
+      --json                Emit machine-readable JSON""")
+
+proc printDoctorHelp() =
+  stdout.writeLine("""Usage:
+  niya doctor [--json] [--check-mcp] [--agent-dir <dir>]
+
+Options:
+      --json                Emit diagnostics as JSON
+      --check-mcp           Actively connect and probe configured MCP servers
+      --agent-dir <dir>     Override ~/.pi/agent directory""")
 
 proc readTextOrFileArg(val, cwd: string): string =
   let candidate = resolvePathFrom(val, cwd)
@@ -97,8 +184,8 @@ proc readTextOrFileArg(val, cwd: string): string =
 # Subcommand: `niya auth ...`
 
 proc runAuthSubcommand(args: seq[string]): int =
-  if args.len == 0 or args[0] in ["-h", "--help"]:
-    printCliHelp()
+  if args.len == 0 or hasHelpFlagBeforeDash(args):
+    printAuthHelp()
     return 0
   let action = args[0].toLowerAscii()
   var providerId = ""
@@ -169,8 +256,8 @@ proc runAuthSubcommand(args: seq[string]): int =
 # Subcommand: `niya mcp ...`
 
 proc runMcpSubcommand(args: seq[string]): int =
-  if args.len == 0 or args[0] in ["-h", "--help"]:
-    printCliHelp()
+  if args.len == 0 or hasHelpFlagBeforeDash(args):
+    printMcpHelp()
     return 0
   let action = args[0].toLowerAscii()
   let cwd = getCurrentDir()
@@ -423,7 +510,7 @@ proc runLogSubcommand(args: seq[string]): int =
     of "--agent-dir": agentDirOv = optionValue(args, i)
     of "--json": asJson = true
     of "-h", "--help":
-      printCliHelp()
+      printLogHelp()
       return 0
     else:
       stderr.writeLine("Unknown log option: " & args[i])
@@ -472,7 +559,7 @@ proc runRewindSubcommand(args: seq[string]): int =
     of "--dry-run": dryRun = true
     of "--json": asJson = true
     of "-h", "--help":
-      printCliHelp()
+      printRewindHelp()
       return 0
     else:
       if args[i].startsWith("-"):
@@ -588,8 +675,8 @@ proc runRewindSubcommand(args: seq[string]): int =
     return 1
 
 proc runCheckpointSubcommand(args: seq[string]): int =
-  if args.len == 0 or args[0] in ["-h", "--help"]:
-    printCliHelp()
+  if args.len == 0 or hasHelpFlagBeforeDash(args):
+    printCheckpointHelp()
     return 0
   let action = args[0].toLowerAscii()
   var agentDirOv, sessionDirOv, cwdOv = ""
@@ -604,7 +691,7 @@ proc runCheckpointSubcommand(args: seq[string]): int =
     of "--force": force = true
     of "--json": asJson = true
     of "-h", "--help":
-      printCliHelp()
+      printCheckpointHelp()
       return 0
     else:
       if args[i].startsWith("-"):
@@ -995,7 +1082,7 @@ proc main(): int =
         of "--check-mcp": checkMcp = true
         of "--agent-dir": agentDirArg = optionValue(rawArgs, j)
         of "-h", "--help":
-          stdout.writeLine("Usage: niya doctor [--json] [--check-mcp] [--agent-dir <dir>]")
+          printDoctorHelp()
           return 0
         else:
           raise newException(CliArgumentError, "Unknown doctor option: " & rawArgs[j])
