@@ -494,13 +494,14 @@ proc refreshAutocomplete*(ed: InputEditor) =
           isDirectory: false,
           score: sc
         ))
-    matches.sort(proc(a, b: AutocompleteItem): int =
-      let c = cmp(b.score, a.score)
-      if c != 0: c else: cmp(a.display, b.display)
-    )
+    if query.len > 0:
+      matches.sort(proc(a, b: AutocompleteItem): int =
+        let c = cmp(b.score, a.score)
+        if c != 0: c else: cmp(a.display, b.display)
+      )
     if matches.len > 0:
       ed.acKind = ackSlash
-      ed.acItems = matches[0 ..< min(24, matches.len)]
+      ed.acItems = matches
       ed.acTokenStart = 0
     return
 

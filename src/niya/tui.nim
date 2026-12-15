@@ -137,49 +137,352 @@ proc detectGitBranch*(cwd: string): string =
     cur = p
   ""
 
+type
+  SlashCommandGroup* = enum
+    scgSession = "Session"
+    scgWork = "Coding & Tasks"
+    scgModel = "Model & Mode"
+    scgTools = "Tools & Extensions"
+    scgSystem = "View & System"
+
+  BuiltinSlashSpec* = object
+    name*: string
+    aliases*: seq[string]
+    argumentHint*: string
+    group*: SlashCommandGroup
+    summary*: string
+    details*: seq[string]
+
+const
+  HelpGroupOrder* = [scgSession, scgWork, scgModel, scgTools, scgSystem]
+
+  BuiltinSlashSpecs*: seq[BuiltinSlashSpec] = @[
+    BuiltinSlashSpec(
+      name: "model",
+      argumentHint: "[provider/model]",
+      group: scgModel,
+      summary: "Search and switch model (Ctrl+S saves as default)",
+      details: @[
+        "/model                    Open interactive model picker (Ctrl+S saves default)",
+        "/model <provider/id>      Switch directly; supports optional :thinking suffix"
+      ]
+    ),
+    BuiltinSlashSpec(
+      name: "mode",
+      argumentHint: "[status|auto|yolo]",
+      group: scgModel,
+      summary: "View or switch permission mode (Shift+Tab toggles)",
+      details: @[
+        "/mode                     Open permission mode picker",
+        "/mode status              Show active permission mode",
+        "/mode auto|yolo           Switch mode (yolo still enforces deny rules, protected paths, and sandbox)"
+      ]
+    ),
+    BuiltinSlashSpec(
+      name: "thinking",
+      argumentHint: "[level]",
+      group: scgModel,
+      summary: "Set reasoning effort (off, minimal, low, medium, high, xhigh, max)",
+      details: @[
+        "/thinking                 Pick a supported reasoning level for the current model",
+        "/thinking <level>         Set off, minimal, low, medium, high, xhigh, or max"
+      ]
+    ),
+    BuiltinSlashSpec(
+      name: "plan",
+      argumentHint: "[action|task]",
+      group: scgWork,
+      summary: "Read-only Plan Mode, approve, hand off, or view saved plan",
+      details: @[
+        "/plan                     Toggle read-only Plan Mode",
+        "/plan <task>              Enter Plan Mode and draft an implementation plan",
+        "/plan show                Display the current draft or approved plan",
+        "/plan approve             Exit Plan Mode and execute the drafted plan here",
+        "/plan handoff [notes]     Start a fresh session with the approved plan",
+        "/plan off                 Exit Plan Mode and restore write tools"
+      ]
+    ),
+    BuiltinSlashSpec(
+      name: "diff",
+      group: scgWork,
+      summary: "Show staged, unstaged, and untracked workspace changes"
+    ),
+    BuiltinSlashSpec(
+      name: "review",
+      argumentHint: "[base-ref]",
+      group: scgWork,
+      summary: "Run read-only code review on current diff or base ref",
+      details: @[
+        "/review                   Review current workspace diff in read-only mode",
+        "/review <base-ref>        Review changes against a Git ref or branch"
+      ]
+    ),
+    BuiltinSlashSpec(
+      name: "btw",
+      argumentHint: "<question>",
+      group: scgWork,
+      summary: "Ask a standalone side question without modifying session history"
+    ),
+    BuiltinSlashSpec(
+      name: "new",
+      group: scgSession,
+      summary: "Start a brand-new session"
+    ),
+    BuiltinSlashSpec(
+      name: "resume",
+      argumentHint: "[--all|query]",
+      group: scgSession,
+      summary: "Pick and resume a saved session (--all or query across workspaces)",
+      details: @[
+        "/resume                   Browse saved sessions in the current workspace",
+        "/resume --all             Browse saved sessions across all workspaces",
+        "/resume <query>           Search and pick matching sessions across workspaces"
+      ]
+    ),
+    BuiltinSlashSpec(
+      name: "rewind",
+      argumentHint: "[entryId|recover]",
+      group: scgSession,
+      summary: "Rewind conversation branch and tracked files",
+      details: @[
+        "/rewind [entryId]         Pick or target an entry to restore branch and tracked files",
+        "/rewind recover           Reconcile an interrupted rewind journal interactively",
+        "/rewind resume|rollback|clear [--force]  Resume, undo, or dismiss a pending rewind journal"
+      ]
+    ),
+    BuiltinSlashSpec(
+      name: "tree",
+      group: scgSession,
+      summary: "Navigate session tree and switch branches"
+    ),
+    BuiltinSlashSpec(
+      name: "fork",
+      argumentHint: "[entryId]",
+      group: scgSession,
+      summary: "Fork conversation into a new session"
+    ),
+    BuiltinSlashSpec(
+      name: "compact",
+      group: scgSession,
+      summary: "Summarize older turns to free context tokens"
+    ),
+    BuiltinSlashSpec(
+      name: "clear",
+      group: scgSession,
+      summary: "Reset to a clean root branch in the current session"
+    ),
+    BuiltinSlashSpec(
+      name: "search",
+      argumentHint: "[--all] [query]",
+      group: scgSession,
+      summary: "Search this conversation or all workspace sessions",
+      details: @[
+        "/search [query]           Search messages in the current conversation",
+        "/search --all [query]     Search and resume across all workspace sessions"
+      ]
+    ),
+    BuiltinSlashSpec(
+      name: "name",
+      argumentHint: "<title>",
+      group: scgSession,
+      summary: "Set display title for the current session"
+    ),
+    BuiltinSlashSpec(
+      name: "export",
+      argumentHint: "[path]",
+      group: scgSession,
+      summary: "Export session transcript as .html, .md, or .jsonl"
+    ),
+    BuiltinSlashSpec(
+      name: "session",
+      group: scgSession,
+      summary: "Show session ID, file path, entry count, tokens, and cost"
+    ),
+    BuiltinSlashSpec(
+      name: "tasks",
+      argumentHint: "[run|list|log|stop]",
+      group: scgWork,
+      summary: "Run and inspect background shell tasks",
+      details: @[
+        "/tasks                    Open interactive background task browser (fullscreen)",
+        "/tasks list               Print background shell tasks for this workspace",
+        "/tasks run <command>      Start a detached background shell task",
+        "/tasks log <id>           Show recent redacted log output for task <id>",
+        "/tasks stop <id>          Stop running task <id>"
+      ]
+    ),
+    BuiltinSlashSpec(
+      name: "agents",
+      argumentHint: "[action]",
+      group: scgWork,
+      summary: "Inspect, message, steer, answer, stop, or merge subagents",
+      details: @[
+        "/agents [list]            List subagents, statuses, worktrees, and pending questions",
+        "/agents send <id> <task>  Send a follow-up task to an idle subagent",
+        "/agents steer <id> <text> Steer a running subagent at its next step boundary",
+        "/agents answer <id> <text> Answer a pending ask_parent question",
+        "/agents report <id>       Show the latest status or report from a subagent",
+        "/agents merge|discard <id> Merge (--no-ff) or discard an isolated worktree",
+        "/agents stop <id>         Cancel a running subagent (requires --subagents to spawn)"
+      ]
+    ),
+    BuiltinSlashSpec(
+      name: "goal",
+      argumentHint: "[cond|action]",
+      group: scgWork,
+      summary: "Arm or control a verified completion goal",
+      details: @[
+        "/goal                     Show current goal status and last verifier check",
+        "/goal <condition>         Arm a verified completion goal and start working",
+        "/goal pause|resume|cancel Pause, resume, or cancel the active goal"
+      ]
+    ),
+    BuiltinSlashSpec(
+      name: "shell",
+      aliases: @["pty"],
+      argumentHint: "[command]",
+      group: scgWork,
+      summary: "Temporarily hand the terminal to an interactive shell or TTY command"
+    ),
+    BuiltinSlashSpec(
+      name: "browser",
+      argumentHint: "[action]",
+      group: scgWork,
+      summary: "Manage agent-browser connection, profile, and login persistence",
+      details: @[
+        "/browser [status]         Show agent-browser status and active mode",
+        "/browser mode [auto-connect|profile|cdp|isolated]  View or set browser mode",
+        "/browser cdp [port|url]   View or set explicit CDP endpoint",
+        "/browser headed [on|off]  Toggle visible browser window",
+        "/browser profile-dir [dir|clear]  View, set, or reset profile directory path",
+        "/browser connect          Authorize remote debugging with running Chrome/Edge",
+        "/browser login [url]      Open dedicated persistent browser login window",
+        "/browser reset            Clear dedicated browser profile directory",
+        "/browser debug            Copy chrome://inspect/#remote-debugging and focus Chrome"
+      ]
+    ),
+    BuiltinSlashSpec(
+      name: "login",
+      argumentHint: "[provider]",
+      group: scgModel,
+      summary: "Save API key (!command or $ENV_VAR) into auth.json"
+    ),
+    BuiltinSlashSpec(
+      name: "logout",
+      argumentHint: "[provider]",
+      group: scgModel,
+      summary: "Remove stored provider credential from auth.json"
+    ),
+    BuiltinSlashSpec(
+      name: "tools",
+      argumentHint: "[+name|-name]",
+      group: scgTools,
+      summary: "List active tools or enable/disable tools"
+    ),
+    BuiltinSlashSpec(
+      name: "mcp",
+      argumentHint: "[action]",
+      group: scgTools,
+      summary: "Inspect, reconnect, sign in, or toggle MCP servers",
+      details: @[
+        "/mcp [list]               List configured MCP servers, transport, state, and tool counts",
+        "/mcp reconnect            Reload config and reconnect MCP servers",
+        "/mcp login|logout <srv>   Run or clear OAuth login for an HTTP MCP server",
+        "/mcp enable|disable <srv> [tool]  Enable or disable an MCP server or specific tool"
+      ]
+    ),
+    BuiltinSlashSpec(
+      name: "skills",
+      group: scgTools,
+      summary: "List discovered Agent Skills (invoke via /skill:<name>)"
+    ),
+    BuiltinSlashSpec(
+      name: "prompts",
+      group: scgTools,
+      summary: "List discovered Markdown prompt templates (invoke via /<name>)"
+    ),
+    BuiltinSlashSpec(
+      name: "add-dir",
+      argumentHint: "[path]",
+      group: scgTools,
+      summary: "List or authorize additional workspace root directories"
+    ),
+    BuiltinSlashSpec(
+      name: "reload",
+      group: scgTools,
+      summary: "Reload settings, models, skills, prompts, and MCP"
+    ),
+    BuiltinSlashSpec(
+      name: "status",
+      group: scgSystem,
+      summary: "Show workspace, context, token usage, memory, and runtime status"
+    ),
+    BuiltinSlashSpec(
+      name: "copy",
+      argumentHint: "[last|code|diff|<N>]",
+      group: scgSystem,
+      summary: "Copy last reply, fenced code block, or edit diff",
+      details: @[
+        "/copy [last]              Copy the last assistant reply",
+        "/copy code                Pick and copy a fenced code block from the last reply",
+        "/copy <N>                 Copy the Nth fenced code block (1-based)",
+        "/copy diff                Copy the most recent edit diff"
+      ]
+    ),
+    BuiltinSlashSpec(
+      name: "paste",
+      argumentHint: "[clear]",
+      group: scgSystem,
+      summary: "Attach clipboard PNG (Ctrl+V) or clear draft images"
+    ),
+    BuiltinSlashSpec(
+      name: "expand",
+      argumentHint: "[last|all|collapse]",
+      group: scgSystem,
+      summary: "Expand or collapse transcript details (Ctrl+O)"
+    ),
+    BuiltinSlashSpec(
+      name: "trust",
+      argumentHint: "[status|allow|deny]",
+      group: scgSystem,
+      summary: "Inspect or update project trust in trust.json"
+    ),
+    BuiltinSlashSpec(
+      name: "hotkeys",
+      aliases: @["keys"],
+      group: scgSystem,
+      summary: "Show all keyboard shortcuts for the TUI editor"
+    ),
+    BuiltinSlashSpec(
+      name: "help",
+      aliases: @["?"],
+      argumentHint: "[group|command]",
+      group: scgSystem,
+      summary: "Show command overview, or details for a group or command",
+      details: @[
+        "/help                     Show all built-in commands and essential shortcuts",
+        "/help <command>           Show full subcommands and aliases for a command",
+        "/help <group>             Show detailed group help: sessions, coding, models, extensions, system, shortcuts"
+      ]
+    ),
+    BuiltinSlashSpec(
+      name: "quit",
+      aliases: @["exit", "q"],
+      group: scgSystem,
+      summary: "Exit niya"
+    )
+  ]
+
 proc buildSlashCommandDefs*(rt: AgentRuntime): seq[SlashCommandDef] =
   ## Assemble built-in slash commands, `/skill:<name>` skills, and `/<template>` prompt templates for autocomplete.
-  result = @[
-    SlashCommandDef(name: "model", argumentHint: "[provider/model]", description: "Search & switch model (configured providers)", source: "builtin"),
-    SlashCommandDef(name: "mode", argumentHint: "[auto|yolo]", description: "Switch permission mode in conversation (or press Shift+Tab)", source: "builtin"),
-    SlashCommandDef(name: "thinking", argumentHint: "[level]", description: "Set reasoning level (off, low, medium, high, xhigh, max)", source: "builtin"),
-    SlashCommandDef(name: "copy", argumentHint: "[last|code|diff|<N>]", description: "Copy last reply, fenced code block, or edit diff", source: "builtin"),
-    SlashCommandDef(name: "diff", description: "Show staged, unstaged, and untracked workspace changes", source: "builtin"),
-    SlashCommandDef(name: "plan", argumentHint: "[task|approve|handoff|show|off]", description: "Read-only Plan Mode, approve, handoff to fresh session, or view saved plan", source: "builtin"),
-    SlashCommandDef(name: "btw", argumentHint: "<question>", description: "Ask a standalone side question without modifying session history", source: "builtin"),
-    SlashCommandDef(name: "review", argumentHint: "[base-ref]", description: "Run read-only code review on current diff or base ref", source: "builtin"),
-    SlashCommandDef(name: "expand", argumentHint: "[last|all|collapse]", description: "Expand or collapse transcript details (or press Ctrl+O)", source: "builtin"),
-    SlashCommandDef(name: "paste", argumentHint: "[clear]", description: "Attach PNG image from OS clipboard (or press Ctrl+V)", source: "builtin"),
-    SlashCommandDef(name: "search", argumentHint: "[--all] [query]", description: "Search active conversation or all workspace sessions (--all)", source: "builtin"),
-    SlashCommandDef(name: "new", description: "Start a brand-new session", source: "builtin"),
-    SlashCommandDef(name: "resume", argumentHint: "[--all|query]", description: "Select and resume a saved session (add --all or query for cross-workspace)", source: "builtin"),
-    SlashCommandDef(name: "tree", description: "Navigate session tree and switch branches", source: "builtin"),
-    SlashCommandDef(name: "rewind", argumentHint: "[entryId]", description: "Rewind conversation and tracked files", source: "builtin"),
-    SlashCommandDef(name: "goal", argumentHint: "[condition|cancel|pause|resume]", description: "Arm a verified completion goal", source: "builtin"),
-    SlashCommandDef(name: "tasks", argumentHint: "[run <command>|list|log <id>|stop <id>]", description: "Run and inspect background shell tasks", source: "builtin"),
-    SlashCommandDef(name: "shell", argumentHint: "[command]", description: "Temporarily hand the terminal to an interactive shell or TTY command", source: "builtin"),
-    SlashCommandDef(name: "browser", argumentHint: "[status|mode <mode>|connect|login [url]|reset|debug]", description: "Manage agent-browser connection, profile, and login persistence", source: "builtin"),
-    SlashCommandDef(name: "add-dir", argumentHint: "[path]", description: "List or authorize additional workspace root directories", source: "builtin"),
-    SlashCommandDef(name: "agents", argumentHint: "[list|send <id> <task>|steer <id> <task>|answer <id> <text>|stop <id>|merge <id>|discard <id>|report <id>]", description: "List, message, steer, answer, stop, merge/discard worktree, or inspect subagents", source: "builtin"),
-    SlashCommandDef(name: "fork", argumentHint: "[entryId]", description: "Fork conversation into a new session", source: "builtin"),
-    SlashCommandDef(name: "export", argumentHint: "[path.html|path.md|path.jsonl]", description: "Export active session transcript", source: "builtin"),
-    SlashCommandDef(name: "compact", description: "Summarize older turns to free context tokens", source: "builtin"),
-    SlashCommandDef(name: "clear", description: "Reset to a clean root conversation branch", source: "builtin"),
-    SlashCommandDef(name: "status", description: "Show session directory, context, token usage, memory, and runtime status", source: "builtin"),
-    SlashCommandDef(name: "session", description: "Show session ID, file path, token usage, and cost", source: "builtin"),
-    SlashCommandDef(name: "name", argumentHint: "<title>", description: "Set display title for the current session", source: "builtin"),
-    SlashCommandDef(name: "skills", description: "List discovered Agent Skills", source: "builtin"),
-    SlashCommandDef(name: "prompts", description: "List discovered Markdown prompt templates", source: "builtin"),
-    SlashCommandDef(name: "mcp", argumentHint: "[list|reconnect|login|logout|enable|disable]", description: "Inspect and manage MCP servers", source: "builtin"),
-    SlashCommandDef(name: "tools", argumentHint: "[+name|-name]", description: "List active tools or enable/disable tools", source: "builtin"),
-    SlashCommandDef(name: "trust", argumentHint: "[allow|deny|status]", description: "Inspect or update project trust", source: "builtin"),
-    SlashCommandDef(name: "login", argumentHint: "[provider]", description: "Save API key into ~/.pi/agent/auth.json", source: "builtin"),
-    SlashCommandDef(name: "logout", argumentHint: "[provider]", description: "Remove stored credential from auth.json", source: "builtin"),
-    SlashCommandDef(name: "reload", description: "Reload settings, models-store, skills, prompts, and MCP", source: "builtin"),
-    SlashCommandDef(name: "hotkeys", description: "Show keyboard shortcuts for the TUI input editor", source: "builtin"),
-    SlashCommandDef(name: "help", description: "Show available slash commands and tips", source: "builtin"),
-    SlashCommandDef(name: "quit", description: "Exit niya", source: "builtin")
-  ]
+  result = @[]
+  for spec in BuiltinSlashSpecs:
+    result.add(SlashCommandDef(
+      name: spec.name,
+      argumentHint: spec.argumentHint,
+      description: spec.summary,
+      source: "builtin"
+    ))
   if rt.cfg.settings.enableSkillCommands:
     for sk in rt.skills:
       result.add(SlashCommandDef(
@@ -2024,76 +2327,48 @@ proc runJsonMode*(rt: AgentRuntime, prompt: string, explicitFiles: seq[string],
 
 type HelpSection = tuple[title: string, rows: seq[(string, string)]]
 
-const helpSections: seq[HelpSection] = @[
-  ("Session", @[
-    ("/new · /resume · /clear", "Start, resume, or reset the session"),
-    ("/tree · /fork · /rewind", "Switch branch, fork the session, or rewind files"),
-    ("/status · /session · /compact", "Show runtime status, tokens, memory, or compact context"),
-    ("/name <title>", "Set display title for the current session"),
-    ("/search [--all] [query]", "Find text in this conversation or across all workspace sessions"),
-    ("/export [path]", "Export as .html, .md, or .jsonl"),
-  ]),
-  ("Model", @[
-    ("/model [query]", "Pick a model. Ctrl+S saves it as default"),
-    ("/thinking [level]", "Reasoning effort: off, minimal, low, medium, high, xhigh, max"),
-    ("/login · /logout", "Manage provider credentials in auth.json"),
-  ]),
-  ("Work", @[
-    ("/mode [auto|yolo]", "Switch permission mode (Shift+Tab toggles)"),
-    ("/plan [task|approve|handoff|show|off]", "Read-only plan mode; approve or hand off to a fresh session"),
-    ("/btw <question>", "Ask a quick side question without altering session history"),
-    ("/review [base-ref]", "Read-only review of the workspace diff"),
-    ("/goal · /agents", "Run a verified goal or manage subagents"),
-    ("/tasks [run <command>]", "Start, view, or stop background shell tasks"),
-    ("/shell [command]", "Hand over the terminal to an interactive shell or TTY app"),
-    ("/browser [status|connect|login|reset]", "Manage agent-browser connection, profile, and login persistence"),
-    ("/add-dir [path]", "List or authorize additional workspace root directories"),
-    ("/diff", "Show staged, unstaged, and untracked changes"),
-    ("/copy [last|code|diff|N]", "Copy a reply, code block, or edit diff"),
-    ("/paste [clear]", "Attach a clipboard PNG (Ctrl+V) or clear draft images"),
-    ("/expand [last|all|collapse]", "Expand or collapse transcript details (Ctrl+O)"),
-  ]),
-  ("Resources", @[
-    ("/skills · /prompts · /mcp", "List skills, prompt templates, or MCP servers"),
-    ("/tools · /trust · /reload", "Toggle tools, manage trust, or reload config"),
-    ("/hotkeys · /quit", "Show editor shortcuts or exit"),
-  ]),
-  ("Input", @[
-    ("!<cmd>", "Run a shell command and add the result to context"),
-    ("!!<cmd>", "Run a shell command and keep the result local"),
-    ("@<path>", "Mention a file. Tab completes paths"),
-  ]),
-]
-
-const hotkeySections: seq[HelpSection] = @[
-  ("Submit", @[
-    ("Enter", "Send, or queue a steering message during a reply"),
-    ("Alt+Enter", "Queue a follow-up after the reply (Ctrl+Q on Windows)"),
-    ("Ctrl+J · Shift+Enter", "Insert a newline (or end the line with \\)"),
+const
+  inputShortcutRows: seq[(string, string)] = @[
+    ("Tab · Shift+Tab", "Complete /commands, models, @files; Shift+Tab toggles permission mode"),
+    ("Enter · Alt+Enter", "Send or steer during a reply; Alt+Enter (Ctrl+Q on Windows) queues follow-up"),
     ("Esc · Ctrl+C", "Stop the reply or clear the input"),
-    ("Ctrl+D", "Exit on an empty prompt"),
-  ]),
-  ("Edit", @[
-    ("Tab · Shift+Tab", "Complete /commands, models, and @files; Shift+Tab cycles permission mode"),
-    ("Ctrl+A · Ctrl+E", "Jump to the start or end of the line"),
-    ("Alt+B · Alt+F", "Jump by word"),
-    ("Ctrl+U · Ctrl+K · Ctrl+W", "Kill line or word into the kill ring"),
-    ("Ctrl+Y", "Yank from the kill ring"),
-    ("Ctrl+_ · Ctrl+Z", "Undo"),
-    ("Ctrl+G", "Open $VISUAL or $EDITOR"),
-  ]),
-  ("History", @[
-    ("↑ · ↓ · Ctrl+P · Ctrl+N", "Move lines, autocomplete, or input history"),
-    ("Ctrl+R", "Search input history. Repeat for older entries"),
-    ("PgUp · PgDn · wheel", "Scroll the transcript"),
-    ("Shift+↑ · Shift+↓", "Scroll one line"),
-    ("Home · End", "Jump to the oldest line or the live tail"),
-  ]),
-  ("Output", @[
-    ("Ctrl+O", "Expand draft images or the latest transcript details"),
-    ("Ctrl+V", "Attach a clipboard PNG to the next prompt"),
-  ]),
-]
+    ("Ctrl+O · Ctrl+V", "Expand details or draft images; Ctrl+V attaches a clipboard PNG"),
+    ("@<path>", "Mention a workspace file (Tab completes paths)"),
+    ("!<cmd> · !!<cmd>", "Run shell command (! adds output to context, !! stays local)"),
+  ]
+
+  hotkeySections: seq[HelpSection] = @[
+    ("Submit", @[
+      ("Enter", "Send, or queue a steering message during a reply"),
+      ("Alt+Enter", "Queue a follow-up after the reply (Ctrl+Q on Windows)"),
+      ("Ctrl+J · Shift+Enter", "Insert a newline (or end the line with \\)"),
+      ("Esc · Ctrl+C", "Stop the reply or clear the input"),
+      ("Ctrl+D", "Exit on an empty prompt"),
+    ]),
+    ("Edit", @[
+      ("Tab · Shift+Tab", "Complete /commands, models, and @files; Shift+Tab cycles permission mode"),
+      ("Ctrl+A · Ctrl+E", "Jump to the start or end of the line"),
+      ("Alt+B · Alt+F", "Jump by word"),
+      ("Ctrl+U · Ctrl+K · Ctrl+W", "Kill line or word into the kill ring"),
+      ("Ctrl+Y", "Yank from the kill ring"),
+      ("Ctrl+_ · Ctrl+Z", "Undo"),
+      ("Ctrl+G", "Open $VISUAL or $EDITOR"),
+    ]),
+    ("History & Scroll", @[
+      ("↑ · ↓ · Ctrl+P · Ctrl+N", "Move lines, autocomplete, or input history"),
+      ("Ctrl+R", "Search input history. Repeat for older entries"),
+      ("PgUp · PgDn · wheel", "Scroll the transcript"),
+      ("Shift+↑ · Shift+↓", "Scroll one line"),
+      ("Home · End", "Jump to the oldest line or the live tail"),
+    ]),
+    ("Input & Output", @[
+      ("Ctrl+O", "Expand draft images or the latest transcript details"),
+      ("Ctrl+V", "Attach a clipboard PNG to the next prompt"),
+      ("Click file link", "Open read-only file preview pane (Esc closes)"),
+      ("@<path>", "Mention a workspace file (Tab completes paths)"),
+      ("!<cmd> · !!<cmd>", "Run shell command (! adds output to context, !! stays local)"),
+    ]),
+  ]
 
 proc dotJoin(parts: openArray[string]): string =
   ## Join values in text color with structural `·` separators in the dim color.
@@ -2101,12 +2376,15 @@ proc dotJoin(parts: openArray[string]): string =
     if i > 0: result.add(styleHint(" · "))
     result.add(styleText(part))
 
-proc styleHelpKey(key: string): string =
+proc styleHelpKey*(key: string): string =
   ## Show command and key names in text color; separators and argument placeholders stay dim.
+  var bracketDepth = 0
   let tokens = key.split(' ')
   for i, token in tokens:
     if i > 0: result.add(" ")
-    if token == "·" or token.startsWith("["):
+    let opens = token.count('[')
+    let closes = token.count(']')
+    if bracketDepth > 0 or token == "·" or token.startsWith("[") or token.startsWith("<"):
       result.add(styleHint(token))
     else:
       let argAt = token.find('<')
@@ -2114,8 +2392,31 @@ proc styleHelpKey(key: string): string =
         result.add(styleText(token[0 ..< argAt]) & styleHint(token[argAt .. ^1]))
       else:
         result.add(styleText(token))
+    bracketDepth = max(0, bracketDepth + opens - closes)
 
-proc renderHelpSections(heading: string, sections: openArray[HelpSection], cols: int): seq[string] =
+proc slashSpecKey(spec: BuiltinSlashSpec): string =
+  "/" & spec.name & (if spec.argumentHint.len > 0: " " & spec.argumentHint else: "")
+
+proc findBuiltinSlashSpec*(query: string): Option[BuiltinSlashSpec] =
+  let norm = query.strip().toLowerAscii().strip(leading = true, trailing = false, chars = {'/'})
+  if norm.len == 0:
+    return none(BuiltinSlashSpec)
+  for spec in BuiltinSlashSpecs:
+    if spec.name == norm or norm in spec.aliases:
+      return some(spec)
+  none(BuiltinSlashSpec)
+
+proc findHelpGroup*(query: string): Option[SlashCommandGroup] =
+  case query.strip().toLowerAscii()
+  of "sessions": some(scgSession)
+  of "coding", "work": some(scgWork)
+  of "models", "auth": some(scgModel)
+  of "extensions", "resources": some(scgTools)
+  of "system", "view": some(scgSystem)
+  else: none(SlashCommandGroup)
+
+proc renderHelpSections(heading: string, sections: openArray[HelpSection], cols: int,
+                        footerLines: openArray[string] = @[]): seq[string] =
   ## Render help as aligned key/description rows using theme colors only.
   let width = clamp(cols - 1, 24, 96)
   var keyWidth = 0
@@ -2139,7 +2440,104 @@ proc renderHelpSections(heading: string, sections: openArray[HelpSection], cols:
         let lead = "    " & styleHelpKey(key) & " ".repeat(keyWidth - keyW + 2)
         result.add(wrapAnsiText(styleMuted(desc), width, firstIndent = lead,
           contIndent = " ".repeat(descIndent)))
+  if footerLines.len > 0:
+    result.add("")
+    for line in footerLines:
+      result.add(wrapAnsiText(styleMuted(line), width, firstIndent = "  ", contIndent = "  "))
   result.add("")
+
+proc renderHotkeyHelp*(cols = 80): seq[string] =
+  renderHelpSections("Editor shortcuts", hotkeySections, cols)
+
+proc renderCommandDetailHelp(spec: BuiltinSlashSpec, cols: int): seq[string] =
+  let width = clamp(cols - 1, 24, 96)
+  result.add("  " & styleBold(styleHelpKey(slashSpecKey(spec))) &
+    styleHint("  ·  " & $spec.group))
+  result.add(wrapAnsiText(styleMuted(spec.summary), width, firstIndent = "    ", contIndent = "    "))
+  if spec.aliases.len > 0:
+    var aliasList: seq[string] = @[]
+    for a in spec.aliases:
+      aliasList.add("/" & a)
+    result.add(wrapAnsiText(styleHint("Aliases: ") & styleText(aliasList.join(", ")),
+      width, firstIndent = "    ", contIndent = "    "))
+  if spec.details.len > 0:
+    result.add("")
+    result.add("  " & styleHint("Usage"))
+    for detail in spec.details:
+      let splitAt = detail.find("  ")
+      if splitAt > 0:
+        let usagePart = detail[0 ..< splitAt].strip()
+        let descPart = detail[splitAt .. ^1].strip()
+        let keyW = visibleWidth(usagePart)
+        if width - 34 < 24 or keyW > 28:
+          result.add(wrapAnsiText(styleHelpKey(usagePart), width, firstIndent = "    ", contIndent = "    "))
+          result.add(wrapAnsiText(styleMuted(descPart), width, firstIndent = "      ", contIndent = "      "))
+        else:
+          let lead = "    " & styleHelpKey(usagePart) & " ".repeat(28 - keyW + 2)
+          result.add(wrapAnsiText(styleMuted(descPart), width, firstIndent = lead,
+            contIndent = " ".repeat(34)))
+      else:
+        result.add(wrapAnsiText(styleMuted(detail), width, firstIndent = "    ", contIndent = "    "))
+  result.add("")
+
+proc renderHelpOutput*(rt: AgentRuntime = nil, topic = "", cols = 80): seq[string] =
+  ## Render unified `/help` overview, group help, or command detail help from `BuiltinSlashSpecs`.
+  let q = topic.strip()
+  if q.len > 0:
+    let lower = q.toLowerAscii()
+    if lower in ["shortcuts", "input"]:
+      return renderHotkeyHelp(cols)
+    let cmdSpec = findBuiltinSlashSpec(lower)
+    if cmdSpec.isSome:
+      return renderCommandDetailHelp(cmdSpec.get, cols)
+    let grpOpt = findHelpGroup(lower)
+    if grpOpt.isSome:
+      let grp = grpOpt.get
+      var rows: seq[(string, string)] = @[]
+      var detailLines: seq[string] = @[]
+      for spec in BuiltinSlashSpecs:
+        if spec.group == grp:
+          rows.add((slashSpecKey(spec), spec.summary))
+          if spec.details.len > 0:
+            detailLines.add("/" & spec.name)
+      var footer: seq[string] = @[]
+      if detailLines.len > 0:
+        footer.add("Details: /help <command> for " & detailLines.join(", ") & ".")
+      return renderHelpSections($grp, @[($grp, rows)], cols, footer)
+    return @[
+      "  " & styleWarning("Unknown help topic '" & q & "'."),
+      "  " & styleMuted("Try /help <command> or /help <group> (sessions, coding, models, extensions, system, shortcuts)."),
+      ""
+    ]
+
+  var sections: seq[HelpSection] = @[]
+  for grp in HelpGroupOrder:
+    var rows: seq[(string, string)] = @[]
+    for spec in BuiltinSlashSpecs:
+      if spec.group == grp:
+        rows.add((slashSpecKey(spec), spec.summary))
+    if rows.len > 0:
+      sections.add(($grp, rows))
+
+  if not rt.isNil:
+    var extRows: seq[(string, string)] = @[]
+    if rt.cfg.settings.enableSkillCommands and rt.skills.len > 0:
+      extRows.add(("/skill:<name> [args]", $rt.skills.len & " loaded skill(s) (see /skills)"))
+    if rt.promptTemplates.len > 0:
+      extRows.add(("/<template> [args]", $rt.promptTemplates.len & " loaded prompt template(s) (see /prompts)"))
+    if extRows.len > 0:
+      sections.add(("Loaded Extensions", extRows))
+
+  sections.add(("Input & Shortcuts", inputShortcutRows))
+  renderHelpSections(
+    "Commands",
+    sections,
+    cols,
+    @[
+      "Details: /help <command> (e.g. /help agents, /help browser) or /help <group> (sessions, coding, models, extensions, system, shortcuts).",
+      "Shortcuts: /hotkeys shows all editor and navigation bindings."
+    ]
+  )
 
 when defined(macosx):
   type MachTaskBasicInfo {.importc: "struct mach_task_basic_info", header: "<mach/mach.h>".} = object
@@ -3292,9 +3690,9 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         vp.suspendDock()
         break
       of "/help", "/?":
-        vp.printAboveDock(renderHelpSections("Commands", helpSections, cols))
+        vp.printAboveDock(renderHelpOutput(rt, arg, cols))
       of "/hotkeys", "/keys":
-        vp.printAboveDock(renderHelpSections("Editor shortcuts", hotkeySections, cols))
+        vp.printAboveDock(renderHotkeyHelp(cols))
       of "/copy":
         handleCopyCommand(rt, arg, vp)
       of "/diff":

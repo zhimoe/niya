@@ -1687,3 +1687,106 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       vp.handleShellTaskKey(KeyEvent(kind: kkEnd))
       let backToTail = vp.renderShellTasks(80, 10).mapIt(stripAnsi(it)).join("\n")
       check "row-30" in backToTail
+
+  test "Unified /help and slash autocomplete stay in sync across commands, topics, and narrow widths":
+    let prevColors = colorsActive()
+    setColorsEnabled(true)
+    defer: setColorsEnabled(prevColors)
+
+    let tmp = getTempDir() / ("niya_help_test_" & $nowUnixMs())
+    let agentDir = tmp / "agent"
+    createDir(agentDir)
+    defer: removeDir(tmp)
+
+    let cfg = loadConfigBundle(tmp, agentDir, projectTrusted = false, loadContext = false)
+    let reg = newProviderRegistry(cfg)
+    let (model, _) = reg.resolveModel(cfg, "openai/gpt-4o", "", "")
+    let sess = newSessionManager(tmp, tmp / "sessions", persist = false)
+    defer: sess.close()
+    let rt = newAgentRuntime(cfg, reg, newToolRegistry(DefaultBuiltInTools), nil,
+      @[Skill(name: "demo-skill", description: "Demo skill", filePath: tmp / "SKILL.md", baseDir: tmp, source: "project")],
+      newSecurityPolicy(tmp, agentDir, smAuto), sess, model, tlOff,
+      promptTemplates = @[PromptTemplate(name: "demo-tpl", description: "Demo template", content: "hi", filePath: tmp / "demo.md", source: "project")])
+    defer: rt.close()
+
+    # 1. No duplicate built-in command names or aliases, and autocomplete matches BuiltinSlashSpecs.
+    var seenNames = initTable[string, bool]()
+    for spec in BuiltinSlashSpecs:
+      check not seenNames.hasKey(spec.name)
+      seenNames[spec.name] = true
+      for alias in spec.aliases:
+        check not seenNames.hasKey(alias)
+        seenNames[alias] = true
+
+    let defs = buildSlashCommandDefs(rt)
+    let builtinDefs = defs.filterIt(it.source == "builtin")
+    check builtinDefs.len == BuiltinSlashSpecs.len
+    for i, spec in BuiltinSlashSpecs:
+      check builtinDefs[i].name == spec.name
+      check builtinDefs[i].argumentHint == spec.argumentHint
+      check builtinDefs[i].description == spec.summary
+
+    # Typing `/` exposes every registered command (not truncated at 24).
+    let ed = newInputEditor(workspaceRoot = tmp, commands = defs)
+    discard ed.handleKeyEvent(KeyEvent(kind: kkChar, ch: '/', text: "/"))
+    check ed.acKind == ackSlash
+    check ed.acItems.len == defs.len
+    check ed.acItems.anyIt(it.display.startsWith("/quit"))
+    check ed.acItems.anyIt(it.display.startsWith("/trust"))
+    check ed.acItems.anyIt(it.display.startsWith("/skill:demo-skill"))
+
+    # 2. Default /help shows every built-in command, loaded extensions, and essential shortcuts.
+    let overviewLines = renderHelpOutput(rt, "", cols = 80)
+    let overviewText = overviewLines.mapIt(stripAnsi(it)).join("\n")
+    for spec in BuiltinSlashSpecs:
+      check ("/" & spec.name) in overviewText
+    check "Session" in overviewText
+    check "Coding & Tasks" in overviewText
+    check "Model & Mode" in overviewText
+    check "Tools & Extensions" in overviewText
+    check "View & System" in overviewText
+    check "Input & Shortcuts" in overviewText
+    check "Loaded Extensions" in overviewText
+    check "Tab · Shift+Tab" in overviewText
+    check "Enter · Alt+Enter" in overviewText
+    check "@<path>" in overviewText
+    check "!<cmd>" in overviewText
+
+    # 3. /help <command>, /help <alias>, /help <group>, and /help <unknown>.
+    let agentsHelp = renderHelpOutput(rt, "agents", cols = 80).mapIt(stripAnsi(it)).join("\n")
+    check "/agents merge|discard <id>" in agentsHelp
+    check "/agents steer <id> <text>" in agentsHelp
+
+    let browserHelp = renderHelpOutput(rt, "/browser", cols = 80).mapIt(stripAnsi(it)).join("\n")
+    check "/browser profile-dir" in browserHelp
+    check "/browser cdp" in browserHelp
+
+    let aliasHelp = renderHelpOutput(rt, "pty", cols = 80).mapIt(stripAnsi(it)).join("\n")
+    check "/shell" in aliasHelp
+    check "Aliases: /pty" in aliasHelp
+
+    let groupHelp = renderHelpOutput(rt, "coding", cols = 80).mapIt(stripAnsi(it)).join("\n")
+    check "Coding & Tasks" in groupHelp
+    check "/plan" in groupHelp
+    check "/browser" in groupHelp
+
+    let shortcutsHelp = renderHelpOutput(rt, "shortcuts", cols = 80).mapIt(stripAnsi(it)).join("\n")
+    check "Editor shortcuts" in shortcutsHelp
+    check "Ctrl+R" in shortcutsHelp
+
+    let unknownHelp = renderHelpOutput(rt, "nonexistent", cols = 80).mapIt(stripAnsi(it)).join("\n")
+    check "Unknown help topic" in unknownHelp
+
+    # 4. styleHelpKey dims angle-bracket placeholders and multi-word bracketed hints.
+    let styledBtw = styleHelpKey("/btw <question>")
+    check styleHint("<question>") in styledBtw
+    let styledTasks = styleHelpKey("/tasks [run <cmd>]")
+    check styleHint("<cmd>]") in styledTasks
+
+    # 5. Narrow terminal stays within width and still shows command names and descriptions.
+    let narrowLines = renderHelpOutput(rt, "", cols = 42)
+    for line in narrowLines:
+      check visibleWidth(line) <= 41
+    let narrowText = narrowLines.mapIt(stripAnsi(it)).join("\n")
+    check "/rewind" in narrowText
+    check "Rewind conversation branch" in narrowText
