@@ -1,7 +1,7 @@
 # Fixed-layout transcript viewport: in-app scrollback, pinned message headers, and full-screen composition for the alternate-buffer TUI.
 
 import std/[options, strutils]
-import ./[editor, terminal_io]
+import ./[editor, terminal_io, file_preview]
 
 const
   DefaultMaxTranscriptLines* = 20_000
@@ -36,6 +36,15 @@ type
     rows*, endLine*: int
     firstBodyRow*, pastBodyRow*: int
     lineOffset*: int  # Add to a body row to get its absolute transcript row.
+
+  ScreenLayout* = object
+    previewOpen*: bool
+    previewOverlay*: bool
+    leftCols*: int
+    separatorCol*: int
+    previewCol*: int
+    previewWidth*: int
+    previewRows*: int
 
   Transcript* = ref object
     ## Committed transcript rows plus the live (re-rendered) tail, grouped into message segments.
@@ -410,10 +419,9 @@ proc renderHistory*(t: Transcript, width, rows: int): seq[string] =
     inc idx
     inc row
 
-proc composeScreen*(t: Transcript, ed: InputEditor, status: EditorStatusInfo, cols, rows: int,
-                    caret: ptr EditorCaret = nil): seq[string] =
-  ## Build one full-screen frame: scrollable transcript on top, docked input box + status line pinned to the bottom rows.
-  ## The rightmost column is left free so painting a row can never trigger terminal auto-wrap.
+proc composeMainScreen(t: Transcript, ed: InputEditor, status: EditorStatusInfo, cols, rows: int,
+                       caret: ptr EditorCaret = nil): seq[string] =
+  ## Build the ordinary full-width transcript + docked input frame.
   let width = max(1, cols - 1)
   var dockLines = renderEditorFrame(ed, status, width, max(2, rows - 2), caret)
   if dockLines.len > rows - 2:
@@ -428,6 +436,60 @@ proc composeScreen*(t: Transcript, ed: InputEditor, status: EditorStatusInfo, co
     result.setLen(rows)
   elif result.len < rows:
     result.add(newSeq[string](rows - result.len))
+
+proc composeScreen*(t: Transcript, ed: InputEditor, status: EditorStatusInfo, cols, rows: int,
+                    caret: ptr EditorCaret = nil): seq[string] =
+  ## Build one full-screen frame: scrollable transcript on top, docked input box + status line pinned to the bottom rows.
+  ## The rightmost column is left free so painting a row can never trigger terminal auto-wrap.
+  composeMainScreen(t, ed, status, cols, rows, caret)
+
+proc composeScreenWithPreview*(t: Transcript, ed: InputEditor, status: EditorStatusInfo,
+                               cols, rows: int, preview: FilePreviewState,
+                               caret: ptr EditorCaret = nil): tuple[frame: seq[string], layout: ScreenLayout] =
+  ## Compose the full frame with a read-only file preview pane when one is open.
+  ## Wide terminals split the screen; narrow terminals show the preview above the dock.
+  let usable = max(1, cols - 1)
+  let previewActive = not preview.isNil and preview.open
+  if not previewActive:
+    result.frame = composeMainScreen(t, ed, status, cols, rows, caret)
+    result.layout = ScreenLayout(previewOpen: false, previewOverlay: false,
+      leftCols: usable, separatorCol: -1, previewCol: 0, previewWidth: 0, previewRows: 0)
+    return
+  if usable >= MinSplitPreviewCols:
+    let rightCols = clamp(usable div 2, 36, 84)
+    let leftCols = usable - rightCols - 1
+    let leftFrame = composeMainScreen(t, ed, status, leftCols + 1, rows, caret)
+    let previewLines = renderPreviewPane(preview, rightCols, rows)
+    let separator = styleBorder("│")
+    for row in 0 ..< rows:
+      let left = if row < leftFrame.len: leftFrame[row] else: ""
+      let right = if row < previewLines.len: previewLines[row] else: ""
+      let leftPadded = padRightVisible(fitScreenRow(left, leftCols), leftCols)
+      let rightPadded = padRightVisible(fitScreenRow(right, rightCols), rightCols)
+      result.frame.add(fitScreenRow(leftPadded & separator & rightPadded, usable))
+    result.layout = ScreenLayout(previewOpen: true, previewOverlay: false,
+      leftCols: leftCols, separatorCol: leftCols, previewCol: leftCols + 1,
+      previewWidth: rightCols, previewRows: rows)
+    return
+  var dockLines = renderEditorFrame(ed, status, usable, max(2, rows - 2), caret)
+  if dockLines.len > rows - 2:
+    dockLines.setLen(max(1, rows - 2))
+  let historyRows = max(0, rows - dockLines.len)
+  if not caret.isNil:
+    caret[].row = clamp(caret[].row + historyRows, 0, max(0, rows - 1))
+  let previewLines = renderPreviewPane(preview, usable, historyRows)
+  for row in 0 ..< historyRows:
+    let line = if row < previewLines.len: previewLines[row] else: ""
+    result.frame.add(fitScreenRow(line, usable))
+  for line in dockLines:
+    result.frame.add(fitScreenRow(line, usable))
+  while result.frame.len < rows:
+    result.frame.add("")
+  if result.frame.len > rows:
+    result.frame.setLen(rows)
+  result.layout = ScreenLayout(previewOpen: true, previewOverlay: true,
+    leftCols: usable, separatorCol: -1, previewCol: 0,
+    previewWidth: usable, previewRows: historyRows)
 
 proc historyView*(t: Transcript): HistoryView =
   let past = t.totalLines() - t.scrollUp

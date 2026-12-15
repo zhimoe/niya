@@ -14,6 +14,7 @@ Niya 是基于 Nim（`>= 2.4.0`，`--mm:yrc`、`--threads:on`、`-d:ssl`）开�
 - 按改动面运行 Python 端到端 / PTY 回归（需先构建可执行文件）：
   - TUI 滚动、鼠标与拖选（macOS/Linux）：`python3 tests/check_tui_scroll.py "$PWD/niya"`
   - TUI 文件回退（macOS/Linux）：`python3 tests/check_tui_rewind.py "$PWD/niya"`
+  - TUI 文件链接与预览面板（macOS/Linux）：`python3 tests/check_tui_preview.py "$PWD/niya"`
   - 子 Agent 批量 / steer / 提问（macOS/Linux）：`python3 tests/check_subagent_advanced.py "$PWD/niya"`
   - Goal Mode 与 Hooks（macOS/Linux）：`python3 tests/check_goal_hooks.py "$PWD/niya"`
   - ACP / HTTP 适配器（全平台）：`python3 tests/check_acp.py "$PWD/niya"`、`python3 tests/check_http.py "$PWD/niya"`

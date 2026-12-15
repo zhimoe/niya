@@ -757,6 +757,32 @@ proc fitScreenRow*(line: string, width: int): string =
     row.add("\x1b]8;;\x07")
   truncateVisible(row, width, ellipsis = "")
 
+proc hyperlinkAtColumn*(line: string, col: int): Option[string] =
+  ## Return the OSC 8 URL covering terminal column col in a rendered row, if any.
+  if col < 0:
+    return none(string)
+  var activeUrl = ""
+  var cell = 0
+  var i = 0
+  while i < line.len:
+    if line[i] == '\x1b':
+      let nextI = skipAnsiSeq(line, i)
+      let sequence = line[i ..< nextI]
+      if sequence.startsWith("\x1b]8;"):
+        let ending = if sequence.endsWith("\x07"): 1 elif sequence.endsWith("\x1b\\"): 2 else: 0
+        if ending > 0:
+          let payload = sequence[4 ..< sequence.len - ending]
+          let sep = payload.find(';')
+          if sep >= 0 and not payload.hasTerminalControl():
+            activeUrl = payload[sep + 1 .. ^1]
+      i = nextI
+      continue
+    let cluster = nextDisplayClusterSpan(line, i)
+    if cluster.width > 0 and activeUrl.len > 0 and col >= cell and col < cell + cluster.width:
+      return some(activeUrl)
+    cell += cluster.width
+  none(string)
+
 proc sgrResetsBackground*(params: string): bool =
   ## Return true when an SGR parameter list resets the active background color
   ## (bare/0 reset or 49 default background), skipping extended color payloads
@@ -1147,12 +1173,12 @@ proc decodeCsiSequence(paramsStr: string, finalCh: char): KeyEvent =
       if parts.len == 3:
         try:
           let button = parseInt(parts[0]) and not MouseModifierBits
-          if finalCh == 'M':
-            if button == 64: return KeyEvent(kind: kkScrollUp)
-            if button == 65: return KeyEvent(kind: kkScrollDown)
-          if button == 0 or (button == 32 and finalCh == 'M'):
-            let (col, row) = (parseInt(parts[1]), parseInt(parts[2]))
-            if col > 0 and row > 0:
+          let (col, row) = (parseInt(parts[1]), parseInt(parts[2]))
+          if col > 0 and row > 0:
+            if finalCh == 'M':
+              if button == 64: return KeyEvent(kind: kkScrollUp, mouse: (row - 1, col - 1))
+              if button == 65: return KeyEvent(kind: kkScrollDown, mouse: (row - 1, col - 1))
+            if button == 0 or (button == 32 and finalCh == 'M'):
               let kind = if finalCh == 'm': kkMouseRelease
                 elif button == 32: kkMouseDrag else: kkMousePress
               return KeyEvent(kind: kind, mouse: (row - 1, col - 1))

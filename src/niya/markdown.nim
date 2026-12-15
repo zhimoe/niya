@@ -1,7 +1,7 @@
 # Terminal Markdown parser, CJK-aligned GFM table layout, multi-language syntax highlighter, and scrollback-safe live streaming renderer.
 
-import std/[sets, strutils, unicode]
-import ./terminal_io
+import std/[options, sets, strutils, unicode]
+import ./[terminal_io, file_preview]
 
 type
   TableAlign = enum
@@ -16,6 +16,7 @@ type
     committedBlockWidth: int
     ephemeralLineCount: int    # Erasable tail lines currently on screen
     maxWidth*: int
+    cwd*: string
     fenceCacheStart: int
     fenceCacheWidth: int
     fenceCacheLang: string
@@ -258,7 +259,7 @@ proc findClosingDelim(s: string, delim: string, startPos: int): int =
     inc p
   -1
 
-proc renderInlineMarkdown*(text: string): string =
+proc renderInlineMarkdown*(text: string, cwd = ""): string =
   ## Convert inline Markdown spans into ANSI/OSC8 styled text while preserving escaped characters and code spans.
   if text.len == 0:
     return ""
@@ -285,7 +286,12 @@ proc renderInlineMarkdown*(text: string): string =
         var codeContent = text[i + ticks ..< closeIdx]
         if codeContent.len >= 2 and codeContent.startsWith(" ") and codeContent.endsWith(" ") and codeContent.strip().len > 0:
           codeContent = codeContent[1 ..< codeContent.high]
-        result.add(styleInlineCode(codeContent))
+        let fileRef = parseFileReference(codeContent, cwd)
+        if fileRef.isSome:
+          let target = fileRef.get
+          result.add(styleFileLink(fileUrlFor(target), codeContent))
+        else:
+          result.add(styleInlineCode(codeContent))
         i = closeIdx + ticks
         continue
       else:
@@ -324,8 +330,11 @@ proc renderInlineMarkdown*(text: string): string =
           let rawUrl = text[closeBracket + 2 ..< p].strip()
           let spaceInUrl = rawUrl.find(' ')
           let cleanUrl = if spaceInUrl > 0: rawUrl[0 ..< spaceInUrl] else: rawUrl
-          let styledLabel = renderInlineMarkdown(rawLabel)
-          if colorsActive():
+          let styledLabel = renderInlineMarkdown(rawLabel, cwd)
+          if cleanUrl.startsWith("file://") and parseFileUrl(cleanUrl).isSome:
+            let label = if rawLabel.len > 0: styledLabel else: cleanUrl
+            result.add(styleFileLink(cleanUrl, label))
+          elif colorsActive():
             result.add(styleHyperlink(cleanUrl, styledLabel))
           else:
             if rawLabel == cleanUrl or cleanUrl.len == 0:
@@ -340,7 +349,10 @@ proc renderInlineMarkdown*(text: string): string =
       let closeAngle = text.find('>', i + 1)
       if closeAngle > i + 4 and ' ' notin text[i + 1 ..< closeAngle]:
         let url = text[i + 1 ..< closeAngle]
-        result.add(styleHyperlink(url, url))
+        if url.startsWith("file://"):
+          result.add(styleFileLink(url, url))
+        else:
+          result.add(styleHyperlink(url, url))
         i = closeAngle + 1
         continue
 
@@ -371,7 +383,7 @@ proc renderInlineMarkdown*(text: string): string =
     if text.continuesWith("***", i):
       let closeIdx = findClosingDelim(text, "***", i + 3)
       if closeIdx > i + 3:
-        result.add(styleBold(styleItalic(renderInlineMarkdown(text[i + 3 ..< closeIdx]))))
+        result.add(styleBold(styleItalic(renderInlineMarkdown(text[i + 3 ..< closeIdx], cwd))))
         i = closeIdx + 3
         continue
 
@@ -379,14 +391,14 @@ proc renderInlineMarkdown*(text: string): string =
     if text.continuesWith("**", i):
       let closeIdx = findClosingDelim(text, "**", i + 2)
       if closeIdx > i + 2:
-        result.add(styleBold(renderInlineMarkdown(text[i + 2 ..< closeIdx])))
+        result.add(styleBold(renderInlineMarkdown(text[i + 2 ..< closeIdx], cwd)))
         i = closeIdx + 2
         continue
 
     if text.continuesWith("__", i) and (i == 0 or text[i - 1] notin {'A'..'Z', 'a'..'z', '0'..'9'}):
       let closeIdx = findClosingDelim(text, "__", i + 2)
       if closeIdx > i + 2 and (closeIdx + 2 >= text.len or text[closeIdx + 2] notin {'A'..'Z', 'a'..'z', '0'..'9'}):
-        result.add(styleBold(renderInlineMarkdown(text[i + 2 ..< closeIdx])))
+        result.add(styleBold(renderInlineMarkdown(text[i + 2 ..< closeIdx], cwd)))
         i = closeIdx + 2
         continue
 
@@ -394,7 +406,7 @@ proc renderInlineMarkdown*(text: string): string =
     if text.continuesWith("~~", i) and i + 2 < text.len and text[i + 2] notin {' ', '~'}:
       let closeIdx = findClosingDelim(text, "~~", i + 2)
       if closeIdx > i + 2 and text[closeIdx - 1] != ' ':
-        result.add(styleStrike(renderInlineMarkdown(text[i + 2 ..< closeIdx])))
+        result.add(styleStrike(renderInlineMarkdown(text[i + 2 ..< closeIdx], cwd)))
         i = closeIdx + 2
         continue
 
@@ -402,7 +414,7 @@ proc renderInlineMarkdown*(text: string): string =
     if ch == '*' and i + 1 < text.len and text[i + 1] notin {' ', '*'}:
       let closeIdx = findClosingDelim(text, "*", i + 1)
       if closeIdx > i + 1 and text[closeIdx - 1] != ' ':
-        result.add(styleItalic(renderInlineMarkdown(text[i + 1 ..< closeIdx])))
+        result.add(styleItalic(renderInlineMarkdown(text[i + 1 ..< closeIdx], cwd)))
         i = closeIdx + 1
         continue
 
@@ -419,7 +431,7 @@ proc renderInlineMarkdown*(text: string): string =
           break
         searchFrom = cand + 1
       if matchedClose > i + 1:
-        result.add(styleItalic(renderInlineMarkdown(text[i + 1 ..< matchedClose])))
+        result.add(styleItalic(renderInlineMarkdown(text[i + 1 ..< matchedClose], cwd)))
         i = matchedClose + 1
         continue
 
@@ -563,7 +575,7 @@ proc alignCellVisible(s: string, width: int, align: TableAlign): string =
     let leftPad = pad div 2
     spaces(leftPad) & s & spaces(pad - leftPad)
 
-proc renderGfmTable(headerCells: seq[string], alignments: seq[TableAlign], bodyRows: seq[seq[string]], maxWidth: int): seq[string] =
+proc renderGfmTable(headerCells: seq[string], alignments: seq[TableAlign], bodyRows: seq[seq[string]], maxWidth: int, cwd = ""): seq[string] =
   let colCount = max(1, max(headerCells.len, alignments.len))
   var colAlign = newSeq[TableAlign](colCount)
   for c in 0 ..< colCount:
@@ -573,7 +585,7 @@ proc renderGfmTable(headerCells: seq[string], alignments: seq[TableAlign], bodyR
   var colWidths = newSeq[int](colCount)
   for c in 0 ..< colCount:
     let raw = if c < headerCells.len: headerCells[c] else: ""
-    styledHeader[c] = styleBold(renderInlineMarkdown(raw))
+    styledHeader[c] = styleBold(renderInlineMarkdown(raw, cwd))
     colWidths[c] = max(3, visibleWidth(styledHeader[c]))
 
   var styledBody: seq[seq[string]] = @[]
@@ -581,7 +593,7 @@ proc renderGfmTable(headerCells: seq[string], alignments: seq[TableAlign], bodyR
     var srow = newSeq[string](colCount)
     for c in 0 ..< colCount:
       let raw = if c < row.len: row[c] else: ""
-      srow[c] = renderInlineMarkdown(raw)
+      srow[c] = renderInlineMarkdown(raw, cwd)
       colWidths[c] = max(colWidths[c], visibleWidth(srow[c]))
     styledBody.add(srow)
 
@@ -735,7 +747,7 @@ proc parseListItemLine(line: string): tuple[matched: bool, indentCols: int, mark
 
   (false, 0, "", "")
 
-proc renderMarkdown*(markdown: string, maxWidth = 88): seq[string] =
+proc renderMarkdown*(markdown: string, maxWidth = 88, cwd = ""): seq[string] =
   ## Parse and render Markdown into width-wrapped ANSI terminal lines.
   let width = clamp(maxWidth, 24, 300)
   let cleaned = stripMarkdownHtmlComments(markdown.replace("\r\n", "\n").replace('\r', '\n'))
@@ -790,7 +802,7 @@ proc renderMarkdown*(markdown: string, maxWidth = 88): seq[string] =
     let (hLevel, hText) = parseHeadingLine(line)
     if hLevel > 0:
       emitBlankSeparator()
-      let inlineStyled = renderInlineMarkdown(hText)
+      let inlineStyled = renderInlineMarkdown(hText, cwd)
       case hLevel
       of 1:
         for wl in wrapAnsiText(styleBold(styleCyan(inlineStyled)), width):
@@ -831,7 +843,7 @@ proc renderMarkdown*(markdown: string, maxWidth = 88): seq[string] =
           break
         bodyRows.add(splitTableCells(lines[i]))
         inc i
-      for tline in renderGfmTable(hdrCells, tableAligns, bodyRows, width):
+      for tline in renderGfmTable(hdrCells, tableAligns, bodyRows, width, cwd):
         result.add(tline)
       prevBlank = false
       continue
@@ -873,7 +885,7 @@ proc renderMarkdown*(markdown: string, maxWidth = 88): seq[string] =
         if qline.strip().len == 0:
           result.add(bar)
         else:
-          let styled = styleItalic(renderInlineMarkdown(qline))
+          let styled = styleItalic(renderInlineMarkdown(qline, cwd))
           for wl in wrapAnsiText(styled, width, firstIndent = bar, contIndent = bar):
             result.add(wl)
       prevBlank = false
@@ -902,7 +914,7 @@ proc renderMarkdown*(markdown: string, maxWidth = 88): seq[string] =
         let pad = spaces(min(12, item.indentCols))
         let firstPfx = pad & item.markerStyled
         let contPfx = spaces(visibleWidth(firstPfx))
-        let inlineItem = renderInlineMarkdown(bodyParts.join(" "))
+        let inlineItem = renderInlineMarkdown(bodyParts.join(" "), cwd)
         for wl in wrapAnsiText(inlineItem, width, firstIndent = firstPfx, contIndent = contPfx):
           result.add(wl)
       prevBlank = false
@@ -923,7 +935,7 @@ proc renderMarkdown*(markdown: string, maxWidth = 88): seq[string] =
       inc i
 
     if paraParts.len > 0:
-      let joined = renderInlineMarkdown(paraParts.join(" "))
+      let joined = renderInlineMarkdown(paraParts.join(" "), cwd)
       for wl in wrapAnsiText(joined, width):
         result.add(wl)
       prevBlank = false
@@ -931,9 +943,9 @@ proc renderMarkdown*(markdown: string, maxWidth = 88): seq[string] =
   while result.len > 0 and result[^1].len == 0:
     result.setLen(result.len - 1)
 
-proc renderMarkdownText*(markdown: string, maxWidth = 88): string =
+proc renderMarkdownText*(markdown: string, maxWidth = 88, cwd = ""): string =
   ## Convenience helper returning rendered Markdown lines joined with `\n`.
-  renderMarkdown(markdown, maxWidth).join("\n")
+  renderMarkdown(markdown, maxWidth, cwd).join("\n")
 
 # Scrollback-Safe Live Streaming Markdown Renderer
 
@@ -946,11 +958,12 @@ proc resetFenceCache(smr: StreamMarkdownRenderer) =
   smr.fenceCacheScanned = 0
   smr.fenceCacheLines.setLen(0)
 
-proc newStreamMarkdownRenderer*(maxWidth = 0): StreamMarkdownRenderer =
+proc newStreamMarkdownRenderer*(maxWidth = 0, cwd = ""): StreamMarkdownRenderer =
   ## Create a streaming Markdown renderer that commits finished blocks and redraws the active tail.
   let (cols, _) = terminalSize()
   StreamMarkdownRenderer(
     maxWidth: (if maxWidth > 0: maxWidth else: max(32, cols - 2)),
+    cwd: cwd,
     fenceCacheStart: -1
   )
 
@@ -1068,7 +1081,7 @@ proc stepStreamMarkdown*(
   if nextBoundary > smr.committedSourceLen:
     let newlyCompleted = smr.rawBuffer[smr.committedSourceLen ..< nextBoundary]
     let width = if smr.committedBlockWidth > 0: smr.committedBlockWidth else: smr.maxWidth
-    let fullBlockLines = renderMarkdown(newlyCompleted, width)
+    let fullBlockLines = renderMarkdown(newlyCompleted, width, smr.cwd)
     let startLine = min(smr.committedExtraLines, fullBlockLines.len)
     for idx in startLine ..< fullBlockLines.len:
       result.committedLines.add(fullBlockLines[idx])
@@ -1109,7 +1122,7 @@ proc stepStreamMarkdown*(
         smr.fenceCacheLines = @["  " & styleBorder("───" & badge & "─".repeat(topRuleLen))]
       smr.emitCachedCodeFence(width, maxErasableLines, result.committedLines, result.activeTailLines)
     else:
-      let tailLines = renderMarkdown(tailSource, width)
+      let tailLines = renderMarkdown(tailSource, width, smr.cwd)
       var firstTailLine = smr.committedExtraLines
       if maxErasableLines > 0:
         let cap = max(4, maxErasableLines)
@@ -1125,7 +1138,7 @@ proc flushStreamMarkdown*(smr: StreamMarkdownRenderer): seq[string] =
     let tailSource = smr.rawBuffer[smr.committedSourceLen .. ^1]
     if tailSource.strip().len > 0:
       let width = if smr.committedBlockWidth > 0: smr.committedBlockWidth else: smr.maxWidth
-      let tailLines = renderMarkdown(tailSource, width)
+      let tailLines = renderMarkdown(tailSource, width, smr.cwd)
       for idx in smr.committedExtraLines ..< tailLines.len:
         result.add(tailLines[idx])
   smr.rawBuffer = ""

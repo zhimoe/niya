@@ -26,6 +26,14 @@
 - 修改鼠标解码、事件合并或滚动边界时，保留混合滚轮方向的 PTY 回归。让报告分别跨过 12 ms 合并窗口，当前测试对每条报告观察 150 ms。空闲触底时，逐条断言额外向下、横向和释放报告产生零字节 PTY 输出。另须验证带修饰键的纵向报告仍能滚动，紧随滚轮的普通按键仍能输入。只比较最后一帧会漏掉中间跳动。 [PTY 滚动回归](../../tests/check_tui_scroll.py)
 - 开启鼠标上报后，Herdr 会把左键拖动交给 Niya。接收鼠标按住时的移动上报，按已提交帧的显示列取文本，丢弃 ANSI 和输入光标标记。修改时同时验证历史区、中文草稿的复制和滚轮滚动。 [PTY 拖选回归](../../tests/check_tui_scroll.py) · [Herdr 0.9.5 鼠标路由](https://github.com/herdrdev/herdr/blob/v0.9.5/src/client/shell/mouse.rs)
 
+### 文件链接与预览面板
+
+- Markdown 行内代码中的文件引用（如 `src/niya/tui.nim:833`，行号/列号可选）由 `file_preview.nim` 解析并渲染为 OSC 8 `file://...` 链接；即使关闭颜色也保留 OSC 8 目标，因为全屏点击命中依赖它，不能只依赖终端的外部链接打开。普通标识符、URL 和不存在的无扩展名路径不自动链接。
+- 全屏下用 `hyperlinkAtColumn` 从已绘制行按显示列查找链接。`handleDockKey` 在鼠标按下/释放同一格且没有拖动时打开预览；按住拖选复制仍走原逻辑，选择列在分栏时限制在左侧主区域。
+- 宽终端（可用列不少于 `MinSplitPreviewCols`）采用左侧主界面 + 右侧只读预览分栏；窄终端把预览覆盖在历史区，输入 dock 继续保留。预览显示行号和目标行的 `▎` 标记；文件内容载入时剥离 ANSI/控制字符，二进制、目录和缺失文件显示错误，大文件按字节/行数截断。
+- `Esc` 或点击头行 `← back` 关闭预览；指针位于预览区时滚轮和 `PageUp/PageDown/Home/End` 滚动预览，否则仍滚动 transcript。预览打开期间禁用历史区 `DECSTBM` 行块复用，避免连带滚动右侧面板。预览打开、关闭、终端尺寸变化和会话重建都必须重新计算布局与滚动边界。
+- 文件链接行的 SGR 与 OSC 8 仍须逐行闭合，`fitScreenRow`、裁剪和换行保持链接目标可命中。PTY 回归为 `tests/check_tui_preview.py`，单元测试在 `tests/test_tui_markdown_rpc.nim`。
+
 ## 行宽、Unicode 和 ANSI
 
 - 按终端可见列数布局，用 `visibleWidth`、`truncateVisible`、`wrapAnsiText` 处理样式文本。字符串的字节长度适合切片和字节限额，显示宽度还取决于宽字符、组合字符和 emoji。修改宽度或裁剪逻辑时，验证中日韩字符、组合重音、带变体选择符的 emoji 与 ZWJ 序列。单个 Unicode 属性给出的宽度需要按实际终端验证。 [Unicode UAX #11](https://unicode.org/reports/tr11/) · [Unicode UAX #29](https://unicode.org/reports/tr29/)

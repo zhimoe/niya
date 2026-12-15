@@ -4,7 +4,7 @@ import std/[algorithm, atomics, base64, json, monotimes, options, os, osproc, se
 when not defined(windows):
   from std/posix import STDOUT_FILENO, SIGTERM, SIGHUP, write, exitnow, signal
 from std/unicode import toLower
-import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, event_json, terminal_io, keybindings, editor, markdown, viewport, utf8, release_info, herdr, program_status, workspace_diff, subagents, subagent_profiles, rewind, taint, goal, plan_state, session_ops, turn_runner, jsonschema, shell_tasks, browser]
+import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, event_json, terminal_io, keybindings, editor, markdown, viewport, file_preview, utf8, release_info, herdr, program_status, workspace_diff, subagents, subagent_profiles, rewind, taint, goal, plan_state, session_ops, turn_runner, jsonschema, shell_tasks, browser]
 
 type
   DraftImage = object
@@ -39,6 +39,9 @@ type
     drawnCaret: EditorCaret
     drawnSize: tuple[cols: int, rows: int]
     drawnHistory: HistoryView
+    preview*: FilePreviewState
+    drawnLayout: ScreenLayout
+    mousePressPoint: ScreenPoint
     selectingHistory, dragging: bool
     dragPoint: ScreenPoint
     nextDragScroll: MonoTime
@@ -255,6 +258,7 @@ proc newDockViewport*(rt: AgentRuntime, ed: InputEditor, noAltScreen = false): D
     ed: ed,
     transcript: newTranscript(),
     attachmentIndex: -1,
+    preview: newFilePreviewState(),
     followUpKeys: loadFollowUpKeys(rt.cfg.agentDir),
     gitBranch: detectGitBranch(rt.cfg.cwd),
     fullScreen: not noAltScreen and supportsFullScreen()
@@ -262,6 +266,12 @@ proc newDockViewport*(rt: AgentRuntime, ed: InputEditor, noAltScreen = false): D
 
 proc isDockedActive(vp: DockViewport): bool =
   not vp.isNil and vp.fullScreen and not vp.suspended
+
+proc previewOpen(vp: DockViewport): bool =
+  not vp.isNil and not vp.preview.isNil and vp.preview.open
+
+proc viewportCwd(vp: DockViewport): string =
+  if not vp.isNil and not vp.rt.isNil: vp.rt.cfg.cwd else: ""
 
 proc setWorkingStatus(vp: DockViewport, phase = "", detail = "") =
   vp.workingPhase = phase
@@ -608,11 +618,14 @@ proc paintScreen(vp: DockViewport) =
   let rt = vp.rt
   let tick = vp.workingTick()
   var frame: seq[string]
+  var layout: ScreenLayout
   var caret: EditorCaret
   var history: HistoryView
   if vp.shellTasksOpen:
     caret = (max(0, rows - 1), 0)
     frame = vp.renderShellTasks(max(1, cols - 1), rows)
+    layout = ScreenLayout(previewOpen: false, previewOverlay: false,
+      leftCols: max(1, cols - 1), separatorCol: -1, previewCol: 0, previewWidth: 0, previewRows: 0)
     vp.drawnShellTaskCount = rt.shellTasks.runningCount()
     vp.nextShellTaskPaint = getMonoTime() + initDuration(milliseconds = 150)
   else:
@@ -623,7 +636,9 @@ proc paintScreen(vp: DockViewport) =
     vp.drawnShellTaskCount = status.runningShellTasks
     status.attachmentRows = vp.draftAttachmentRows(min(cols - 1, 300), min(7, rows div 3))
     status.queuedMessages.add(vp.queuedShellCommands)
-    frame = vp.transcript.composeScreen(vp.ed, status, cols, rows, addr caret)
+    let composed = vp.transcript.composeScreenWithPreview(vp.ed, status, cols, rows, vp.preview, addr caret)
+    frame = composed.frame
+    layout = composed.layout
     history = vp.transcript.historyView()
   if vp.mouseSelection.isSome:
     if vp.selectingHistory:
@@ -636,8 +651,9 @@ proc paintScreen(vp: DockViewport) =
           history.firstBodyRow, history.pastBodyRow)
     else:
       frame.highlightSelection(vp.mouseSelection.get)
-  let scrollRows = if history.rows == vp.drawnHistory.rows:
-    history.endLine - vp.drawnHistory.endLine else: 0
+  let scrollRows = if layout.previewOpen: 0
+    elif history.rows == vp.drawnHistory.rows: history.endLine - vp.drawnHistory.endLine
+    else: 0
   var output = ""
   if full and vp.drawnSize.cols > 0:
     output.add("\x1b[2J")
@@ -654,6 +670,7 @@ proc paintScreen(vp: DockViewport) =
   vp.drawnFrame = frame
   vp.drawnSize = (cols, rows)
   vp.drawnHistory = history
+  vp.drawnLayout = layout
   vp.drawnWorkingTick = tick
 
 proc flushPaint(vp: DockViewport, immediate = false) =
@@ -715,6 +732,22 @@ proc applyScrollKey*(vp: DockViewport, ev: KeyEvent): bool =
   ## Handle transcript scrolling keys; returns true when the key was consumed.
   if vp.isNil or not vp.fullScreen or vp.suspended:
     return false
+  if vp.previewOpen():
+    case ev.kind
+    of kkPageUp:
+      discard vp.preview.scrollPreview(-max(1, vp.preview.visibleRows - 1))
+      return true
+    of kkPageDown:
+      discard vp.preview.scrollPreview(max(1, vp.preview.visibleRows - 1))
+      return true
+    of kkHome:
+      discard vp.preview.scrollPreviewToTop()
+      return true
+    of kkEnd:
+      discard vp.preview.scrollPreviewToBottom()
+      return true
+    else:
+      discard
   case ev.kind
   of kkPageUp, kkPageDown:
     let page = max(1, terminalSize().rows - 8)
@@ -804,6 +837,10 @@ proc handleDockKey(vp: DockViewport, ev: KeyEvent,
         return none(EditorOutcome)
       else:
         discard
+    if ev.kind == kkEscape and vp.previewOpen():
+      vp.preview.closePreview()
+      vp.mouseSelection = none(ScreenSelection)
+      return none(EditorOutcome)
     if shellPrefixLen(vp.ed.currentText()) == 0:
       let pathKeys = vp.collectDroppedPathKeys(ev)
       if ev.kind == kkPaste or pathKeys.len > 1:
@@ -832,13 +869,30 @@ proc handleDockKey(vp: DockViewport, ev: KeyEvent,
         return none(EditorOutcome)
   if ev.kind in {kkMousePress, kkMouseDrag, kkMouseRelease, kkMouseOther}:
     if vp.isDockedActive() and vp.drawnFrame.len > 0:
-      let point: ScreenPoint = (clamp(ev.mouse.row, 0, vp.drawnFrame.high),
-                                clamp(ev.mouse.col, 0, vp.drawnSize.cols - 1))
+      let pointRaw: ScreenPoint = (clamp(ev.mouse.row, 0, vp.drawnFrame.high),
+                                   clamp(ev.mouse.col, 0, vp.drawnSize.cols - 1))
+      let layout = vp.drawnLayout
+      let inPreviewPane = layout.previewOpen and (
+        if layout.previewOverlay: pointRaw.row < layout.previewRows
+        else: pointRaw.col >= layout.previewCol)
+      if inPreviewPane:
+        if ev.kind == kkMousePress and pointRaw.row == 0:
+          vp.preview.closePreview()
+          vp.mouseSelection = none(ScreenSelection)
+          vp.dragging = false
+          vp.paintPending = true
+          return none(EditorOutcome)
+        if vp.mouseSelection.isNone:
+          return none(EditorOutcome)
+      let maxCol = max(0, layout.leftCols - 1)
+      let point: ScreenPoint = (pointRaw.row, min(pointRaw.col, maxCol))
       case ev.kind
       of kkMousePress:
         let view = vp.drawnHistory
-        vp.selectingHistory = point.row in view.firstBodyRow ..< view.pastBodyRow
+        vp.selectingHistory = not layout.previewOverlay and
+          point.row in view.firstBodyRow ..< view.pastBodyRow and pointRaw.col < layout.leftCols
         vp.dragging = false
+        vp.mousePressPoint = pointRaw
         let anchor = if vp.selectingHistory: view.historyPoint(point) else: point
         vp.mouseSelection = some(ScreenSelection(anchor: anchor, head: anchor))
       of kkMouseDrag, kkMouseRelease:
@@ -851,15 +905,39 @@ proc handleDockKey(vp: DockViewport, ev: KeyEvent,
             vp.dragging = true
             vp.mouseSelection = some(selection)
           else:
+            let clickCandidate = not vp.dragging and moved == false and
+              selection.anchor == selection.head and pointRaw == vp.mousePressPoint
             vp.mouseSelection = none(ScreenSelection)
-            if moved or selection.anchor != selection.head:
+            vp.dragging = false
+            if clickCandidate:
+              if vp.selectingHistory and pointRaw.row < vp.drawnFrame.len:
+                let urlOpt = hyperlinkAtColumn(vp.drawnFrame[pointRaw.row], pointRaw.col)
+                if urlOpt.isSome and urlOpt.get.startsWith("file://"):
+                  let cwd = viewportCwd(vp)
+                  if vp.preview.openPreviewUrl(urlOpt.get, cwd):
+                    vp.paintPending = true
+                    return none(EditorOutcome)
+            elif moved or selection.anchor != selection.head:
               let text = if vp.selectingHistory:
-                vp.transcript.selectedHistoryText(selection, vp.drawnSize.cols - 1, vp.drawnHistory, vp.drawnFrame)
+                vp.transcript.selectedHistoryText(selection, max(1, layout.leftCols),
+                  vp.drawnHistory, vp.drawnFrame)
               else:
                 vp.drawnFrame.selectedText(selection, vp.drawnCaret)
               discard copyToClipboard(text)
       else: discard
     return none(EditorOutcome)
+  if vp.isDockedActive() and vp.previewOpen() and ev.kind in {kkScrollUp, kkScrollDown} and
+      vp.drawnFrame.len > 0 and vp.drawnLayout.previewOpen:
+    let point: ScreenPoint = (clamp(ev.mouse.row, 0, vp.drawnFrame.high),
+                              clamp(ev.mouse.col, 0, vp.drawnSize.cols - 1))
+    let inPreview = if vp.drawnLayout.previewOverlay:
+      point.row < vp.drawnLayout.previewRows
+    else:
+      point.col >= vp.drawnLayout.previewCol
+    if inPreview:
+      let delta = if ev.kind == kkScrollUp: -3 else: 3
+      discard vp.preview.scrollPreview(delta)
+      return none(EditorOutcome)
   if vp.applyScrollKey(ev):
     vp.mouseSelection = none(ScreenSelection)
     if ev.kind in {kkScrollUp, kkScrollDown}:
@@ -1244,6 +1322,8 @@ proc addToolActivity(t: Transcript, group: var ToolActivityGroup, id, entryId: s
 
 proc restoreTranscript*(vp: DockViewport, banner: openArray[string] = []) =
   let (cols, _) = terminalSize()
+  if not vp.preview.isNil:
+    vp.preview.closePreview()
   vp.transcript = newTranscript()
   vp.activeTailLines.setLen(0)
   vp.clearDraftImages()
@@ -1275,7 +1355,7 @@ proc restoreTranscript*(vp: DockViewport, banner: openArray[string] = []) =
       let text = stripAnsi(collectText(msg.assistantBlocks))
       if text.len > 0:
         discard vp.transcript.beginSegment(segAssistant, msg.model, entry.id)
-        vp.transcript.addLines(indentLines(renderMarkdown(text, max(20, cols - 4))) & @[""])
+        vp.transcript.addLines(indentLines(renderMarkdown(text, max(20, cols - 4), cwd)) & @[""])
       for call in collectToolCalls(msg.assistantBlocks):
         pending[call.id] = ToolDisplay(name: call.name, args: summarizeToolArgs(call.name, call.arguments, cwd))
       if msg.errorMessage.len > 0:
@@ -1475,7 +1555,8 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
   var pending: Table[string, ToolDisplay]
   var group: ToolActivityGroup
   var firstTurnSegment = 0
-  var mdStream = newStreamMarkdownRenderer()
+  let streamCwd = viewportCwd(vp)
+  var mdStream = newStreamMarkdownRenderer(0, streamCwd)
 
   proc flushThinkingAboveDock(cols: int) =
     if thinkingBuf.len == 0: return
@@ -1498,6 +1579,7 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
   result = proc(ev: AgentEvent) =
     let (cols, rows) = terminalSize()
     mdStream.maxWidth = max(28, cols - 4)
+    mdStream.cwd = streamCwd
     let maxErasable = rows - 1
 
     case ev.kind
@@ -1519,7 +1601,7 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
       thinkingBuf = ""
       vp.thoughtStarted = getMonoTime()
       inText = false
-      mdStream = newStreamMarkdownRenderer(max(28, cols - 4))
+      mdStream = newStreamMarkdownRenderer(max(28, cols - 4), streamCwd)
       vp.setWorkingStatus("Thinking")
       vp.redrawDock()
 
@@ -1916,7 +1998,7 @@ proc runPrintMode*(rt: AgentRuntime, prompt: string, explicitFiles: seq[string],
   if txt.len > 0 and schemaErr.len == 0:
     if prep.schema.isNil and colorsActive() and isStdoutTty():
       let (cols, _) = terminalSize()
-      stdout.writeLine(renderMarkdownText(txt, max(40, cols - 2)))
+      stdout.writeLine(renderMarkdownText(txt, max(40, cols - 2), rt.cfg.cwd))
     else:
       stdout.writeLine(txt)
   if exitCode != 0:
@@ -2761,7 +2843,8 @@ proc runAgentTurnDocked(vp: DockViewport, prompt: string, explicitFiles: openArr
       if kev.kind == kkEof:
         runAbort.aborted = true
         break
-      if not vp.ed.searchingHistory() and ((kev.kind == kkEscape and vp.ed.acKind == ackNone and vp.attachmentIndex < 0) or
+      if not vp.ed.searchingHistory() and ((kev.kind == kkEscape and vp.ed.acKind == ackNone and
+          vp.attachmentIndex < 0 and not vp.previewOpen()) or
           (kev.kind == kkCtrlC and vp.ed.currentText().len == 0)):
         runAbort.aborted = true
         vp.setWorkingStatus("Interrupting")
@@ -2810,7 +2893,8 @@ proc pollKeysDuringCommand(vp: DockViewport, deferredText: var string): bool =
     let kev = kevOpt.get
     if kev.kind == kkEof:
       return true
-    if (kev.kind == kkEscape and vp.ed.acKind == ackNone and vp.attachmentIndex < 0) or
+    if (kev.kind == kkEscape and vp.ed.acKind == ackNone and vp.attachmentIndex < 0 and
+        not vp.previewOpen()) or
         (kev.kind == kkCtrlC and vp.ed.currentText().len == 0):
       result = true
     else:
@@ -2972,8 +3056,12 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           let key = vp.pollDockKey(0)
           if key.isNone: break
           if key.get.kind in {kkEscape, kkCtrlC, kkEof}:
-            shouldAbort = true
-            break
+            if key.get.kind == kkEscape and vp.previewOpen():
+              discard vp.handleDockKey(key.get)
+              vp.redrawDock()
+            else:
+              shouldAbort = true
+              break
           elif key.get.kind notin {kkEnter, kkAltEnter}:
             discard vp.handleDockKey(key.get)
             vp.redrawDock()
@@ -3257,7 +3345,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
               else:
                 "Approved plan (v" & $(if not rt.planStore.isNil: rt.planStore.state.approvedVersion else: 1) & ")"
             vp.printAboveDock("  " & styleBrand(label))
-            for line in renderMarkdownText(planText, max(40, cols - 4)).split('\n'):
+            for line in renderMarkdownText(planText, max(40, cols - 4), rt.cfg.cwd).split('\n'):
               vp.printAboveDock("  " & line)
         elif lowArg == "handoff" or lowArg.startsWith("handoff "):
           let notes = if arg.len > 7: arg[7 .. ^1].strip() else: ""
@@ -3361,7 +3449,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
             if answer.len == 0:
               vp.printAboveDock("  " & styleMuted("(empty reply)"))
             else:
-              for line in renderMarkdownText(answer, max(40, cols - 4)).split('\n'):
+              for line in renderMarkdownText(answer, max(40, cols - 4), rt.cfg.cwd).split('\n'):
                 vp.printAboveDock("  " & line)
           if deferredBtw.strip().len > 0:
             runDeferredInput(deferredBtw, cols)
@@ -3945,6 +4033,8 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         case action
         of "", "list":
           if action.len == 0 and vp.fullScreen:
+            if not vp.preview.isNil:
+              vp.preview.closePreview()
             vp.shellTasksOpen = true
             vp.shellTaskLogOpen = false
             vp.shellTaskIndex = 0

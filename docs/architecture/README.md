@@ -101,6 +101,7 @@ Git worktree isolation starts from the parent's committed `HEAD`. Niya removes u
 | `src/niya/keybindings.nim` | Load the follow-up shortcut from Pi's keybinding configuration. |
 | `src/niya/editor.nim` | Edit multiline input and manage history, paste markers, and autocomplete. |
 | `src/niya/markdown.nim` | Render Markdown, tables, syntax-highlighted code, and streamed response blocks. |
+| `src/niya/file_preview.nim` | Parse clickable file references and `path:line` suffixes, encode/parse `file://` links, load sanitized read-only preview content, and render the in-TUI preview pane. |
 | `src/niya/tui.nim` | Render the transcript and editor, dispatch slash commands, and handle interactive input during replies. |
 | `src/niya/viewport.nim` | Compose fullscreen frames, manage the scroll position, and compute terminal row differences. |
 | `src/niya/rpc.nim` | Receive JSONL commands and send responses, agent events, and dialog requests. |
@@ -119,6 +120,7 @@ MCP tools with `deferred` or `codemode` exposure are available through `tool_sea
 | --- | --- |
 | Runtime, provider streaming, persistence, SDK | The [Nim suite](../../tests/test_all.nim) exercises these modules and starts the compiled CLI for end-to-end cases. Mock providers exercise message replay, compaction, retries and stop reasons. |
 | Terminal and file rewind | [PTY scrolling and input](../../tests/check_tui_scroll.py) and [PTY rewind](../../tests/check_tui_rewind.py) exercise submitted frames, keyboard and mouse input, and rewind confirmation. [Windows console](../../tests/check_windows_console.py) covers the native console path. |
+| File links and preview | [TUI unit tests](../../tests/test_tui_markdown_rpc.nim) cover path parsing, OSC 8 hit-testing, sanitized loading, and split/overlay composition; [PTY preview](../../tests/check_tui_preview.py) covers clicking links, scrolling, closing, and narrow-terminal fallback. |
 | Client adapters and background tasks | [ACP](../../tests/check_acp.py), [HTTP/SSE](../../tests/check_http.py), [subagents](../../tests/check_subagent_advanced.py) and [Goal/hooks](../../tests/check_goal_hooks.py) drive the built executable with local fixtures. |
 | Browser automation | [Browser unit tests](../../tests/test_browser.nim) and [CLI/RPC checks](../../tests/check_browser.py) cover config scope, environment modes, discovery, reset safety, and status; [HTTP checks](../../tests/check_http.py) cover `/v1/browser` routes. |
 | Binary distribution | The [release checklist](../lessons/release-checks.md#打包) covers build targets, archive contents and smoke tests of the packaged executables. |

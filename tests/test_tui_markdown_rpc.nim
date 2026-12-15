@@ -1,7 +1,7 @@
 # Comprehensive unit & E2E tests for TUI width/wrapping, InputEditor, Markdown/Syntax renderer, Gemini SSE, Prompt Templates, Fuzzy Edit, Session Tree/Export, and `--mode rpc`.
 
 import std/[json, options, os, osproc, sequtils, streams, strutils, tables, unittest]
-import ../src/niya/[amber_theme, types, config, trust, provider, tools, skills, mcp, session, agent, subagents, shell_tasks, terminal_io, keybindings, editor, markdown, viewport, tui, session_ops, rewind, workspace_diff, prompt]
+import ../src/niya/[amber_theme, types, config, trust, provider, tools, skills, mcp, session, agent, subagents, shell_tasks, terminal_io, keybindings, editor, markdown, viewport, file_preview, tui, session_ops, rewind, workspace_diff, prompt]
 
 proc readRpcOutput(stream: Stream): string =
   ## Windows pipes can return a short read between two JSONL responses.
@@ -1349,6 +1349,142 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     check forkRes.ok and forkRes.value.sessionId != sm.id
     let stats = opGetSessionStats(rt)
     check stats["sessionId"].getStr() == forkRes.value.sessionId
+
+  test "File references render as OSC 8 links and hit-test by display column":
+    let prevColors = colorsActive()
+    setColorsEnabled(true)
+    defer: setColorsEnabled(prevColors)
+    let root = getTempDir() / ("niya_filelink_" & $nowUnixMs())
+    createDir(root / "src")
+    writeFile(root / "src" / "demo.nim", "one\ntwo\nthree\n")
+    defer: removeDir(root)
+
+    let baseRef = parseFileReference("src/demo.nim:3", root)
+    check baseRef.isSome
+    check baseRef.get.pathText == "src/demo.nim"
+    check baseRef.get.line == 3 and baseRef.get.col == 0
+    let withCol = parseFileReference("src/demo.nim:3:7", root)
+    check withCol.isSome and withCol.get.line == 3 and withCol.get.col == 7
+    check parseFileReference("https://example.com/a.nim", root).isNone
+    check parseFileReference("viewport.nim", root).isNone
+    check parseFileReference("src/missing.nim", root).isSome
+
+    let url = fileUrlFor(baseRef.get)
+    check url.startsWith("file://") and url.endsWith("#L3")
+    let parsedUrl = parseFileUrl(url)
+    check parsedUrl.isSome
+    check parsedUrl.get.absPath == normalizedPath(root / "src" / "demo.nim")
+    check parsedUrl.get.line == 3
+    when not defined(windows):
+      let localUrl = parseFileUrl("file://localhost/tmp/demo.nim#L2,4")
+      check localUrl.isSome
+      check localUrl.get.absPath == "/tmp/demo.nim"
+      check localUrl.get.line == 2 and localUrl.get.col == 4
+
+    let md = renderMarkdown("See `src/demo.nim:3` and `src/missing.nim` and `viewport.nim` and `src/demo.nim`.", 80, root)
+    let joined = md.join("\n")
+    check joined.count("\x1b]8;;file://") == 3
+    check "#L3" in joined
+    check "viewport.nim" in stripAnsi(joined)
+    check joined.count("\x1b]8;;file://") == 3
+    let fenced = renderMarkdown("```\n`src/demo.nim:3`\n```", 80, root).join("\n")
+    check "file://" notin fenced
+
+    let onlyLink = renderMarkdown("`src/demo.nim:3`", 80, root)
+    check onlyLink.len == 1
+    let hit = hyperlinkAtColumn(onlyLink[0], 0)
+    check hit.isSome and hit.get == url
+    check hyperlinkAtColumn(onlyLink[0], visibleWidth(onlyLink[0])).isNone
+    let wideRow = "前" & styleFileLink("file:///tmp/x", "文件") & "后"
+    check hyperlinkAtColumn(wideRow, 1).isNone
+    check hyperlinkAtColumn(wideRow, 2).get == "file:///tmp/x"
+    check hyperlinkAtColumn(wideRow, 3).get == "file:///tmp/x"
+    check hyperlinkAtColumn(wideRow, 4).get == "file:///tmp/x"
+    check hyperlinkAtColumn(wideRow, 5).get == "file:///tmp/x"
+    check hyperlinkAtColumn(wideRow, 6).isNone
+
+  test "File preview loads, sanitizes, scrolls, and reports missing or binary files":
+    let root = getTempDir() / ("niya_preview_" & $nowUnixMs())
+    createDir(root / "src")
+    writeFile(root / "src" / "demo.nim", "\x1b[31mred\x1b[0m\r\nline two\r\nline three target\r\n")
+    let many = (0 ..< 30).mapIt("line " & $(it + 1)).join("\n")
+    writeFile(root / "big.txt", many)
+    writeFile(root / "bin.dat", "abc\0def")
+    defer: removeDir(root)
+
+    let state = newFilePreviewState()
+    check state.openPreviewReference("src/demo.nim:3", root)
+    check state.open and state.error.len == 0 and state.lines.len == 3
+    check state.lines[0] == "red" and "\x1b" notin state.lines.join("")
+    let pane = renderPreviewPane(state, 60, 12)
+    check pane.len == 12
+    check "← back" in stripAnsi(pane[0])
+    check "src/demo.nim:3" in stripAnsi(pane[0])
+    check "line three target" in stripAnsi(pane.join("\n"))
+    check "▎" in stripAnsi(pane.join("\n"))
+    check "line number" notin stripAnsi(pane.join("\n"))
+
+    check state.openPreviewReference("big.txt:25", root)
+    discard renderPreviewPane(state, 50, 10)
+    check "line 25" in stripAnsi(renderPreviewPane(state, 50, 10).join("\n"))
+    let beforeScroll = state.scroll
+    check state.scrollPreview(-3)
+    check state.scroll == beforeScroll - 3
+    let scrolledPane = renderPreviewPane(state, 50, 10)
+    check "line 20" in stripAnsi(scrolledPane.join("\n"))
+    check state.scrollPreviewToTop()
+    check "line 1" in stripAnsi(renderPreviewPane(state, 50, 10).join("\n"))
+    check state.scrollPreviewToBottom()
+    check not state.scrollPreviewToBottom()
+
+    let missing = newFilePreviewState()
+    check missing.openPreviewReference("src/nope.nim", root)
+    check missing.open and missing.error == "File not found"
+    check "File not found" in stripAnsi(renderPreviewPane(missing, 50, 8).join("\n"))
+    let binary = newFilePreviewState()
+    check binary.openPreviewReference("bin.dat", root)
+    check binary.error == "Binary file not shown"
+    let directory = newFilePreviewState()
+    check directory.openPreviewReference("src", root) == false
+
+  test "Preview layout splits wide frames and overlays narrow frames":
+    let root = getTempDir() / ("niya_pane_" & $nowUnixMs())
+    createDir(root / "src")
+    writeFile(root / "src" / "demo.nim", "line one\nline two\nline three target\nline four\n")
+    defer: removeDir(root)
+    let state = newFilePreviewState()
+    check state.openPreviewReference("src/demo.nim:3", root)
+    let tr = newTranscript()
+    discard tr.beginSegment(segAssistant, "reply")
+    tr.addLines(@[renderMarkdown("See `src/demo.nim:3`", 100, root)[0]])
+    let ed = newInputEditor(workspaceRoot = root)
+    let status = EditorStatusInfo(cwd: root)
+
+    let wide = composeScreenWithPreview(tr, ed, status, 120, 24, state)
+    check wide.frame.len == 24
+    check wide.layout.previewOpen and not wide.layout.previewOverlay
+    check wide.layout.leftCols > 0 and wide.layout.previewWidth > 0
+    for row in wide.frame:
+      check visibleWidth(row) <= 119
+    let widePlain = stripAnsi(wide.frame.join("\n"))
+    check "← back" in widePlain and "src/demo.nim:3" in widePlain
+    check "line three target" in widePlain
+    let headerPlain = stripAnsi(wide.frame[0])
+    check headerPlain.find("│") == wide.layout.separatorCol
+
+    let narrow = composeScreenWithPreview(tr, ed, status, 80, 24, state)
+    check narrow.frame.len == 24
+    check narrow.layout.previewOpen and narrow.layout.previewOverlay
+    check narrow.layout.previewRows > 0 and narrow.layout.previewRows < 24
+    for row in narrow.frame:
+      check visibleWidth(row) <= 79
+    let narrowPlain = stripAnsi(narrow.frame.join("\n"))
+    check "← back" in narrowPlain and "line three target" in narrowPlain
+
+    state.closePreview()
+    let closed = composeScreenWithPreview(tr, ed, status, 120, 24, state)
+    check not closed.layout.previewOpen
+    check closed.frame == composeScreen(tr, ed, status, 120, 24)
 
   test "Unicode ZWJ/FE0F widths, Markdown comment preservation in code, Transcript setTail clamp, and cyclic session trees":
     check visibleWidth("👩‍💻") == 2
