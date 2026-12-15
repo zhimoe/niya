@@ -4,7 +4,7 @@ import std/[algorithm, atomics, base64, json, monotimes, options, os, osproc, se
 when not defined(windows):
   from std/posix import STDOUT_FILENO, SIGTERM, SIGHUP, write, exitnow, signal
 from std/unicode import toLower
-import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, event_json, terminal_io, keybindings, editor, markdown, viewport, file_preview, utf8, release_info, herdr, program_status, workspace_diff, subagents, subagent_profiles, rewind, taint, goal, plan_state, session_ops, turn_runner, jsonschema, shell_tasks, browser]
+import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, event_json, terminal_io, keybindings, editor, markdown, viewport, file_preview, utf8, release_info, herdr, program_status, workspace_diff, subagents, subagent_profiles, rewind, taint, goal, plan_state, session_ops, turn_runner, jsonschema, shell_tasks]
 
 type
   DraftImage = object
@@ -343,23 +343,6 @@ const
       argumentHint: "[command]",
       group: scgWork,
       summary: "Temporarily hand the terminal to an interactive shell or TTY command"
-    ),
-    BuiltinSlashSpec(
-      name: "browser",
-      argumentHint: "[action]",
-      group: scgWork,
-      summary: "Manage agent-browser connection, profile, and login persistence",
-      details: @[
-        "/browser [status]         Show agent-browser status and active mode",
-        "/browser mode [auto-connect|profile|cdp|isolated]  View or set browser mode",
-        "/browser cdp [port|url]   View or set explicit CDP endpoint",
-        "/browser headed [on|off]  Toggle visible browser window",
-        "/browser profile-dir [dir|clear]  View, set, or reset profile directory path",
-        "/browser connect          Authorize remote debugging with running Chrome/Edge",
-        "/browser login [url]      Open dedicated persistent browser login window",
-        "/browser reset            Clear dedicated browser profile directory",
-        "/browser debug            Copy chrome://inspect/#remote-debugging and focus Chrome"
-      ]
     ),
     BuiltinSlashSpec(
       name: "login",
@@ -2534,7 +2517,7 @@ proc renderHelpOutput*(rt: AgentRuntime = nil, topic = "", cols = 80): seq[strin
     sections,
     cols,
     @[
-      "Details: /help <command> (e.g. /help agents, /help browser) or /help <group> (sessions, coding, models, extensions, system, shortcuts).",
+      "Details: /help <command> (e.g. /help agents, /help rewind) or /help <group> (sessions, coding, models, extensions, system, shortcuts).",
       "Shortcuts: /hotkeys shows all editor and navigation bindings."
     ]
   )
@@ -2876,145 +2859,6 @@ proc reloadRuntimeResources(rt: AgentRuntime, vp: DockViewport) =
   for d in newCfg.diagnostics & resourceDiags & newMcp.diagnostics & discoveredProfiles.diagnostics:
     lines.add("    " & styleWarning("! " & d))
   vp.printAboveDock(lines)
-
-proc handleBrowserCommand*(rt: AgentRuntime, vp: DockViewport, argStr: string): bool =
-  ## Handle `/browser` status and configuration in the interactive TUI.
-  let parts = argStr.strip().splitWhitespace()
-  let action = if parts.len > 0: parts[0].toLowerAscii() else: "status"
-  let restWords = if parts.len > 1: parts[1 .. ^1] else: @[]
-  let rest = restWords.join(" ")
-
-  proc statusLines(st: BrowserStatus): seq[string] =
-    result = @[]
-    for line in formatBrowserStatusLines(st):
-      result.add("  " & line)
-    if not rt.security.isNil and rt.security.sandboxMode != sandboxOff:
-      result.add("  " & styleWarning("! Browser automation requires sandbox off (current: " &
-        $rt.security.sandboxMode & ")."))
-
-  proc emitStatus(st: BrowserStatus) =
-    var lines = @["  " & styleBold("Browser")]
-    lines.add(statusLines(st))
-    vp.printAboveDock(lines)
-
-  proc saveAndReport(next: BrowserSettings, message: string) =
-    if not saveBrowserSettings(rt.cfg.agentDir, next):
-      vp.printAboveDock("  " & styleError("Failed to update browser settings in " &
-        (rt.cfg.agentDir / "settings.json")))
-      return
-    rt.cfg.settings.browser = normalizeBrowserSettings(next)
-    var lines = @["  " & styleSuccess("✓ " & message)]
-    lines.add(statusLines(browserStatus(rt.cfg.agentDir, rt.cfg.settings.browser)))
-    vp.printAboveDock(lines)
-
-  case action
-  of "status":
-    emitStatus(browserStatus(rt.cfg.agentDir, rt.cfg.settings.browser))
-  of "mode":
-    if restWords.len == 0:
-      vp.printAboveDock("  Browser mode: " & rt.cfg.settings.browser.mode)
-    else:
-      let mode = restWords[0].toLowerAscii()
-      if mode notin BrowserModes:
-        vp.printAboveDock("  " & styleError("Invalid browser mode '" & restWords[0] &
-          "' (expected auto-connect, profile, cdp, or isolated)"))
-      else:
-        var next = rt.cfg.settings.browser
-        next.mode = mode
-        if restWords.len > 1 and mode == "cdp":
-          next.cdp = restWords[1]
-        saveAndReport(next, "Browser mode set to " & mode)
-  of "cdp":
-    if restWords.len == 0:
-      vp.printAboveDock("  CDP target: " & (if rt.cfg.settings.browser.cdp.len > 0:
-        rt.cfg.settings.browser.cdp else: DefaultCdpPort))
-    else:
-      var next = rt.cfg.settings.browser
-      next.mode = "cdp"
-      next.cdp = restWords[0]
-      saveAndReport(next, "CDP target set to " & next.cdp)
-  of "headed":
-    if restWords.len == 0:
-      vp.printAboveDock("  Headed mode: " & (if rt.cfg.settings.browser.headed: "on" else: "off"))
-    else:
-      let lowered = restWords[0].toLowerAscii()
-      var value = false
-      if lowered in ["on", "true", "yes", "1"]:
-        value = true
-      elif lowered in ["off", "false", "no", "0"]:
-        value = false
-      else:
-        vp.printAboveDock("  " & styleError("Usage: /browser headed [on|off]"))
-        return true
-      var next = rt.cfg.settings.browser
-      next.headed = value
-      saveAndReport(next, "Headed mode " & (if value: "enabled" else: "disabled"))
-  of "profile-dir":
-    if rest.len == 0:
-      vp.printAboveDock("  Profile Dir: " & effectiveBrowserProfileDir(rt.cfg.agentDir,
-        rt.cfg.settings.browser))
-    else:
-      var next = rt.cfg.settings.browser
-      if rest.toLowerAscii() in ["clear", "default"]:
-        next.profileDir = ""
-      else:
-        next.profileDir = resolvePathFrom(rest, rt.cfg.cwd)
-      saveAndReport(next, "Browser profile directory updated")
-  of "connect":
-    vp.printAboveDock("  " & styleBrand("Waiting for Chrome authorization... Click Allow in Chrome if prompted."))
-    if vp.fullScreen:
-      vp.setWorkingStatus("Connecting Chrome")
-      vp.flushPaint(immediate = true)
-    let res = connectChrome(rt.cfg.agentDir, rt.cfg.settings.browser)
-    if vp.fullScreen:
-      vp.setWorkingStatus()
-    if not res.ok:
-      vp.printAboveDock("  " & styleError(res.error))
-    else:
-      var next = rt.cfg.settings.browser
-      next.mode = "auto-connect"
-      let saved = saveBrowserSettings(rt.cfg.agentDir, next)
-      if saved:
-        rt.cfg.settings.browser = normalizeBrowserSettings(next)
-      var lines = @["  " & styleSuccess("✓ Connected to Chrome via agent-browser (mode: auto-connect).")]
-      if res.output.len > 0:
-        lines.add("  " & styleMuted(res.output))
-      if not saved:
-        lines.add("  " & styleWarning("Could not save browser settings."))
-      lines.add(statusLines(browserStatus(rt.cfg.agentDir, rt.cfg.settings.browser)))
-      vp.printAboveDock(lines)
-  of "login":
-    let res = openBrowserForLogin(rt.cfg.agentDir, rt.cfg.settings.browser, rest)
-    if not res.ok:
-      vp.printAboveDock("  " & styleError(res.error))
-    else:
-      var lines = @["  " & styleSuccess("✓ Opened dedicated browser login window.")]
-      lines.add("  " & styleMuted("Sign in once; future browser tasks reuse " &
-        effectiveBrowserProfileDir(rt.cfg.agentDir, rt.cfg.settings.browser) & "."))
-      lines.add(statusLines(browserStatus(rt.cfg.agentDir, rt.cfg.settings.browser)))
-      vp.printAboveDock(lines)
-  of "reset":
-    let res = resetBrowserProfile(rt.cfg.agentDir, rt.cfg.settings.browser)
-    if not res.ok:
-      vp.printAboveDock("  " & styleError(res.error))
-    else:
-      var lines = @["  " & styleSuccess("✓ Cleared browser profile directory.")]
-      lines.add(statusLines(browserStatus(rt.cfg.agentDir, rt.cfg.settings.browser)))
-      vp.printAboveDock(lines)
-  of "debug":
-    let res = openChromeDebugPage(rt.cfg.settings.browser)
-    if not res.ok:
-      vp.printAboveDock("  " & styleError(res.error))
-    else:
-      var line = "✓ Copied " & ChromeDebugURL & " to the clipboard"
-      if not res.copied:
-        line.add(" (clipboard unavailable)")
-      vp.printAboveDock(@["  " & styleSuccess(line & "."),
-        "  " & styleMuted("Paste it into Chrome's address bar, enable remote debugging, and click Allow when prompted.")])
-  else:
-    vp.printAboveDock("  " & styleWarning(
-      "Usage: /browser [status|mode <mode>|cdp <target>|headed on|off|profile-dir <dir>|connect|login [url]|reset|debug]"))
-  true
 
 proc handleAgentsCommand*(rt: AgentRuntime, vp: DockViewport, arg: string,
                           turnActive = false): bool =
@@ -4480,8 +4324,6 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
             vp.printAboveDock(lines)
         else:
           vp.printAboveDock("  Usage: /tasks [run <command>|list|log <id>|stop <id>]")
-      of "/browser":
-        discard handleBrowserCommand(rt, vp, arg)
       of "/agents":
         discard handleAgentsCommand(rt, vp, arg)
       of "/shell", "/pty":

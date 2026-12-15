@@ -1757,9 +1757,9 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     check "/agents merge|discard <id>" in agentsHelp
     check "/agents steer <id> <text>" in agentsHelp
 
-    let browserHelp = renderHelpOutput(rt, "/browser", cols = 80).mapIt(stripAnsi(it)).join("\n")
-    check "/browser profile-dir" in browserHelp
-    check "/browser cdp" in browserHelp
+    let mcpHelp = renderHelpOutput(rt, "/mcp", cols = 80).mapIt(stripAnsi(it)).join("\n")
+    check "/mcp reconnect" in mcpHelp
+    check "/mcp enable|disable" in mcpHelp
 
     let aliasHelp = renderHelpOutput(rt, "pty", cols = 80).mapIt(stripAnsi(it)).join("\n")
     check "/shell" in aliasHelp
@@ -1768,7 +1768,8 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     let groupHelp = renderHelpOutput(rt, "coding", cols = 80).mapIt(stripAnsi(it)).join("\n")
     check "Coding & Tasks" in groupHelp
     check "/plan" in groupHelp
-    check "/browser" in groupHelp
+    check "/tasks" in groupHelp
+    check "/browser" notin overviewText
 
     let shortcutsHelp = renderHelpOutput(rt, "shortcuts", cols = 80).mapIt(stripAnsi(it)).join("\n")
     check "Editor shortcuts" in shortcutsHelp

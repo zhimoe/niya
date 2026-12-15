@@ -444,7 +444,7 @@ proc searchSessions*(a: NiyaAgent, query: string, allWorkspaces = true,
   opSearchSessions(a.bundle.rt, query, allWorkspaces = allWorkspaces, limit = limit)
 
 proc browserStatusJson*(a: NiyaAgent): JsonNode =
-  ## Return the same browser status shape as RPC/HTTP and `niya browser status --json`.
+  ## Return the same browser status shape as RPC and HTTP.
   if a.isNil:
     return newJNull()
   acquire(a.stateLock.raw)

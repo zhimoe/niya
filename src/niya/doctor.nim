@@ -186,7 +186,7 @@ proc runDoctorChecks*(cwd, agentDir: string, projectTrusted: bool,
   elif browserStat.mode == "auto-connect" and not browserStat.remoteDebugReady:
     browserState = "warn"
     browserHint = "Open " & ChromeDebugURL &
-      " in Chrome, enable remote debugging, then run `niya browser connect`."
+      " in Chrome and enable remote debugging, or set browser.mode in settings.json."
   result.add(DoctorCheck(name: "browser", status: browserState,
     detail: browserParts.join(", "), hint: browserHint))
 
@@ -242,7 +242,7 @@ proc formatDoctorReport*(checks: seq[DoctorCheck]): string =
 
 proc generateShellCompletions*(shell: string): string =
   ## Generate shell autocompletion script for bash, zsh, or fish.
-  const subcmds = "serve log rewind checkpoint browser mcp auth doctor completions"
+  const subcmds = "serve log rewind checkpoint mcp auth doctor completions"
   const flags = "-p --print --mode --no-alt-screen --max-turns --max-cost --timeout --output-schema --output-file --goal -m --model --provider --api-key --thinking --list-models -c --continue -r --resume --session --session-id --fork --session-dir --no-session -n --name -t --tools -nt --no-tools --subagents --no-mcp --skill -ns --no-skills --prompt-template -np --no-prompt-templates -nc --no-context-files --system-prompt --append-system-prompt -a --approve -na --no-approve --security --sandbox --add-dir --yolo --agent-dir --acp -v --version -h --help"
 
   case shell.toLowerAscii().strip()
@@ -278,9 +278,6 @@ _niya_completions() {
     mcp)
       COMPREPLY=( $(compgen -W "list add remove login logout enable disable reconnect" -- "$cur") )
       return 0 ;;
-    browser)
-      COMPREPLY=( $(compgen -W "status mode cdp headed profile-dir executable-path env connect login reset debug" -- "$cur") )
-      return 0 ;;
     auth)
       COMPREPLY=( $(compgen -W "login logout check" -- "$cur") )
       return 0 ;;
@@ -311,7 +308,6 @@ _niya() {
     'log:Show the session tree'
     'rewind:Restore conversation branch and tracked files'
     'checkpoint:Export or import portable session checkpoints'
-    'browser:Manage agent-browser connection, profile, and login persistence'
     'mcp:Manage MCP servers and OAuth credentials'
     'auth:Manage provider API credentials'
     'doctor:Run environment, sandbox, TLS, and auth diagnostics'
@@ -355,7 +351,6 @@ _niya() {
         mcp) _values 'action' list add remove login logout enable disable reconnect ;;
         auth) _values 'action' login logout check ;;
         checkpoint) _values 'action' export import ;;
-        browser) _values 'action' status mode cdp headed profile-dir executable-path env connect login reset debug ;;
         doctor) _arguments '--json[Emit JSON report]' '--check-mcp[Probe live MCP connections]' '--agent-dir[Override agent dir]:dir:_directories' ;;
       esac
       ;;
@@ -370,7 +365,6 @@ complete -c niya -n "__fish_use_subcommand" -a "serve" -d "Start local HTTP API 
 complete -c niya -n "__fish_use_subcommand" -a "log" -d "Show the session tree"
 complete -c niya -n "__fish_use_subcommand" -a "rewind" -d "Restore conversation branch and tracked files"
 complete -c niya -n "__fish_use_subcommand" -a "checkpoint" -d "Export or import portable session checkpoints"
-complete -c niya -n "__fish_use_subcommand" -a "browser" -d "Manage agent-browser connection and profile"
 complete -c niya -n "__fish_use_subcommand" -a "mcp" -d "Manage MCP servers"
 complete -c niya -n "__fish_use_subcommand" -a "auth" -d "Manage provider credentials"
 complete -c niya -n "__fish_use_subcommand" -a "doctor" -d "Run environment diagnostics"
@@ -380,7 +374,6 @@ complete -c niya -n "__fish_seen_subcommand_from completions" -a "bash zsh fish"
 complete -c niya -n "__fish_seen_subcommand_from mcp" -a "list add remove login logout enable disable reconnect"
 complete -c niya -n "__fish_seen_subcommand_from auth" -a "login logout check"
 complete -c niya -n "__fish_seen_subcommand_from checkpoint" -a "export import"
-complete -c niya -n "__fish_seen_subcommand_from browser" -a "status mode cdp headed profile-dir executable-path env connect login reset debug"
 complete -c niya -n "__fish_seen_subcommand_from doctor" -l json -d "Output JSON"
 complete -c niya -n "__fish_seen_subcommand_from doctor" -l check-mcp -d "Test live MCP connections"
 

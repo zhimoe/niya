@@ -29,7 +29,7 @@ suite "End-to-End CLI Binary + Live Local HTTP SSE Provider + Live Streamable HT
         echo output
         check status == 0
 
-  test "Browser CLI, environment, profile reset, doctor, and RPC controls":
+  test "Browser environment, profile reset, doctor, and RPC controls":
     let pythonExe = findExe("python3")
     let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)
     if pythonExe.len == 0 or not fileExists(niyaBin):
@@ -434,6 +434,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       check "Permissions & Workspace:" in topHelp
       check "-nt, --no-tools" in topHelp
       check "--add-dir <dir>" in topHelp
+      check "  browser       " notin topHelp
 
       let (authHelp, authCode) = execCmdEx(quoteShellCommand([niyaBin, "auth", "--help"]))
       check authCode == 0

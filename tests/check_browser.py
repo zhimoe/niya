@@ -1,4 +1,4 @@
-"""End-to-end checks for the browser CLI, environment, reset, doctor, and RPC controls.
+"""End-to-end checks for agent-browser environment injection, profile reset, doctor, and RPC controls.
 
 Usage:
     python3 tests/check_browser.py ./niya
@@ -44,6 +44,33 @@ def run_json(binary, args, cwd, env, expect=0):
             % (" ".join(args), error, completed.stdout, completed.stderr))
 
 
+def run_rpc(binary, agent, workspace, env, commands, timeout=30):
+    payload = "\n".join(json.dumps(cmd) for cmd in commands) + "\n"
+    proc = subprocess.run(
+        [str(binary), "--mode", "rpc", "--no-mcp", "--agent-dir", str(agent),
+         "--model", "local-test/cli"],
+        cwd=str(workspace),
+        env=env,
+        input=payload,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        raise AssertionError("RPC exited %d:\n%s\n%s" % (
+            proc.returncode, proc.stdout, proc.stderr))
+    by_id = {}
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        record = json.loads(line)
+        if record.get("type") == "response":
+            by_id[record.get("id")] = record
+    return by_id
+
+
 def write_fake_executable(path, posix_body, windows_body):
     path.parent.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
@@ -84,6 +111,14 @@ def main():
         )
         skill_dir = agent / "agent-browser" / "skill-data"
         skill_dir.mkdir(parents=True)
+        (agent / "models.json").write_text(json.dumps({"providers": {
+            "local-test": {
+                "api": "openai-completions",
+                "apiKey": "test",
+                "baseUrl": "http://127.0.0.1:9/v1",
+                "models": [{"id": "cli"}],
+            }
+        }}), encoding="utf-8")
 
         env = dict(os.environ)
         for key in list(env):
@@ -93,115 +128,83 @@ def main():
         env.pop("PI_CODING_AGENT_DIR", None)
         env["NO_COLOR"] = "1"
 
-        base = ["browser", "--agent-dir", str(agent)]
+        dump_env_cmd = (
+            "printf '%s|%s|%s|%s|%s|%s|%s' "
+            "\"$AGENT_BROWSER_AUTO_CONNECT\" \"$AGENT_BROWSER_CDP\" "
+            "\"$AGENT_BROWSER_PIN_TAB\" \"$AGENT_BROWSER_HEADED\" "
+            "\"$AGENT_BROWSER_EXECUTABLE_PATH\" \"$AGENT_BROWSER_SKILLS_DIR\" \"$PATH\""
+        )
 
-        # Default status and auto-detected local agent-browser binary.
-        status = run_json(binary, ["browser", "status", "--agent-dir", str(agent)],
-                          workspace, env)
-        assert status["mode"] == "auto-connect", status
-        assert status["headed"] is False, status
-        assert status["cdp"] == "9222", status
-        assert norm(status["profileDir"]) == norm(agent / "browser-profile"), status
-        assert norm(status["agentBrowser"]) == norm(fake_agent_browser), status
+        # Default status, auto-detected local agent-browser binary, and shell env injection.
+        res = run_rpc(binary, agent, workspace, env, [
+            {"id": "s0", "type": "get_browser_status"},
+            {"id": "cfg_chrome", "type": "set_browser_config",
+             "executablePath": str(fake_chrome)},
+            {"id": "env_auto", "type": "bash", "command": dump_env_cmd},
+            {"id": "cfg_cdp", "type": "set_browser_config",
+             "mode": "cdp", "cdp": "9555"},
+            {"id": "env_cdp", "type": "bash", "command": dump_env_cmd},
+            {"id": "cfg_iso", "type": "set_browser_config",
+             "mode": "isolated", "headed": True},
+            {"id": "env_iso", "type": "bash", "command": dump_env_cmd},
+        ])
+        s0 = res["s0"]["data"]
+        assert res["s0"]["success"], res["s0"]
+        assert s0["mode"] == "auto-connect", s0
+        assert s0["headed"] is False, s0
+        assert s0["cdp"] == "9222", s0
+        assert norm(s0["profileDir"]) == norm(agent / "browser-profile"), s0
+        assert norm(s0["agentBrowser"]) == norm(fake_agent_browser), s0
 
-        # Configure an explicit Chrome path and inspect text output.
-        run_json(binary, ["browser", "executable-path", str(fake_chrome),
-                          "--agent-dir", str(agent)], workspace, env)
-        status = run_json(binary, ["browser", "status", "--agent-dir", str(agent)],
-                          workspace, env)
-        assert norm(status["chrome"]) == norm(fake_chrome), status
-        text = run_cli(binary, ["browser", "status", "--agent-dir", str(agent)],
-                       workspace, env).stdout
-        assert "Mode" in text and "Agent Browser" in text, text
+        assert res["cfg_chrome"]["success"], res["cfg_chrome"]
+        assert norm(res["cfg_chrome"]["data"]["chrome"]) == norm(fake_chrome), res["cfg_chrome"]
 
-        # Mode, headed, cdp, and profile-dir persistence.
-        run_json(binary, ["browser", "mode", "profile", "--agent-dir", str(agent)],
-                 workspace, env)
-        status = run_json(binary, ["browser", "status", "--agent-dir", str(agent)],
-                          workspace, env)
-        assert status["mode"] == "profile" and not status["headed"], status
-        run_json(binary, ["browser", "headed", "on", "--agent-dir", str(agent)],
-                 workspace, env)
-        status = run_json(binary, ["browser", "status", "--agent-dir", str(agent)],
-                          workspace, env)
-        assert status["headed"] is True, status
-        run_json(binary, ["browser", "mode", "cdp", "--cdp", "9333",
-                          "--agent-dir", str(agent)], workspace, env)
-        status = run_json(binary, ["browser", "status", "--agent-dir", str(agent)],
-                          workspace, env)
-        assert status["mode"] == "cdp" and status["cdp"] == "9333", status
-        run_json(binary, ["browser", "cdp", "9444", "--agent-dir", str(agent)],
-                 workspace, env)
-        status = run_json(binary, ["browser", "status", "--agent-dir", str(agent)],
-                          workspace, env)
-        assert status["mode"] == "cdp" and status["cdp"] == "9444", status
+        auto_parts = res["env_auto"]["data"]["output"].split("|")
+        assert auto_parts[0] == "1", auto_parts
+        assert auto_parts[1] == "", auto_parts
+        assert auto_parts[2] == "1", auto_parts
+        assert norm(auto_parts[4]) == norm(fake_chrome), auto_parts
+        assert norm(auto_parts[5]) == norm(skill_dir), auto_parts
+        assert norm(auto_parts[6]).split(os.pathsep)[0] == norm(bin_dir), auto_parts
 
-        # Auto-connect environment includes executable, skills dir, PATH, and pinning.
-        run_json(binary, ["browser", "mode", "auto-connect", "--agent-dir", str(agent)],
-                 workspace, env)
-        env_auto = run_json(binary, ["browser", "env", "--agent-dir", str(agent)],
-                            workspace, env)["env"]
-        assert env_auto["AGENT_BROWSER_AUTO_CONNECT"] == "1", env_auto
-        assert env_auto["AGENT_BROWSER_PIN_TAB"] == "1", env_auto
-        assert norm(env_auto["AGENT_BROWSER_EXECUTABLE_PATH"]) == norm(fake_chrome), env_auto
-        assert norm(env_auto["AGENT_BROWSER_SKILLS_DIR"]) == norm(skill_dir), env_auto
-        assert norm(env_auto["PATH"]).split(os.pathsep)[0] == norm(bin_dir), env_auto
+        cdp_parts = res["env_cdp"]["data"]["output"].split("|")
+        assert cdp_parts[0] == "", cdp_parts
+        assert cdp_parts[1] == "9555", cdp_parts
+        assert cdp_parts[2] == "1", cdp_parts
 
-        # CDP environment selects the configured target.
-        env_cdp = run_json(binary, ["browser", "env", "--agent-dir", str(agent)],
-                           workspace, env)["env"]
-        run_json(binary, ["browser", "mode", "cdp", "--cdp", "9555",
-                          "--agent-dir", str(agent)], workspace, env)
-        env_cdp = run_json(binary, ["browser", "env", "--agent-dir", str(agent)],
-                           workspace, env)["env"]
-        assert env_cdp["AGENT_BROWSER_CDP"] == "9555", env_cdp
-        assert env_cdp["AGENT_BROWSER_PIN_TAB"] == "1", env_cdp
-        assert "AGENT_BROWSER_AUTO_CONNECT" not in env_cdp, env_cdp
+        iso_parts = res["env_iso"]["data"]["output"].split("|")
+        assert iso_parts[0] == "" and iso_parts[1] == "" and iso_parts[2] == "", iso_parts
+        assert iso_parts[3] == "1", iso_parts
 
-        # Isolated headed mode leaks no persistent target.
-        run_json(binary, ["browser", "mode", "isolated", "--agent-dir", str(agent)],
-                 workspace, env)
-        env_iso = run_json(binary, ["browser", "env", "--agent-dir", str(agent)],
-                           workspace, env)["env"]
-        assert env_iso["AGENT_BROWSER_HEADED"] == "1", env_iso
-        for key in ["AGENT_BROWSER_PROFILE", "AGENT_BROWSER_AUTO_CONNECT",
-                    "AGENT_BROWSER_CDP", "AGENT_BROWSER_PIN_TAB"]:
-            assert key not in env_iso, (key, env_iso)
-
-        # Dedicated profile directory and URL validation.
+        # Custom profile directory, URL validation, and safe reset when login window is closed.
         custom_profile = root / "custom-profile"
-        run_json(binary, ["browser", "profile-dir", str(custom_profile),
-                          "--agent-dir", str(agent)], workspace, env)
-        status = run_json(binary, ["browser", "status", "--agent-dir", str(agent)],
-                          workspace, env)
-        assert norm(status["profileDir"]) == norm(custom_profile), status
-        bad_login = run_cli(binary, ["browser", "login", "file:///etc/passwd",
-                                     "--agent-dir", str(agent)],
-                            workspace, env, expect=1)
-        assert "http(s)" in bad_login.stderr, bad_login.stderr
+        res2 = run_rpc(binary, agent, workspace, env, [
+            {"id": "cfg_prof", "type": "set_browser_config",
+             "profileDir": str(custom_profile)},
+            {"id": "bad_login", "type": "open_browser_login",
+             "url": "file:///etc/passwd"},
+            {"id": "bad_mode", "type": "set_browser_config", "mode": "nope"},
+        ])
+        assert res2["cfg_prof"]["success"], res2["cfg_prof"]
+        assert norm(res2["cfg_prof"]["data"]["profileDir"]) == norm(custom_profile), res2["cfg_prof"]
+        assert res2["bad_login"]["success"] is False and "http(s)" in res2["bad_login"]["error"], res2["bad_login"]
+        assert res2["bad_mode"]["success"] is False and "Invalid browser mode" in res2["bad_mode"]["error"], res2["bad_mode"]
 
-        # Reset clears the configured profile when the login window is closed.
-        status = run_json(binary, ["browser", "status", "--agent-dir", str(agent)],
-                          workspace, env)
         expected_mode = "isolated"
-        if not status["loginWindowOpen"]:
-            run_json(binary, ["browser", "mode", "profile", "--agent-dir", str(agent)],
-                     workspace, env)
-            expected_mode = "profile"
+        if not res2["cfg_prof"]["data"]["loginWindowOpen"]:
             custom_profile.mkdir(parents=True, exist_ok=True)
             marker = custom_profile / "marker.txt"
             marker.write_text("login data", encoding="utf-8")
-            run_json(binary, ["browser", "reset", "--agent-dir", str(agent)],
-                     workspace, env)
+            res3 = run_rpc(binary, agent, workspace, env, [
+                {"id": "set_prof", "type": "set_browser_config", "mode": "profile"},
+                {"id": "reset", "type": "reset_browser_profile"},
+            ])
+            assert res3["set_prof"]["success"] and res3["reset"]["success"], res3
             assert custom_profile.is_dir() and not marker.exists()
+            expected_mode = "profile"
         else:
             print("  (skipping reset mutation because port 19222 is in use)")
 
-        # Invalid mode is rejected and settings.json is valid JSON.
-        bad_mode = run_cli(binary, ["browser", "mode", "bogus",
-                                    "--agent-dir", str(agent)],
-                           workspace, env, expect=1)
-        assert "Invalid browser mode" in bad_mode.stderr, bad_mode.stderr
         settings = json.loads((agent / "settings.json").read_text(encoding="utf-8"))
         assert settings["browser"]["mode"] == expected_mode, settings
 
@@ -212,74 +215,7 @@ def main():
         assert len(browser_checks) == 1, doctor["checks"]
         assert browser_checks[0]["status"] == "ok", browser_checks[0]
 
-        # RPC browser status/config commands round-trip and persist.
-        (agent / "models.json").write_text(json.dumps({"providers": {
-            "local-test": {
-                "api": "openai-completions",
-                "apiKey": "test",
-                "baseUrl": "http://127.0.0.1:9/v1",
-                "models": [{"id": "cli"}],
-            }
-        }}), encoding="utf-8")
-        rpc_commands = "\n".join([
-            json.dumps({"id": "b1", "type": "get_browser_status"}),
-            json.dumps({"id": "b2", "type": "set_browser_config",
-                        "mode": "isolated", "headed": True, "cdp": "9666"}),
-            json.dumps({"id": "b3", "type": "get_browser_status"}),
-            json.dumps({"id": "b5", "type": "set_browser_config",
-                        "mode": "cdp", "cdp": "9777"}),
-            json.dumps({"id": "b6", "type": "bash",
-                        "command": "printf '%s|%s' \"$AGENT_BROWSER_CDP\" \"$AGENT_BROWSER_PIN_TAB\""}),
-        ]) + "\n"
-        rpc = subprocess.run(
-            [str(binary), "--mode", "rpc", "--no-mcp", "--agent-dir", str(agent),
-             "--model", "local-test/cli"],
-            cwd=str(workspace),
-            env=env,
-            input=rpc_commands,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=30,
-        )
-        if rpc.returncode != 0:
-            raise AssertionError("RPC exited %d:\n%s\n%s" % (
-                rpc.returncode, rpc.stdout, rpc.stderr))
-        rpc_by_id = {}
-        for line in rpc.stdout.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            record = json.loads(line)
-            if record.get("type") == "response":
-                rpc_by_id[record.get("id")] = record
-        assert rpc_by_id["b1"]["success"], rpc_by_id["b1"]
-        assert rpc_by_id["b1"]["data"]["mode"] == expected_mode, rpc_by_id["b1"]
-        assert rpc_by_id["b2"]["success"], rpc_by_id["b2"]
-        assert rpc_by_id["b2"]["data"]["mode"] == "isolated", rpc_by_id["b2"]
-        assert rpc_by_id["b2"]["data"]["headed"] is True, rpc_by_id["b2"]
-        assert rpc_by_id["b3"]["data"]["cdp"] == "9666", rpc_by_id["b3"]
-        assert rpc_by_id["b5"]["success"], rpc_by_id["b5"]
-        assert rpc_by_id["b6"]["success"], rpc_by_id["b6"]
-        assert "9777|1" in rpc_by_id["b6"]["data"]["output"], rpc_by_id["b6"]
-
-        # Invalid RPC browser mode fails cleanly.
-        bad_rpc = subprocess.run(
-            [str(binary), "--mode", "rpc", "--no-mcp", "--agent-dir", str(agent),
-             "--model", "local-test/cli"],
-            cwd=str(workspace),
-            env=env,
-            input=json.dumps({"id": "b4", "type": "set_browser_config", "mode": "nope"}) + "\n",
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=30,
-        )
-        responses = [json.loads(line) for line in bad_rpc.stdout.splitlines() if line.strip()]
-        b4 = next(r for r in responses if r.get("id") == "b4")
-        assert b4["success"] is False and "Invalid browser mode" in b4["error"], b4
-
-    print("Browser CLI, env, reset, doctor, and RPC checks OK")
+    print("Browser env, reset, doctor, and RPC checks OK")
 
 
 if __name__ == "__main__":

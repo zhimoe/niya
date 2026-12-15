@@ -18,7 +18,7 @@ Niya 是基于 Nim（`>= 2.4.0`，`--mm:yrc`、`--threads:on`、`-d:ssl`）开�
   - 子 Agent 批量 / steer / 提问（macOS/Linux）：`python3 tests/check_subagent_advanced.py "$PWD/niya"`
   - Goal Mode 与 Hooks（macOS/Linux）：`python3 tests/check_goal_hooks.py "$PWD/niya"`
   - ACP / HTTP 适配器（全平台）：`python3 tests/check_acp.py "$PWD/niya"`、`python3 tests/check_http.py "$PWD/niya"`
-  - 浏览器控制 CLI/RPC（全平台）：`python3 tests/check_browser.py "$PWD/niya"`
+  - 浏览器环境与 RPC 控制（全平台）：`python3 tests/check_browser.py "$PWD/niya"`
   - 跨进程后台 Shell 任务（全平台）：`python3 tests/check_cross_process_tasks.py "$PWD/niya"`
   - Windows 原生控制台：`python tests/check_windows_console.py .\niya.exe`
 

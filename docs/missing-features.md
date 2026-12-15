@@ -17,7 +17,7 @@
 | 图片提示输入 | 已有 | 已有 | 已有 | 已有（支持纯图无文本提示） | 已有（`prompt(..., images = ...)`） |
 | 独立侧问 `/btw` 与跨工作区搜索 | 已有（`/btw`、`/resume --all`、`/search --all`） | 已有（`btw`、`search_sessions`） | 已有（`_niya/btw`、`_niya/search_sessions`） | 已有（`POST /btw`、`GET /v1/sessions/search`） | 已有（`askSideQuestion`、`searchSessions`） |
 | `--output-schema` / `--output-file` | 仅 `-p` / `--mode json` | 静默忽略 | N/A | N/A | N/A |
-| 浏览器控制（`agent-browser` 环境、登录配置与连接） | 已有（`/browser`） | 已有（`get_browser_status`/`set_browser_config`/`connect_browser`/`open_browser_login`/`reset_browser_profile`/`open_browser_debug`） | 未暴露（ACP 下 Shell 子进程仍继承浏览器环境） | 已有（`GET /v1/browser`、`POST /v1/browser/{config,connect,open-login,reset,debug}`） | 已有（`browserStatusJson`/`setBrowserConfig`/`connectBrowser`/`openBrowserLogin`/`resetBrowserProfile`/`openBrowserDebug`） |
+| 浏览器控制（`agent-browser` 环境、登录配置与连接） | 仅保留内部环境注入（无 `/browser` 命令） | 已有（`get_browser_status`/`set_browser_config`/`connect_browser`/`open_browser_login`/`reset_browser_profile`/`open_browser_debug`） | 未暴露（ACP 下 Shell 子进程仍继承浏览器环境） | 已有（`GET /v1/browser`、`POST /v1/browser/{config,connect,open-login,reset,debug}`） | 已有（`browserStatusJson`/`setBrowserConfig`/`connectBrowser`/`openBrowserLogin`/`resetBrowserProfile`/`openBrowserDebug`） |
 
 ---
 
