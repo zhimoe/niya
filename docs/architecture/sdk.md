@@ -67,7 +67,7 @@ let models = agent.listModels()
 let result = agent.rewind(entryId, files = true, force = false)
 ```
 
-`rewind` uses the same file-snapshot sidecar as the CLI/TUI. `prompt` uses literal text; it does not expand `@file` references. Read or attach files explicitly.
+`rewind` uses the same file-snapshot sidecar as the CLI/TUI. `prompt` uses literal text; it does not expand `@file` references. Read or attach files explicitly. Background shell tasks started through the SDK remain in-process workers (they are stopped and their logs cleaned on `close`); persistent cross-process task supervision is used by the CLI, TUI, ACP, RPC, and HTTP runtimes that can re-execute the Niya binary.
 
 ## Goals
 
@@ -81,6 +81,21 @@ agent.cancelGoal()
 ```
 
 The verifier is a zero-tool model call. Goal state is stored in `<session>.jsonl.goal`; `persist = false` keeps it in memory. Tool output and verifier evidence use the same taint and redaction policy as normal prompts.
+
+## Browser automation
+
+Browser settings mirror the `browser` object in user-scoped `settings.json`:
+
+```nim
+let status = agent.browserStatusJson()  # mode, profileDir, chrome, agentBrowser, remoteDebugReady, ...
+discard agent.setBrowserConfig(%*{"mode": "profile", "headed": true, "cdp": "9333"})
+discard agent.connectBrowser()          # authorize auto-connect against running Chrome
+discard agent.openBrowserLogin("https://example.com")
+discard agent.resetBrowserProfile()
+discard agent.openBrowserDebug()
+```
+
+`setBrowserConfig` validates the mode, resolves relative paths against the agent workspace, persists user settings, and raises `ValueError` on invalid input or `IOError` when saving or connecting fails. Mutating calls require an idle agent, like other session operations. Model `bash`/`powershell` calls automatically inherit the resulting `AGENT_BROWSER_*` environment.
 
 ## Relationship to ACP and HTTP
 

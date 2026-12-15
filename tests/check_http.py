@@ -563,6 +563,18 @@ def main():
                                         token="test-token", body={"mode": "auto"})
             assert status == 200 and mode_resp["mode"] == "auto", (status, mode_resp)
 
+            status, browser_resp = request(port, "GET", "/v1/browser", token="test-token")
+            assert status == 200 and browser_resp["mode"] == "auto-connect", (status, browser_resp)
+            status, browser_resp = request(port, "POST", "/v1/browser/config", token="test-token",
+                                           body={"mode": "profile", "headed": True, "cdp": "9333"})
+            assert (status == 200 and browser_resp["mode"] == "profile"
+                    and browser_resp["headed"] is True and browser_resp["cdp"] == "9333"), (status, browser_resp)
+            saved_settings = json.loads((agent / "settings.json").read_text(encoding="utf-8"))
+            assert saved_settings["browser"]["mode"] == "profile", saved_settings
+            status, browser_err = request(port, "POST", "/v1/browser/config", token="test-token",
+                                          body={"mode": "bogus"})
+            assert status == 400 and "Invalid browser mode" in browser_err["error"], (status, browser_err)
+
             status, plan_resp = request(port, "POST", f"/v1/sessions/{session_id}/plan/enter",
                                         token="test-token")
             assert status == 200 and plan_resp["plan"]["active"] is True, (status, plan_resp)

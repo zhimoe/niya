@@ -1,7 +1,7 @@
 # Environment diagnostics (`niya doctor`) and Shell completion generators (`niya completions`).
 
 import std/[json, net, options, os, osproc, strutils, tables]
-import ./[types, config, provider, tools, mcp, worktree, release_info]
+import ./[types, config, provider, tools, mcp, worktree, release_info, browser]
 
 type
   DoctorCheck* = object
@@ -158,7 +158,39 @@ proc runDoctorChecks*(cwd, agentDir: string, projectTrusted: bool,
       "Direct connection (no proxy configured)" & (if noProxy.len > 0: " (NO_PROXY=" & noProxy & ")" else: "")
   result.add(DoctorCheck(name: "network_proxy", status: "ok", detail: proxyDetail))
 
-  # 7. MCP servers
+  # 7. Browser automation (agent-browser)
+  let browserCfg = cfg.settings.browser
+  let browserStat = browserStatus(cfg.agentDir, browserCfg)
+  var browserParts = @["mode=" & browserStat.mode]
+  if browserStat.chrome.len > 0:
+    browserParts.add("chrome=" & browserStat.chrome)
+  else:
+    browserParts.add("chrome=not found")
+  if browserStat.agentBrowser.len > 0:
+    browserParts.add("agent-browser=" & browserStat.agentBrowser)
+  else:
+    browserParts.add("agent-browser=not installed")
+  if browserStat.remoteDebugReady:
+    browserParts.add("remoteDebug=" & browserStat.remoteDebugPort &
+      (if browserStat.remoteDebugBrowser.len > 0: " (" & browserStat.remoteDebugBrowser & ")" else: ""))
+  if browserStat.loginWindowOpen:
+    browserParts.add("loginWindow=open(" & DedicatedBrowserPort & ")")
+  var browserState = "ok"
+  var browserHint = ""
+  if browserStat.chrome.len == 0:
+    browserState = "warn"
+    browserHint = "Install Chrome/Chromium/Edge or set browser.executablePath / AGENT_BROWSER_EXECUTABLE_PATH."
+  elif browserStat.agentBrowser.len == 0:
+    browserState = "warn"
+    browserHint = "Install agent-browser in " & (cfg.agentDir / "bin") & " or add it to PATH."
+  elif browserStat.mode == "auto-connect" and not browserStat.remoteDebugReady:
+    browserState = "warn"
+    browserHint = "Open " & ChromeDebugURL &
+      " in Chrome, enable remote debugging, then run `niya browser connect`."
+  result.add(DoctorCheck(name: "browser", status: browserState,
+    detail: browserParts.join(", "), hint: browserHint))
+
+  # 8. MCP servers
   let toolReg = newToolRegistry(cfg.settings.defaultTools)
   let mgr = newMcpManager(cfg, toolReg, connectNow = checkMcp)
   defer: mgr.closeAll()
@@ -210,7 +242,7 @@ proc formatDoctorReport*(checks: seq[DoctorCheck]): string =
 
 proc generateShellCompletions*(shell: string): string =
   ## Generate shell autocompletion script for bash, zsh, or fish.
-  const subcmds = "serve log rewind checkpoint mcp auth doctor completions"
+  const subcmds = "serve log rewind checkpoint browser mcp auth doctor completions"
   const flags = "-p --print --mode --no-alt-screen --max-turns --max-cost --timeout --output-schema --output-file --goal -m --model --provider --api-key --thinking --list-models -c --continue -r --resume --session --session-id --fork --session-dir --no-session -n --name -t --tools --no-tools --subagents --no-mcp --skill --no-skills --prompt-template --no-prompt-templates --no-context-files --system-prompt --append-system-prompt -a --approve -na --no-approve --security --sandbox --yolo --agent-dir --acp -v --version -h --help"
 
   case shell.toLowerAscii().strip()
@@ -246,6 +278,9 @@ _niya_completions() {
     mcp)
       COMPREPLY=( $(compgen -W "list add remove login logout enable disable reconnect" -- "$cur") )
       return 0 ;;
+    browser)
+      COMPREPLY=( $(compgen -W "status mode cdp headed profile-dir executable-path env connect login reset debug" -- "$cur") )
+      return 0 ;;
     auth)
       COMPREPLY=( $(compgen -W "login logout check" -- "$cur") )
       return 0 ;;
@@ -276,6 +311,7 @@ _niya() {
     'log:Show the session tree'
     'rewind:Restore conversation branch and tracked files'
     'checkpoint:Export or import portable session checkpoints'
+    'browser:Manage agent-browser connection, profile, and login persistence'
     'mcp:Manage MCP servers and OAuth credentials'
     'auth:Manage provider API credentials'
     'doctor:Run environment, sandbox, TLS, and auth diagnostics'
@@ -317,6 +353,7 @@ _niya() {
         mcp) _values 'action' list add remove login logout enable disable reconnect ;;
         auth) _values 'action' login logout check ;;
         checkpoint) _values 'action' export import ;;
+        browser) _values 'action' status mode cdp headed profile-dir executable-path env connect login reset debug ;;
         doctor) _arguments '--json[Emit JSON report]' '--check-mcp[Probe live MCP connections]' '--agent-dir[Override agent dir]:dir:_directories' ;;
       esac
       ;;
@@ -331,6 +368,7 @@ complete -c niya -n "__fish_use_subcommand" -a "serve" -d "Start local HTTP API 
 complete -c niya -n "__fish_use_subcommand" -a "log" -d "Show the session tree"
 complete -c niya -n "__fish_use_subcommand" -a "rewind" -d "Restore conversation branch and tracked files"
 complete -c niya -n "__fish_use_subcommand" -a "checkpoint" -d "Export or import portable session checkpoints"
+complete -c niya -n "__fish_use_subcommand" -a "browser" -d "Manage agent-browser connection and profile"
 complete -c niya -n "__fish_use_subcommand" -a "mcp" -d "Manage MCP servers"
 complete -c niya -n "__fish_use_subcommand" -a "auth" -d "Manage provider credentials"
 complete -c niya -n "__fish_use_subcommand" -a "doctor" -d "Run environment diagnostics"
@@ -340,6 +378,7 @@ complete -c niya -n "__fish_seen_subcommand_from completions" -a "bash zsh fish"
 complete -c niya -n "__fish_seen_subcommand_from mcp" -a "list add remove login logout enable disable reconnect"
 complete -c niya -n "__fish_seen_subcommand_from auth" -a "login logout check"
 complete -c niya -n "__fish_seen_subcommand_from checkpoint" -a "export import"
+complete -c niya -n "__fish_seen_subcommand_from browser" -a "status mode cdp headed profile-dir executable-path env connect login reset debug"
 complete -c niya -n "__fish_seen_subcommand_from doctor" -l json -d "Output JSON"
 complete -c niya -n "__fish_seen_subcommand_from doctor" -l check-mcp -d "Test live MCP connections"
 

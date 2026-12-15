@@ -19,7 +19,7 @@ niya serve --workspace /path/to/repo --port 0 --print-ready \
 - 默认监听回环。非回环地址须同时指定 `--host` 和 `--allow-remote`，需要 TLS 反向代理。审批或提问应答只接受回环来源。保留 Host、Origin 检查。
 - 可重复传 `--add-dir <dir>`，作为允许的会话 cwd 和运行时附加目录。使用 `--parent-pid <pid>` 检测宿主退出，或用 `--exit-on-stdin-close` 监测专用管道 EOF。主动停止用 `POST /v1/admin/shutdown`，POSIX 也可发送 SIGTERM。
 - `GET /v1/health` 免认证，返回 status、version、protocolVersion 和 capabilities 路径。其他路由都需要 `Authorization: Bearer <token>`。JSON 请求使用 UTF-8。
-- `GET /v1/capabilities` 返回 protocolVersion、niyaVersion、workspace、additionalDirs、subagentsEnabled、features、limits。按功能名启用 UI，子代理还需 `--subagents`。默认 8 个活跃会话，可用 `--max-sessions` 调整。请求体上限 8 MiB，每会话最多 32 个 SSE 订阅，历史窗口 512 条，单订阅队列 256 条。
+- `GET /v1/capabilities` 返回 protocolVersion、niyaVersion、workspace、additionalDirs、subagentsEnabled、features、limits。按功能名启用 UI，子代理还需 `--subagents`，浏览器控制对应 `browser`。默认 8 个活跃会话，可用 `--max-sessions` 调整。请求体上限 8 MiB，每会话最多 32 个 SSE 订阅，历史窗口 512 条，单订阅队列 256 条。
 - 错误体形如 `{"error":"Session is busy","code":"busy"}`。常见错误包括 400 invalid_request、401 unauthorized、403 outside_workspace / forbidden、404 not_found、405 unsupported、409 busy / not_running / session_locked、422 not_a_git_worktree、429 或 503 queue_full、500 internal。
 
 ## 会话与资源
@@ -31,6 +31,12 @@ niya serve --workspace /path/to/repo --port 0 --print-ready \
 | GET /v1/sessions/history?cwd=… | 按工作区列出历史。search 继续支持 q、all 与 limit，默认 50，最大 200。 |
 | GET /v1/events | 全局 SSE。初次及活跃会话描述符变化时发送 `{"type":"sessions","sessions":[...]}`，约每 250 ms 合并变化，15 秒保活。客户端替换列表。逐条事件用会话流。 |
 | GET /v1/providers | provider 的 id、name、baseUrl（仅 origin）、configured。不返回鉴权材料。模型列表沿用 /v1/models。 |
+| GET /v1/browser | 浏览器配置与就绪状态：mode、headed、cdp、profileDir、defaultProfileDir、chrome、agentBrowser、loginWindowOpen、remoteDebugReady，以及就绪时的 remoteDebugPort/remoteDebugBrowser。 |
+| POST /v1/browser/config | 更新用户级 `settings.json` 的 `browser` 对象。可传 mode、headed、cdp、profileDir、executablePath；相对路径基于 workspace 解析。返回更新后的状态；无效值返回 400。 |
+| POST /v1/browser/connect | 对运行中的 Chrome 执行 agent-browser 授权握手（最长约 30 秒）。成功后 mode 切为 auto-connect；未开启远程调试或缺少 CLI 时返回 409 conflict。响应附带 output 与 settingsSaved。 |
+| POST /v1/browser/open-login | 传可选 `{"url":"https://..."}`，以专用 profile 和远程调试端口 19222 启动 Chrome/Edge 登录窗口；非 http(s) URL 返回 409。 |
+| POST /v1/browser/reset | 登录窗口未打开时关闭 agent-browser daemon 并清空专用 profile。返回更新后的状态。 |
+| POST /v1/browser/debug | 将 `chrome://inspect/#remote-debugging` 写入系统剪贴板并前置 Chrome；返回 copied、clipboard、chrome、url。 |
 
 会话文件必须位于配置的 sessionsRoot 内，并归属于文件头 cwd 对应的存储目录。cwd 另行校验工作区边界。重复打开沿用 JSONL 单写锁。宿主维护归档、配置文件和凭据，可用 `--agent-dir` 隔离配置，auth.json 使用 0600 权限。
 

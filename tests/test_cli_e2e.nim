@@ -29,6 +29,28 @@ suite "End-to-End CLI Binary + Live Local HTTP SSE Provider + Live Streamable HT
         echo output
         check status == 0
 
+  test "Browser CLI, environment, profile reset, doctor, and RPC controls":
+    let pythonExe = findExe("python3")
+    let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)
+    if pythonExe.len == 0 or not fileExists(niyaBin):
+      echo "  (Skipping browser E2E test: requires python3 and compiled ./niya)"
+    else:
+      let fixture = getCurrentDir() / "tests" / "check_browser.py"
+      let (output, status) = execCmdEx(quoteShellCommand([pythonExe, fixture, niyaBin]))
+      if status != 0: echo output
+      check status == 0
+
+  test "Persistent cross-process background shell tasks survive process exit and stop remotely":
+    let pythonExe = findExe("python3")
+    let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)
+    if pythonExe.len == 0 or not fileExists(niyaBin):
+      echo "  (Skipping cross-process task E2E test: requires python3 and compiled ./niya)"
+    else:
+      let fixture = getCurrentDir() / "tests" / "check_cross_process_tasks.py"
+      let (output, status) = execCmdEx(quoteShellCommand([pythonExe, fixture, niyaBin]))
+      if status != 0: echo output
+      check status == 0
+
   test "HTTP MCP OAuth discovery, PKCE login, credential refresh and connection management":
     let pythonExe = findExe("python3")
     let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)

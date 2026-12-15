@@ -4,7 +4,7 @@ import std/[algorithm, atomics, base64, json, monotimes, options, os, osproc, se
 when not defined(windows):
   from std/posix import STDOUT_FILENO, SIGTERM, SIGHUP, write, exitnow, signal
 from std/unicode import toLower
-import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, event_json, terminal_io, keybindings, editor, markdown, viewport, utf8, release_info, herdr, program_status, workspace_diff, subagents, subagent_profiles, rewind, taint, goal, plan_state, session_ops, turn_runner, jsonschema, shell_tasks]
+import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, event_json, terminal_io, keybindings, editor, markdown, viewport, utf8, release_info, herdr, program_status, workspace_diff, subagents, subagent_profiles, rewind, taint, goal, plan_state, session_ops, turn_runner, jsonschema, shell_tasks, browser]
 
 type
   DraftImage = object
@@ -155,6 +155,7 @@ proc buildSlashCommandDefs*(rt: AgentRuntime): seq[SlashCommandDef] =
     SlashCommandDef(name: "goal", argumentHint: "[condition|cancel|pause|resume]", description: "Arm a verified completion goal", source: "builtin"),
     SlashCommandDef(name: "tasks", argumentHint: "[run <command>|list|log <id>|stop <id>]", description: "Run and inspect background shell tasks", source: "builtin"),
     SlashCommandDef(name: "shell", argumentHint: "[command]", description: "Temporarily hand the terminal to an interactive shell or TTY command", source: "builtin"),
+    SlashCommandDef(name: "browser", argumentHint: "[status|mode <mode>|connect|login [url]|reset|debug]", description: "Manage agent-browser connection, profile, and login persistence", source: "builtin"),
     SlashCommandDef(name: "add-dir", argumentHint: "[path]", description: "List or authorize additional workspace root directories", source: "builtin"),
     SlashCommandDef(name: "agents", argumentHint: "[list|send <id> <task>|steer <id> <task>|answer <id> <text>|stop <id>|merge <id>|discard <id>|report <id>]", description: "List, message, steer, answer, stop, merge/discard worktree, or inspect subagents", source: "builtin"),
     SlashCommandDef(name: "fork", argumentHint: "[entryId]", description: "Fork conversation into a new session", source: "builtin"),
@@ -1963,6 +1964,7 @@ const helpSections: seq[HelpSection] = @[
     ("/goal · /agents", "Run a verified goal or manage subagents"),
     ("/tasks [run <command>]", "Start, view, or stop background shell tasks"),
     ("/shell [command]", "Hand over the terminal to an interactive shell or TTY app"),
+    ("/browser [status|connect|login|reset]", "Manage agent-browser connection, profile, and login persistence"),
     ("/add-dir [path]", "List or authorize additional workspace root directories"),
     ("/diff", "Show staged, unstaged, and untracked changes"),
     ("/copy [last|code|diff|N]", "Copy a reply, code block, or edit diff"),
@@ -2395,6 +2397,145 @@ proc reloadRuntimeResources(rt: AgentRuntime, vp: DockViewport) =
     lines.add("    " & styleWarning("! " & d))
   vp.printAboveDock(lines)
 
+proc handleBrowserCommand*(rt: AgentRuntime, vp: DockViewport, argStr: string): bool =
+  ## Handle `/browser` status and configuration in the interactive TUI.
+  let parts = argStr.strip().splitWhitespace()
+  let action = if parts.len > 0: parts[0].toLowerAscii() else: "status"
+  let restWords = if parts.len > 1: parts[1 .. ^1] else: @[]
+  let rest = restWords.join(" ")
+
+  proc statusLines(st: BrowserStatus): seq[string] =
+    result = @[]
+    for line in formatBrowserStatusLines(st):
+      result.add("  " & line)
+    if not rt.security.isNil and rt.security.sandboxMode != sandboxOff:
+      result.add("  " & styleWarning("! Browser automation requires sandbox off (current: " &
+        $rt.security.sandboxMode & ")."))
+
+  proc emitStatus(st: BrowserStatus) =
+    var lines = @["  " & styleBold("Browser")]
+    lines.add(statusLines(st))
+    vp.printAboveDock(lines)
+
+  proc saveAndReport(next: BrowserSettings, message: string) =
+    if not saveBrowserSettings(rt.cfg.agentDir, next):
+      vp.printAboveDock("  " & styleError("Failed to update browser settings in " &
+        (rt.cfg.agentDir / "settings.json")))
+      return
+    rt.cfg.settings.browser = normalizeBrowserSettings(next)
+    var lines = @["  " & styleSuccess("✓ " & message)]
+    lines.add(statusLines(browserStatus(rt.cfg.agentDir, rt.cfg.settings.browser)))
+    vp.printAboveDock(lines)
+
+  case action
+  of "status":
+    emitStatus(browserStatus(rt.cfg.agentDir, rt.cfg.settings.browser))
+  of "mode":
+    if restWords.len == 0:
+      vp.printAboveDock("  Browser mode: " & rt.cfg.settings.browser.mode)
+    else:
+      let mode = restWords[0].toLowerAscii()
+      if mode notin BrowserModes:
+        vp.printAboveDock("  " & styleError("Invalid browser mode '" & restWords[0] &
+          "' (expected auto-connect, profile, cdp, or isolated)"))
+      else:
+        var next = rt.cfg.settings.browser
+        next.mode = mode
+        if restWords.len > 1 and mode == "cdp":
+          next.cdp = restWords[1]
+        saveAndReport(next, "Browser mode set to " & mode)
+  of "cdp":
+    if restWords.len == 0:
+      vp.printAboveDock("  CDP target: " & (if rt.cfg.settings.browser.cdp.len > 0:
+        rt.cfg.settings.browser.cdp else: DefaultCdpPort))
+    else:
+      var next = rt.cfg.settings.browser
+      next.mode = "cdp"
+      next.cdp = restWords[0]
+      saveAndReport(next, "CDP target set to " & next.cdp)
+  of "headed":
+    if restWords.len == 0:
+      vp.printAboveDock("  Headed mode: " & (if rt.cfg.settings.browser.headed: "on" else: "off"))
+    else:
+      let lowered = restWords[0].toLowerAscii()
+      var value = false
+      if lowered in ["on", "true", "yes", "1"]:
+        value = true
+      elif lowered in ["off", "false", "no", "0"]:
+        value = false
+      else:
+        vp.printAboveDock("  " & styleError("Usage: /browser headed [on|off]"))
+        return true
+      var next = rt.cfg.settings.browser
+      next.headed = value
+      saveAndReport(next, "Headed mode " & (if value: "enabled" else: "disabled"))
+  of "profile-dir":
+    if rest.len == 0:
+      vp.printAboveDock("  Profile Dir: " & effectiveBrowserProfileDir(rt.cfg.agentDir,
+        rt.cfg.settings.browser))
+    else:
+      var next = rt.cfg.settings.browser
+      if rest.toLowerAscii() in ["clear", "default"]:
+        next.profileDir = ""
+      else:
+        next.profileDir = resolvePathFrom(rest, rt.cfg.cwd)
+      saveAndReport(next, "Browser profile directory updated")
+  of "connect":
+    vp.printAboveDock("  " & styleBrand("Waiting for Chrome authorization... Click Allow in Chrome if prompted."))
+    if vp.fullScreen:
+      vp.setWorkingStatus("Connecting Chrome")
+      vp.flushPaint(immediate = true)
+    let res = connectChrome(rt.cfg.agentDir, rt.cfg.settings.browser)
+    if vp.fullScreen:
+      vp.setWorkingStatus()
+    if not res.ok:
+      vp.printAboveDock("  " & styleError(res.error))
+    else:
+      var next = rt.cfg.settings.browser
+      next.mode = "auto-connect"
+      let saved = saveBrowserSettings(rt.cfg.agentDir, next)
+      if saved:
+        rt.cfg.settings.browser = normalizeBrowserSettings(next)
+      var lines = @["  " & styleSuccess("✓ Connected to Chrome via agent-browser (mode: auto-connect).")]
+      if res.output.len > 0:
+        lines.add("  " & styleMuted(res.output))
+      if not saved:
+        lines.add("  " & styleWarning("Could not save browser settings."))
+      lines.add(statusLines(browserStatus(rt.cfg.agentDir, rt.cfg.settings.browser)))
+      vp.printAboveDock(lines)
+  of "login":
+    let res = openBrowserForLogin(rt.cfg.agentDir, rt.cfg.settings.browser, rest)
+    if not res.ok:
+      vp.printAboveDock("  " & styleError(res.error))
+    else:
+      var lines = @["  " & styleSuccess("✓ Opened dedicated browser login window.")]
+      lines.add("  " & styleMuted("Sign in once; future browser tasks reuse " &
+        effectiveBrowserProfileDir(rt.cfg.agentDir, rt.cfg.settings.browser) & "."))
+      lines.add(statusLines(browserStatus(rt.cfg.agentDir, rt.cfg.settings.browser)))
+      vp.printAboveDock(lines)
+  of "reset":
+    let res = resetBrowserProfile(rt.cfg.agentDir, rt.cfg.settings.browser)
+    if not res.ok:
+      vp.printAboveDock("  " & styleError(res.error))
+    else:
+      var lines = @["  " & styleSuccess("✓ Cleared browser profile directory.")]
+      lines.add(statusLines(browserStatus(rt.cfg.agentDir, rt.cfg.settings.browser)))
+      vp.printAboveDock(lines)
+  of "debug":
+    let res = openChromeDebugPage(rt.cfg.settings.browser)
+    if not res.ok:
+      vp.printAboveDock("  " & styleError(res.error))
+    else:
+      var line = "✓ Copied " & ChromeDebugURL & " to the clipboard"
+      if not res.copied:
+        line.add(" (clipboard unavailable)")
+      vp.printAboveDock(@["  " & styleSuccess(line & "."),
+        "  " & styleMuted("Paste it into Chrome's address bar, enable remote debugging, and click Allow when prompted.")])
+  else:
+    vp.printAboveDock("  " & styleWarning(
+      "Usage: /browser [status|mode <mode>|cdp <target>|headed on|off|profile-dir <dir>|connect|login [url]|reset|debug]"))
+  true
+
 proc handleAgentsCommand*(rt: AgentRuntime, vp: DockViewport, arg: string,
                           turnActive = false): bool =
   ## Handle `/agents` while idle or from an active turn's input loop.
@@ -2707,7 +2848,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
                          noAltScreen = false): int =
   ## Run the interactive editor in a fixed viewport or the terminal's regular scrollback.
   installCtrlCHandler()
-  rt.shellTasks = newShellTaskManager()
+  rt.shellTasks = newShellTaskManager(shellTaskStoreDir(rt.cfg.agentDir, rt.cfg.cwd))
   rt.toolRegistry.enableShellTaskParameters()
   defer:
     rt.shellTasks.close()
@@ -3544,7 +3685,9 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
               of mcsFailed: styleError($sess.state)
               else: styleMuted($sess.state)
             lines.add("  • " & styleBold(sname) & " [" & stColor & ", " & $sess.config.transportKind &
-                      ", exposure=" & $sess.config.exposure & ", tools=" & $sess.remoteTools.len & "]")
+                      ", exposure=" & $sess.config.exposure &
+                      (if sess.config.lazy: ", lazy" else: "") &
+                      ", tools=" & $sess.remoteTools.len & "]")
             if sess.lastError.len > 0:
               lines.add("    " & styleError($sess.failureKind & ": " & sess.lastError))
           lines.add("")
@@ -3877,6 +4020,8 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
             vp.printAboveDock(lines)
         else:
           vp.printAboveDock("  Usage: /tasks [run <command>|list|log <id>|stop <id>]")
+      of "/browser":
+        discard handleBrowserCommand(rt, vp, arg)
       of "/agents":
         discard handleAgentsCommand(rt, vp, arg)
       of "/shell", "/pty":

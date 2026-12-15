@@ -7,7 +7,7 @@ when defined(windows):
 else:
   from std/posix import kill, Pid, SIGTERM, signal, ESRCH
 import ./[question_json, file_snapshots, skills, process_io, types, config, trust, provider, session, agent, runtime_factory, event_json,
-          state_json, release_info, rewind, utf8, cli_options, session_ops, workspace_diff, subagents, mcp]
+          state_json, release_info, rewind, utf8, cli_options, session_ops, workspace_diff, subagents, mcp, browser, shell_tasks]
 
 const
   SseHistoryLimit* = 512
@@ -812,7 +812,8 @@ proc buildHttpSession(state: ServeState, cwd: string, existingSessionPath = "", 
     toolOverrides: @[],
     noMcp: state.opts.noMcp,
     subagentsEnabled: state.opts.subagentsEnabled,
-    maxTurns: 0
+    maxTurns: 0,
+    shellTaskStoreDir: shellTaskStoreDir(cfg.agentDir, cwd)
   )
   var bundle: RuntimeBundle = nil
   try:
@@ -1031,7 +1032,7 @@ proc capabilities(opts: ServeOptions): JsonNode =
     "features":["sessions.resume","sessions.rename","sessions.search","sessions.history",
       "sessions.delete","sessions.export","entries","state","snapshot","steer","followup","queue",
       "dialogs.permissions","dialogs.questions","changes.workspace","changes.session",
-      "rewind","usage","images","plan","tasks","subagents.partial","providers","resources","resources.toggle","events"],
+      "rewind","usage","images","plan","tasks","subagents.partial","providers","resources","resources.toggle","events","browser"],
     "limits":{"maxSessions":opts.maxSessions,"sseHistory":SseHistoryLimit,
       "sseQueue":SseSubscriberQueueSize,"maxSubscribers":MaxSseSubscribersPerSession,
       "maxBodyBytes":8388608,"permissionTimeoutMs":opts.timeout * 1000}}
@@ -1051,6 +1052,128 @@ proc globalEvents(state: ServeState, req: Request) {.async.} =
       ping = epochTime()
     await sleepAsync(250)
   req.client.close()
+
+type
+  BrowserHttpJob = ref object
+    agentDir, workspace, action: string
+    payload: JsonNode
+    done: Atomic[bool]
+    status: int
+    body: string
+    errorMsg: string
+
+proc runBrowserHttpAction(agentDir, workspace, action: string, payload: JsonNode):
+    tuple[status: int, body: string] =
+  let cfg = loadConfigBundle(workspace, agentDir, projectTrusted = false, loadContext = false)
+  case action
+  of "status":
+    let st = browserStatus(cfg.agentDir, cfg.settings.browser)
+    (200, encodeJsonUtf8(browserStatusToJson(st)))
+  of "config":
+    let parsed = applyBrowserConfigJson(cfg.settings.browser, payload, workspace)
+    if not parsed.ok:
+      (400, encodeJsonUtf8(%*{"error": parsed.error, "code": "invalid_request"}))
+    elif not saveBrowserSettings(cfg.agentDir, parsed.cfg):
+      (500, encodeJsonUtf8(%*{"error": "Failed to save browser settings", "code": "internal"}))
+    else:
+      let st = browserStatus(cfg.agentDir, parsed.cfg)
+      (200, encodeJsonUtf8(browserStatusToJson(st)))
+  of "connect":
+    let res = connectChrome(cfg.agentDir, cfg.settings.browser)
+    if not res.ok:
+      (409, encodeJsonUtf8(%*{"error": res.error, "code": "conflict"}))
+    else:
+      var next = cfg.settings.browser
+      next.mode = "auto-connect"
+      let saved = saveBrowserSettings(cfg.agentDir, next)
+      var data = browserStatusToJson(browserStatus(cfg.agentDir, next))
+      data["output"] = %res.output
+      data["settingsSaved"] = %saved
+      (200, encodeJsonUtf8(data))
+  of "open-login":
+    let url = payload{"url"}.getStr(payload{"startUrl"}.getStr(""))
+    let res = openBrowserForLogin(cfg.agentDir, cfg.settings.browser, url)
+    if not res.ok:
+      (409, encodeJsonUtf8(%*{"error": res.error, "code": "conflict"}))
+    else:
+      (200, encodeJsonUtf8(browserStatusToJson(
+        browserStatus(cfg.agentDir, cfg.settings.browser))))
+  of "reset":
+    let res = resetBrowserProfile(cfg.agentDir, cfg.settings.browser)
+    if not res.ok:
+      (409, encodeJsonUtf8(%*{"error": res.error, "code": "conflict"}))
+    else:
+      (200, encodeJsonUtf8(browserStatusToJson(
+        browserStatus(cfg.agentDir, cfg.settings.browser))))
+  of "debug":
+    let res = openChromeDebugPage(cfg.settings.browser, allowOsc52 = false)
+    if not res.ok:
+      (409, encodeJsonUtf8(%*{"error": res.error, "code": "conflict"}))
+    else:
+      (200, encodeJsonUtf8(%*{
+        "copied": res.copied,
+        "clipboard": res.clipboard,
+        "chrome": res.chrome,
+        "url": ChromeDebugURL
+      }))
+  else:
+    (404, encodeJsonUtf8(%*{"error": "Not found", "code": "not_found"}))
+
+proc browserHttpWorker(job: BrowserHttpJob) {.thread, gcsafe.} =
+  try:
+    {.cast(gcsafe).}:
+      let res = runBrowserHttpAction(job.agentDir, job.workspace, job.action, job.payload)
+      job.status = res.status
+      job.body = res.body
+  except CatchableError as e:
+    job.errorMsg = e.msg
+  finally:
+    job.done.store(true, moRelease)
+
+proc runBrowserJob(state: ServeState, action: string, payload: JsonNode):
+    Future[tuple[status: int, body: string]] {.async.} =
+  ## Run potentially blocking browser discovery/launch work off the HTTP event loop.
+  let job = BrowserHttpJob(agentDir: state.opts.agentDir, workspace: state.opts.workspace,
+    action: action, payload: payload)
+  job.done.store(false, moRelaxed)
+  var thr: Thread[BrowserHttpJob]
+  createThread(thr, browserHttpWorker, job)
+  while not job.done.load(moAcquire):
+    await sleepAsync(10)
+  joinThread(thr)
+  reset(thr)
+  if job.errorMsg.len > 0:
+    return (500, encodeJsonUtf8(%*{"error": job.errorMsg, "code": "internal"}))
+  (job.status, job.body)
+
+proc handleBrowserRequest(state: ServeState, req: Request, path: string) {.async.} =
+  const prefix = "/v1/browser/"
+  let action = if path.startsWith(prefix): path[prefix.len .. ^1] else: ""
+  if action.len == 0:
+    if req.reqMethod != HttpGet:
+      await respondError(req, Http405, "Method not allowed")
+      return
+    let res = await runBrowserJob(state, "status", newJObject())
+    await respondRawJson(req, HttpCode(res.status), res.body)
+    return
+  if action notin ["config", "connect", "open-login", "reset", "debug"]:
+    await respondError(req, Http404, "Not found")
+    return
+  if req.reqMethod != HttpPost:
+    await respondError(req, Http405, "Method not allowed")
+    return
+  var payload = newJObject()
+  if req.body.strip().len > 0:
+    try:
+      payload = parseJson(req.body)
+    except CatchableError:
+      await respondError(req, Http400, "Invalid JSON body")
+      return
+    if payload.kind != JObject:
+      await respondError(req, Http400, "Expected an object")
+      return
+  let res = await runBrowserJob(state, action, payload)
+  await respondRawJson(req, HttpCode(res.status), res.body)
 
 proc handleRequest(state: ServeState, req: Request) {.async.} =
   try:
@@ -1074,6 +1197,9 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
 
     if path == "/v1/capabilities" and req.reqMethod == HttpGet:
       await respondJson(req, Http200, capabilities(state.opts))
+      return
+    if path == "/v1/browser" or path.startsWith("/v1/browser/"):
+      await handleBrowserRequest(state, req, path)
       return
     if path == "/v1/events" and req.reqMethod == HttpGet:
       await globalEvents(state, req)

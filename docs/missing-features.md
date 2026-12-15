@@ -10,32 +10,27 @@
 | --- | --- | --- | --- | --- | --- |
 | 运行时 `auto`/`yolo` 权限切换（`/mode`） | 已有 | 已有（`set_security_mode`/`cycle_security_mode`） | 已有（`--yolo`、`set_config_option`、`_niya/mode`） | 已有（`--yolo`、`POST /mode`） | 已有（`setSecurityMode`） |
 | Plan Mode、持久化与 Handoff | 已有 | 已有（`get_plan`/`set_plan_mode`/`approve_plan`/`handoff_plan`） | 已有（`set_config_option`、`_niya/plan`） | 已有（`GET/POST /plan`） | 已有（`setPlanMode`/`approvePlan`/`handoffPlan`） |
-| 后台 Shell 任务（`background: true` / `/tasks`） | 已有（支持滚动、脱敏与磁盘上限） | 已有（`list_tasks`/`run_task`/`task_log`/`stop_task`） | 已有（`_niya/tasks`） | 已有（`GET/POST /tasks`） | 已有（`startShellTask`/`listShellTasks`/`readShellTaskLog`/`stopShellTask`） |
+| 后台 Shell 任务（`background: true` / `/tasks`） | 已有（跨会话/跨进程持久化接管、滚动、脱敏与磁盘上限） | 已有（`list_tasks`/`run_task`/`task_log`/`stop_task`，`taskId` 或旧版 `id`） | 已有（`_niya/tasks`） | 已有（`GET/POST /tasks`） | 已有（嵌入式保持进程内执行：`startShellTask`/`listShellTasks`/`readShellTaskLog`/`stopShellTask`） |
 | Worktree `merge` / `discard` | 已有（`/agents`） | 已有（`merge_agent_worktree`/`discard_agent_worktree`） | 已有（`_niya/agents`） | 已有（`POST /agents/{id}/merge\|discard`） | 已有（`mergeAgentWorktree`/`discardAgentWorktree`） |
 | `ask_question` 交互桥接 | 已有 | 已有（完整 `multiSelect`/`description`/`allowOther`） | 未桥接时自动对模型隐藏工具 | 未桥接时自动对模型隐藏工具 | 可选 `askQuestion` 回调（未提供时自动隐藏） |
 | 权限审批桥接（`security.prompt`） | 已有 | 已有（`confirm_permission` 对话框） | 已有 | 已有 | 已有（`permissionPrompt` 选项） |
 | 图片提示输入 | 已有 | 已有 | 已有 | 已有（支持纯图无文本提示） | 已有（`prompt(..., images = ...)`） |
 | 独立侧问 `/btw` 与跨工作区搜索 | 已有（`/btw`、`/resume --all`、`/search --all`） | 已有（`btw`、`search_sessions`） | 已有（`_niya/btw`、`_niya/search_sessions`） | 已有（`POST /btw`、`GET /v1/sessions/search`） | 已有（`askSideQuestion`、`searchSessions`） |
 | `--output-schema` / `--output-file` | 仅 `-p` / `--mode json` | 静默忽略 | N/A | N/A | N/A |
+| 浏览器控制（`agent-browser` 环境、登录配置与连接） | 已有（`/browser`） | 已有（`get_browser_status`/`set_browser_config`/`connect_browser`/`open_browser_login`/`reset_browser_profile`/`open_browser_debug`） | 未暴露（ACP 下 Shell 子进程仍继承浏览器环境） | 已有（`GET /v1/browser`、`POST /v1/browser/{config,connect,open-login,reset,debug}`） | 已有（`browserStatusJson`/`setBrowserConfig`/`connectBrowser`/`openBrowserLogin`/`resetBrowserProfile`/`openBrowserDebug`） |
 
 ---
 
 ## 二、尚未开发的关键功能
 
-### 1. 平台安全与隔离
-- **Windows 进程沙箱后端**：`sandbox.nim` 目前仅实现 macOS Seatbelt 与 Linux bubblewrap；Windows 尚无受限子进程隔离后端（`sbWindowsJob` 为未实现枚举）。
-- **Windows ConPTY 工具执行**：POSIX 已支持 `bash(pty=true, input=...)` 与全平台 TUI `/shell` 终端接管；Windows 下的模型侧 `pty=true` 暂未接入 ConPTY。
-
-### 2. 编程工作流与自动化
+### 1. 编程工作流与自动化
 - **CI 结构化代码评审**：支持选择基线或 commit，输出包含文件路径、行号、严重度与修复建议的机器可读 JSON 评审结果。
 - **可锁版本团队资源包**：目前支持 `--add-dir` / `additionalDirs` / `/add-dir` 多根工作区与跨工作区会话搜索，尚未实现锁定版本的团队 Skills / Profiles / MCP 资源包与归档管理。
 - **TUI 交互补全**：键盘选区复制、通用键位定制、逐请求用量归因、模型目录在线刷新。
 - **JS/TS 进程内扩展运行时**：计划后续通过 NimoJS（QuickJS-NG 静态嵌入）补齐 Pi 风格的 JS/TS 插件生态与 CodeMode 沙箱编排。
 
-### 3. 扩展协议与生态集成
-- **MCP 进阶能力**：延迟连接、动态工具列表通知刷新、资源模板（Resource Templates）与结构化工具结果。
-- **浏览器与桌面操作**：基于 Skill / MCP 接入本地浏览器自动化（复用任务空间、人工接管停止、截图校验），以及 Responses 原生 Computer Use 动作事件与截图回传协议。 [调研笔记](research/agent-integrations.md)
-- **跨进程后台任务**：当前后台 Shell 任务绑定单次 TUI 进程生命周期，不支持跨会话/跨进程持久化接管。
+### 2. 扩展协议与生态集成
+- **浏览器与桌面操作**：`agent-browser` 的环境注入、Chrome/Edge 发现、登录 profile 与 CDP 连接管理已实现（见[浏览器控制与 agent-browser 访问](research/agent-integrations.md#浏览器控制与-agent-browser-访问)）；尚待接入 Ego Browser TaskSpace 等自带运行时的浏览器，以及 Responses 原生 Computer Use 动作事件与截图回传协议。 [调研笔记](research/agent-integrations.md)
 
 桌面宿主 HTTP/SSE 接入已移至[桌面宿主 API v1](architecture/desktop-host-api.md)。
 

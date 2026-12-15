@@ -8,7 +8,7 @@ import ./[types, config, trust, provider, tools, skills, mcp, session, prompt, s
 const MaxAgentTurnsPerRun* = 0 # No default turn limit for the primary agent.
 const EmptyReplyNudge* = "Continue the task. Your previous reply was empty; if the work is complete, briefly confirm what changed."
 const ParallelReadOnlyTools* = ["read", "ls", "find", "grep"]
-const PlanReadOnlyTools* = ["read", "grep", "find", "ls", "edit", "ask_question", "list_mcp_resources", "read_mcp_resource"]
+const PlanReadOnlyTools* = ["read", "grep", "find", "ls", "edit", "ask_question", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]
 const MaxParallelReadTools* = 8
 
 type
@@ -736,6 +736,8 @@ proc runGoalCheck*(rt: AgentRuntime, onEvent: AgentEventCallback = nil,
 proc runtimeSystemPrompt*(rt: AgentRuntime): string =
   if rt.exactSystemPrompt.len > 0:
     return rt.exactSystemPrompt
+  if not rt.mcpManager.isNil:
+    rt.mcpManager.refreshDynamicTools()
   result = buildSystemPrompt(PromptBuildInput(
     cwd: rt.cfg.cwd,
     additionalWorkspaces: (if not rt.security.isNil: rt.security.additionalWorkspaces else: @[]),
@@ -1052,7 +1054,6 @@ proc switchSession*(rt: AgentRuntime, session: SessionManager) =
       rt.subagentManager = nil
     if not oldSubagents.isNil:
       oldSubagents.close()
-    rt.shellTasks.clear()
     rt.security.resetSessionPermissions()
     rt.session.close()
     rt.session = session
@@ -1668,6 +1669,8 @@ proc runPrompt*(
       sessionId: rt.session.id,
       modelId: rt.currentModel.provider & "/" & rt.currentModel.id
     )
+    if not rt.mcpManager.isNil:
+      attachMcpManager(toolCtx, rt.mcpManager)
     if not pool.isNil:
       toolCtx.subagentTool = proc(name: string, args: JsonNode): ToolOutput =
         if name == "spawn_agent":

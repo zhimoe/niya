@@ -4,7 +4,7 @@
 import std/[json, options, os, strutils]
 when defined(windows):
   import std/winlean
-import ./[question_json, types, config, trust, session, agent, runtime_factory, tools, release_info, utf8, cli_options, session_ops, turn_runner]
+import ./[question_json, types, config, trust, session, agent, runtime_factory, tools, release_info, utf8, cli_options, session_ops, turn_runner, shell_tasks]
 
 const
   AcpProtocols = [1, 2]
@@ -227,7 +227,8 @@ proc buildSession(state: AcpState, cwd: string, existing: SessionManager = nil):
     toolOverrides: (if state.opts.tools.len > 0: @[state.opts.tools] else: @[]),
     noMcp: state.opts.noMcp,
     subagentsEnabled: state.opts.subagentsEnabled,
-    maxTurns: state.opts.maxTurns
+    maxTurns: state.opts.maxTurns,
+    shellTaskStoreDir: shellTaskStoreDir(cfg.agentDir, cwd)
   )
   try:
     result = buildRuntimeBundle(buildOptions, session, cfg)

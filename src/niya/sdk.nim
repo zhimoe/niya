@@ -2,7 +2,7 @@
 
 import std/[atomics, json, locks, options, os, strutils]
 import ./[types, config, trust, provider, session, agent, runtime_factory,
-          rewind, session_ops]
+          rewind, session_ops, browser]
 
 type
   NiyaAgentOptions* = object
@@ -442,3 +442,69 @@ proc searchSessions*(a: NiyaAgent, query: string, allWorkspaces = true,
   defer: release(a.stateLock.raw)
   if a.closed.load(moAcquire) or a.bundle.isNil: return @[]
   opSearchSessions(a.bundle.rt, query, allWorkspaces = allWorkspaces, limit = limit)
+
+proc browserStatusJson*(a: NiyaAgent): JsonNode =
+  ## Return the same browser status shape as RPC/HTTP and `niya browser status --json`.
+  if a.isNil:
+    return newJNull()
+  acquire(a.stateLock.raw)
+  defer: release(a.stateLock.raw)
+  if a.closed.load(moAcquire) or a.bundle.isNil:
+    return newJNull()
+  let cfg = a.bundle.rt.cfg
+  browserStatusToJson(browserStatus(cfg.agentDir, cfg.settings.browser))
+
+proc setBrowserConfig*(a: NiyaAgent, config: JsonNode): JsonNode =
+  ## Update user-scoped browser settings; raises ValueError on invalid input or IOError on save failure.
+  acquireIdleBundle(a, b):
+    let parsed = applyBrowserConfigJson(b.rt.cfg.settings.browser, config, b.rt.cfg.cwd)
+    if not parsed.ok:
+      raise newException(ValueError, parsed.error)
+    if not saveBrowserSettings(b.rt.cfg.agentDir, parsed.cfg):
+      raise newException(IOError, "Failed to save browser settings.")
+    b.rt.cfg.settings.browser = normalizeBrowserSettings(parsed.cfg)
+    return browserStatusToJson(browserStatus(b.rt.cfg.agentDir, b.rt.cfg.settings.browser))
+
+proc connectBrowser*(a: NiyaAgent): JsonNode =
+  ## Authorize auto-connect against the running Chrome instance; returns status plus output.
+  acquireIdleBundle(a, b):
+    let res = connectChrome(b.rt.cfg.agentDir, b.rt.cfg.settings.browser)
+    if not res.ok:
+      raise newException(IOError, res.error)
+    var next = b.rt.cfg.settings.browser
+    next.mode = "auto-connect"
+    let saved = saveBrowserSettings(b.rt.cfg.agentDir, next)
+    b.rt.cfg.settings.browser = normalizeBrowserSettings(next)
+    var data = browserStatusToJson(browserStatus(b.rt.cfg.agentDir, b.rt.cfg.settings.browser))
+    data["output"] = %res.output
+    data["settingsSaved"] = %saved
+    return data
+
+proc openBrowserLogin*(a: NiyaAgent, url = ""): JsonNode =
+  ## Open the dedicated persistent profile Chrome login window.
+  acquireIdleBundle(a, b):
+    let res = openBrowserForLogin(b.rt.cfg.agentDir, b.rt.cfg.settings.browser, url)
+    if not res.ok:
+      raise newException(IOError, res.error)
+    return browserStatusToJson(browserStatus(b.rt.cfg.agentDir, b.rt.cfg.settings.browser))
+
+proc resetBrowserProfile*(a: NiyaAgent): JsonNode =
+  ## Clear the dedicated persistent browser profile directory.
+  acquireIdleBundle(a, b):
+    let res = resetBrowserProfile(b.rt.cfg.agentDir, b.rt.cfg.settings.browser)
+    if not res.ok:
+      raise newException(IOError, res.error)
+    return browserStatusToJson(browserStatus(b.rt.cfg.agentDir, b.rt.cfg.settings.browser))
+
+proc openBrowserDebug*(a: NiyaAgent): JsonNode =
+  ## Copy chrome://inspect/#remote-debugging to the clipboard and foreground Chrome.
+  acquireIdleBundle(a, b):
+    let res = openChromeDebugPage(b.rt.cfg.settings.browser, allowOsc52 = false)
+    if not res.ok:
+      raise newException(IOError, res.error)
+    return %*{
+      "copied": res.copied,
+      "clipboard": res.clipboard,
+      "chrome": res.chrome,
+      "url": ChromeDebugURL
+    }

@@ -4,7 +4,7 @@ import std/[algorithm, base64, json, options, os, sets, strtabs, strutils, table
 when not defined(windows):
   import std/monotimes
   from std/posix import getuid
-import ./[types, config, trust, provider, utf8, redaction, taint, process_io, shell_tasks]
+import ./[types, config, trust, provider, utf8, redaction, taint, process_io, shell_tasks, browser]
 export process_io
 
 const
@@ -27,6 +27,9 @@ type
     modelId*: string
     onOutput*: proc(delta: string) {.closure.}
     shellTasks*: ShellTaskManager
+    mcpRefresh*: proc() {.closure.}
+    mcpEnsureLazyConnected*: proc() {.closure.}
+    mcpIsLazyDirectTool*: proc(name: string): bool {.closure.}
     subagentTool*: proc(name: string, args: JsonNode): ToolOutput {.closure.}
 
   ToolExecuteProc* = proc(args: JsonNode, ctx: ToolContext): ToolOutput {.closure.}
@@ -1085,8 +1088,16 @@ proc resolvePowerShellExe*(): tuple[exe: string, baseArgs: seq[string]] =
       return (winPs, baseFlags)
   return ("", @[])
 
+proc buildShellEnv(settings: NiyaSettings, policy: SecurityPolicy): StringTableRef =
+  result = policy.processEnvironment()
+  let agentDir = if not policy.isNil and policy.agentDir.len > 0:
+      policy.agentDir
+    else:
+      getAgentDir()
+  applyBrowserEnv(result, agentDir, settings.browser)
+
 proc buildChildEnv(ctx: ToolContext): StringTableRef =
-  result = ctx.security.processEnvironment()
+  result = buildShellEnv(ctx.settings, ctx.security)
   result["NIYA_CWD"] = ctx.cwd
   result["PI_CWD"] = ctx.cwd
   if ctx.modelId.len > 0:
@@ -1248,7 +1259,7 @@ proc startUserShellTask*(manager: ShellTaskManager, command, cwd: string, settin
   if deny.len > 0:
     raise newException(IOError, deny)
   let (exe, args) = prepareUserShell(command, cwd, settings, policy)
-  manager.start(command, exe, cwd, args, policy.processEnvironment(),
+  manager.start(command, exe, cwd, args, buildShellEnv(settings, policy),
     redactSecrets = settings.safety.redactSecrets)
 
 proc runUserShell*(command, cwd: string, settings: NiyaSettings, policy: SecurityPolicy,
@@ -1256,7 +1267,7 @@ proc runUserShell*(command, cwd: string, settings: NiyaSettings, policy: Securit
                    onOutput: proc(delta: string) {.closure.} = nil):
     tuple[output: string, exitCode: int, timedOut: bool, aborted: bool, wallSec: float] =
   let (exe, args) = prepareUserShell(command, cwd, settings, policy)
-  runProcessCapture(exe, args, cwd, policy.processEnvironment(), timeoutSec, abort, onOutput = onOutput)
+  runProcessCapture(exe, args, cwd, buildShellEnv(settings, policy), timeoutSec, abort, onOutput = onOutput)
 
 proc runPassthroughUserShell*(command, cwd: string, settings: NiyaSettings,
                               policy: SecurityPolicy,
@@ -1287,7 +1298,7 @@ proc runPassthroughUserShell*(command, cwd: string, settings: NiyaSettings,
       exe = if preferred.len > 0: preferred else: "/bin/sh"
       args = @[]
     (exe, args) = policy.wrapProcess(exe, args, cwd)
-  runInteractiveTtyCommand(exe, args, cwd, policy.processEnvironment())
+  runInteractiveTtyCommand(exe, args, cwd, buildShellEnv(settings, policy))
 
 proc runInteractiveUserShell*(command, cwd: string, settings: NiyaSettings, policy: SecurityPolicy,
                               abort: AbortFlag, onOutput: proc(delta: string) {.closure.} = nil):
@@ -1327,7 +1338,7 @@ proc runInteractiveUserShell*(command, cwd: string, settings: NiyaSettings, poli
           elif startupTail.len >= boundary.len:
             startupTail = startupTail[startupTail.len - boundary.len + 1 .. ^1]
         let forward = if onOutput.isNil: nil else: forwardCommandOutput
-        result = runProcessCapture(shell, args, cwd, policy.processEnvironment(), 0, abort, onOutput = forward)
+        result = runProcessCapture(shell, args, cwd, buildShellEnv(settings, policy), 0, abort, onOutput = forward)
         let start = result.output.find(boundary)
         if start >= 0:
           result.output = result.output[start + boundary.len .. ^1]
@@ -1685,6 +1696,15 @@ proc makeToolSearchTool*(reg: ToolRegistry): AgentTool =
       let limit = clamp(args{"limit"}.getInt(8), 1, 25)
       if query.len == 0:
         return errorOutput("query must not be empty")
+      if not ctx.security.isNil and
+          (ctx.security.workspaceReadsOnly or ctx.security.sandboxMode == sandboxReadOnly):
+        return errorOutput("tool_search cannot activate external tools in read-only mode.")
+      if not ctx.mcpRefresh.isNil:
+        ctx.mcpRefresh()
+      if not ctx.mcpEnsureLazyConnected.isNil:
+        ctx.mcpEnsureLazyConnected()
+      if not ctx.mcpRefresh.isNil:
+        ctx.mcpRefresh()
 
       var terms: seq[string] = @[]
       for part in query.split({' ', '\t', '_', '-', '/', '.'}):
@@ -1695,8 +1715,12 @@ proc makeToolSearchTool*(reg: ToolRegistry): AgentTool =
 
       var scored: seq[tuple[score: float, tool: AgentTool]] = @[]
       for tname, tool in reg.tools.pairs:
-        if tname notin reg.discoverableNames or tool.exposure == teHidden:
+        if tool.exposure == teHidden:
           continue
+        let isLazyDirect = not ctx.mcpIsLazyDirectTool.isNil and ctx.mcpIsLazyDirectTool(tname)
+        if tname notin reg.discoverableNames:
+          if not isLazyDirect or tname notin reg.activeNames:
+            continue
         if nsFilter.len > 0:
           let normNs = tool.namespace.toLowerAscii().replace("-", "_")
           if nsFilter notin normNs and normNs notin nsFilter:
@@ -1709,9 +1733,6 @@ proc makeToolSearchTool*(reg: ToolRegistry): AgentTool =
       if scored.len == 0:
         return okTextOutput("No matching tools found for query: " & query)
 
-      if not ctx.security.isNil and
-          (ctx.security.workspaceReadsOnly or ctx.security.sandboxMode == sandboxReadOnly):
-        return errorOutput("tool_search cannot activate external tools in read-only mode.")
       let count = min(limit, scored.len)
       var activated: seq[string] = @[]
       var lines: seq[string] = @["Loaded " & $count & " tool(s) for direct invocation:"]

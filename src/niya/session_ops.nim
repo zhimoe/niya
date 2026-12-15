@@ -485,7 +485,7 @@ proc opApprovePlan*(rt: AgentRuntime):
   opOk((planText: planText, version: planVersion, prompt: prompt))
 
 proc shellTaskInfoToJson*(task: ShellTaskInfo): JsonNode =
-  %*{
+  result = %*{
     "id": task.id,
     "command": task.command,
     "logPath": task.logPath,
@@ -493,6 +493,10 @@ proc shellTaskInfoToJson*(task: ShellTaskInfo): JsonNode =
     "exitCode": task.exitCode,
     "error": task.error
   }
+  if task.cwd.len > 0:
+    result["cwd"] = %task.cwd
+  if task.createdAt.len > 0:
+    result["createdAt"] = %task.createdAt
 
 proc opListShellTasks*(rt: AgentRuntime): JsonNode =
   result = newJArray()

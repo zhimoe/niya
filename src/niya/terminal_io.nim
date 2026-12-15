@@ -1969,13 +1969,13 @@ proc pipeToCommand(exe: string, args: openArray[string], text: string, detachOut
   except CatchableError:
     return false
 
-proc copyToClipboard*(text: string): tuple[ok: bool, methodUsed: string] =
+proc copyToClipboard*(text: string, allowOsc52 = true): tuple[ok: bool, methodUsed: string] =
   ## Copy text to the user's clipboard using native OS clipboard commands plus OSC 52 terminal fallback.
   if text.len == 0:
     return (false, "empty")
 
   var oscSent = false
-  if isStdoutTty():
+  if allowOsc52 and isStdoutTty():
     stdout.write(buildOsc52Sequence(text))
     stdout.flushFile()
     oscSent = true

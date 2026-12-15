@@ -38,6 +38,7 @@ type
     headersRaw*: Table[string, string]
     timeoutSec*: int
     enabled*: bool
+    lazy*: bool
     exposure*: ToolExposure
     toolExposure*: OrderedTable[string, ToolExposure]
     description*: string
@@ -55,6 +56,7 @@ type
     qualifiedName*: string
     description*: string
     inputSchema*: JsonNode
+    outputSchema*: JsonNode
     effectiveExposure*: ToolExposure
 
   McpServerSession* = ref object
@@ -66,6 +68,9 @@ type
     serverVersion*: string
     instructions*: string
     hasResources*: bool
+    supportsToolsListChanged*: bool
+    toolsListChanged*: bool
+    resourcesListChanged*: bool
     remoteTools*: seq[McpRemoteTool]
     nextReqId*: int
     # Stdio state
@@ -85,6 +90,12 @@ type
     servers*: OrderedTable[string, McpServerSession]
     diagnostics*: seq[string]
     workspaceRoot*: string
+    registry*: ToolRegistry
+    cfg*: ConfigBundle
+    security*: SecurityPolicy
+    toolOverrides*: seq[seq[string]]
+    resourcesRegistered*: bool
+    lazyDirectTools*: HashSet[string]
 
 when defined(windows):
   proc peekPipeMcp(
@@ -229,6 +240,7 @@ proc mergeMcpFile(
       headersRaw: hdrMap,
       timeoutSec: max(1, entry{"timeout"}.getInt(60)),
       enabled: entry{"enabled"}.getBool(true),
+      lazy: entry{"lazy"}.getBool(entry{"deferConnect"}.getBool(entry{"lazyConnect"}.getBool(false))),
       exposure: srvExp,
       toolExposure: toolExp,
       description: entry{"description"}.getStr(""),
@@ -346,6 +358,8 @@ proc saveMcpServerEntry*(mcpFilePath: string, srv: McpServerConfig) =
     entry["exposure"] = %($srv.exposure)
   if srv.description.len > 0:
     entry["description"] = %srv.description
+  if srv.lazy:
+    entry["lazy"] = %true
   if not srv.enabled:
     entry["enabled"] = %false
 
@@ -394,6 +408,18 @@ proc drainStderr(sess: McpServerSession) =
         sess.stderrTail.add(buf)
   if sess.stderrTail.len > 8192:
     sess.stderrTail = sess.stderrTail[sess.stderrTail.len - 8192 .. ^1]
+
+proc handleServerNotification(sess: McpServerSession, msg: JsonNode) =
+  ## Track server-initiated notifications so the manager can refresh dynamic tools.
+  if msg.isNil or msg.kind != JObject:
+    return
+  case msg{"method"}.getStr("")
+  of "notifications/tools/list_changed":
+    sess.toolsListChanged = true
+  of "notifications/resources/list_changed":
+    sess.resourcesListChanged = true
+  else:
+    discard
 
 proc readStdioLine(sess: McpServerSession, timeoutMs: int, abort: AbortFlag): Option[string] =
   let start = getMonoTime()
@@ -450,11 +476,69 @@ proc readStdioLine(sess: McpServerSession, timeoutMs: int, abort: AbortFlag): Op
       elif not sess.process.running():
         return none(string)
 
+proc handleIncomingServerRequest(sess: McpServerSession, msg: JsonNode,
+    workspaceRoot: string): Option[JsonNode]
+
 proc sendStdioJson(sess: McpServerSession, payload: JsonNode) =
   if sess.process.isNil or not sess.process.running():
     raise newException(IOError, "MCP stdio server '" & sess.config.name & "' is not running")
   sess.process.inputStream.write(encodeJsonUtf8(payload) & "\n")
   sess.process.inputStream.flush()
+
+proc pollStdioNotifications*(sess: McpServerSession, workspaceRoot: string) =
+  ## Non-blocking drain of server notifications and requests between MCP calls.
+  if sess.isNil or sess.config.transportKind != mtkStdio or sess.process.isNil:
+    return
+  let outFd = sess.process.outputHandle()
+  while true:
+    var gotData = false
+    when defined(windows):
+      var avail: int32 = 0
+      if peekPipeMcp(Handle(outFd), nil, 0, nil, addr avail, nil) != 0 and avail > 0:
+        var buf = newString(min(avail.int, 16384))
+        var n: int32 = 0
+        if readFile(Handle(outFd), addr buf[0], buf.len.int32, addr n, nil) != 0 and n > 0:
+          buf.setLen(n.int)
+          sess.stdoutBuf.add(buf)
+          gotData = true
+    else:
+      var pfd: TPollfd
+      pfd.fd = cint(outFd)
+      pfd.events = cshort(POLLIN or POLLHUP)
+      pfd.revents = 0
+      let rc = poll(addr pfd, 1, 0)
+      if rc > 0 and (pfd.revents and POLLIN) != 0:
+        var buf = newString(16384)
+        let n = posix.read(cint(outFd), addr buf[0], buf.len)
+        if n > 0:
+          buf.setLen(n)
+          sess.stdoutBuf.add(buf)
+          gotData = true
+    if not gotData:
+      break
+
+  while true:
+    let nl = sess.stdoutBuf.find('\n')
+    if nl < 0:
+      break
+    var line = sess.stdoutBuf[0 ..< nl]
+    sess.stdoutBuf = sess.stdoutBuf[nl + 1 .. ^1]
+    if line.endsWith("\r"):
+      line.setLen(line.len - 1)
+    let trimmed = line.strip()
+    if trimmed.len == 0:
+      continue
+    let msg = try: parseJson(trimmed) except CatchableError: continue
+    if msg.kind != JObject:
+      continue
+    if msg.hasKey("method"):
+      if msg.hasKey("id"):
+        let reply = sess.handleIncomingServerRequest(msg, workspaceRoot)
+        if reply.isSome:
+          try: sess.sendStdioJson(reply.get)
+          except CatchableError: discard
+      else:
+        sess.handleServerNotification(msg)
 
 proc handleIncomingServerRequest(sess: McpServerSession, msg: JsonNode, workspaceRoot: string): Option[JsonNode] =
   let meth = msg{"method"}.getStr("")
@@ -525,8 +609,9 @@ proc rpcRequestStdio(sess: McpServerSession, meth: string, params: JsonNode, wor
         sess.sendStdioJson(reply.get)
       continue
 
-    # Server notification (ignore or log)
+    # Server notification (e.g. tools/list_changed)
     if msg.hasKey("method") and not msg.hasKey("id"):
+      sess.handleServerNotification(msg)
       continue
 
     # Response matching myId
@@ -541,6 +626,59 @@ proc rpcRequestStdio(sess: McpServerSession, meth: string, params: JsonNode, wor
         return if msg.hasKey("result"): msg["result"] else: newJObject()
 
 # Streamable HTTP JSON-RPC 2.0 transport (supports both application/json and text/event-stream SSE)
+
+proc processSseJsonRpcBlock(sess: McpServerSession, blockStr: string,
+                            expectedId: int): Option[JsonNode] =
+  var dataLines: seq[string] = @[]
+  var matched = none(JsonNode)
+  proc flush() =
+    if dataLines.len == 0:
+      return
+    let joined = dataLines.join("\n").strip()
+    dataLines.setLen(0)
+    if joined.len == 0 or joined == "[DONE]":
+      return
+    try:
+      let node = parseJson(joined)
+      if node.kind != JObject:
+        return
+      if node.hasKey("method") and not node.hasKey("id"):
+        sess.handleServerNotification(node)
+      elif node.hasKey("id"):
+        let rid = if node["id"].kind == JInt: node["id"].getInt(-1) else: -1
+        if rid == expectedId:
+          matched = some(node)
+    except CatchableError:
+      discard
+  for rawLine in blockStr.replace("\r\n", "\n").split('\n'):
+    if rawLine.len == 0:
+      flush()
+    elif rawLine.startsWith("data:"):
+      var v = rawLine[5 .. ^1]
+      if v.startsWith(" "): v = v[1 .. ^1]
+      dataLines.add(v)
+  flush()
+  matched
+
+proc processSseJsonRpcBody(sess: McpServerSession, rawBody: string,
+                           expectedId: int): Option[JsonNode] =
+  var matched = none(JsonNode)
+  var blockLines: seq[string] = @[]
+  proc processCurrent() =
+    if blockLines.len == 0:
+      return
+    let blockText = blockLines.join("\n") & "\n\n"
+    blockLines.setLen(0)
+    let found = processSseJsonRpcBlock(sess, blockText, expectedId)
+    if found.isSome and matched.isNone:
+      matched = found
+  for rawLine in rawBody.replace("\r\n", "\n").split('\n'):
+    if rawLine.len == 0:
+      processCurrent()
+    else:
+      blockLines.add(rawLine)
+  processCurrent()
+  matched
 
 proc parseSseJsonRpcResponse*(sseBody: string, expectedId: int): Option[JsonNode] =
   var dataLines: seq[string] = @[]
@@ -645,10 +783,10 @@ proc requestMcpHttp(sess: McpServerSession, payload: JsonNode, expectResponse: b
         let sepLen = if sepPos == sepLf: 2 else: 4
         let blockStr = rawBody[sseScanPos ..< sepPos + sepLen]
         sseScanPos = sepPos + sepLen
-        let matched = parseSseJsonRpcResponse(blockStr, expectedId)
+        let matched = processSseJsonRpcBlock(sess, blockStr, expectedId)
         if matched.isSome: return matched
   if isSse or rawBody.strip().startsWith("event:") or rawBody.strip().startsWith("data:"):
-    let matched = parseSseJsonRpcResponse(rawBody, expectedId)
+    let matched = processSseJsonRpcBody(sess, rawBody, expectedId)
     if matched.isSome: return matched
     raise newException(McpProtocolError, "MCP SSE stream from '" & sess.config.name & "' ended without matching JSON-RPC response")
   try: some(parseJson(rawBody))
@@ -723,7 +861,9 @@ proc sendNotification(sess: McpServerSession, meth: string, params: JsonNode = n
 
 # Server lifecycle: connect, handshake, tool/resource discovery, tool invocation, close
 
-proc qualifyServerTools*(serverName: string, rawTools: seq[tuple[name, desc: string, schema: JsonNode]], cfg: McpServerConfig): seq[McpRemoteTool] =
+proc qualifyServerTools*(serverName: string,
+    rawTools: seq[tuple[name, desc: string, schema, outputSchema: JsonNode]],
+    cfg: McpServerConfig): seq[McpRemoteTool] =
   ## Name tools `mcp__<server>__<tool>` and disambiguate collisions with a short hash suffix per Pi spec.
   let srvPart = sanitizeMcpIdent(serverName)
   var counts = initCountTable[string]()
@@ -743,8 +883,32 @@ proc qualifyServerTools*(serverName: string, rawTools: seq[tuple[name, desc: str
       qualifiedName: q,
       description: rt.desc,
       inputSchema: (if rt.schema.isNil: %*{"type": "object", "properties": {}} else: rt.schema),
+      outputSchema: (if rt.outputSchema.isNil or rt.outputSchema.kind == JNull: nil else: rt.outputSchema),
       effectiveExposure: resolveEffectiveExposure(cfg, rt.name)
     ))
+
+proc fetchServerTools(sess: McpServerSession, workspaceRoot: string,
+                      abort: AbortFlag = nil): seq[McpRemoteTool] =
+  var rawTools: seq[tuple[name, desc: string, schema, outputSchema: JsonNode]] = @[]
+  var cursor = ""
+  var pages = 0
+  while pages < 50:
+    inc pages
+    let params = if cursor.len > 0: %*{ "cursor": cursor } else: newJObject()
+    let listRes = sess.rpcRequest("tools/list", params, workspaceRoot, abort)
+    if listRes.hasKey("tools") and listRes["tools"].kind == JArray:
+      for tnode in listRes["tools"].items:
+        if tnode.kind == JObject and tnode.hasKey("name"):
+          rawTools.add((
+            name: tnode["name"].getStr(),
+            desc: tnode{"description"}.getStr(""),
+            schema: tnode{"inputSchema"},
+            outputSchema: tnode{"outputSchema"}
+          ))
+    cursor = listRes{"nextCursor"}.getStr("")
+    if cursor.len == 0:
+      break
+  qualifyServerTools(sess.config.name, rawTools, sess.config)
 
 proc connectServer*(sess: McpServerSession, cfgBundle: ConfigBundle, security: SecurityPolicy = nil,
                     abort: AbortFlag = nil) =
@@ -758,6 +922,9 @@ proc connectServer*(sess: McpServerSession, cfgBundle: ConfigBundle, security: S
   sess.state = mcsIdle
   sess.httpSessionId = ""
   sess.protocolVersion = ""
+  sess.toolsListChanged = false
+  sess.resourcesListChanged = false
+  sess.supportsToolsListChanged = false
   sess.remoteTools.setLen(0)
   try:
     case sess.config.transportKind
@@ -825,32 +992,18 @@ proc connectServer*(sess: McpServerSession, cfgBundle: ConfigBundle, security: S
     sess.instructions = initRes{"instructions"}.getStr("")
     let caps = initRes{"capabilities"}
     sess.hasResources = not caps.isNil and caps.kind == JObject and caps.hasKey("resources")
+    let toolsCap = caps{"tools"}
+    sess.supportsToolsListChanged = not toolsCap.isNil and toolsCap.kind == JObject and
+      toolsCap{"listChanged"}.getBool(false)
 
     sess.sendNotification("notifications/initialized")
 
     # Fetch tools/list across pages if server advertises tools (or by default)
-    var rawTools: seq[tuple[name, desc: string, schema: JsonNode]] = @[]
     let hasToolsCap = caps.isNil or caps.kind != JObject or caps.hasKey("tools")
     if hasToolsCap:
-      var cursor = ""
-      var pages = 0
-      while pages < 50:
-        inc pages
-        let params = if cursor.len > 0: %*{ "cursor": cursor } else: newJObject()
-        let listRes = sess.rpcRequest("tools/list", params, cfgBundle.cwd, abort)
-        if listRes.hasKey("tools") and listRes["tools"].kind == JArray:
-          for tnode in listRes["tools"].items:
-            if tnode.kind == JObject and tnode.hasKey("name"):
-              rawTools.add((
-                name: tnode["name"].getStr(),
-                desc: tnode{"description"}.getStr(""),
-                schema: tnode{"inputSchema"}
-              ))
-        cursor = listRes{"nextCursor"}.getStr("")
-        if cursor.len == 0:
-          break
-
-    sess.remoteTools = qualifyServerTools(sess.config.name, rawTools, sess.config)
+      sess.remoteTools = fetchServerTools(sess, cfgBundle.cwd, abort)
+    else:
+      sess.remoteTools = @[]
     sess.state = mcsConnected
     sess.lastError = ""
     sess.failureKind = mcfNone
@@ -946,6 +1099,10 @@ proc callMcpTool*(sess: McpServerSession, rawToolName: string, args: JsonNode, w
           blocks.add(textBlock(txt))
         of "image":
           blocks.add(imageBlock(item{"data"}.getStr(""), item{"mimeType"}.getStr("image/png")))
+        of "audio":
+          let mime = item{"mimeType"}.getStr("audio/wav")
+          blocks.add(textBlock("[MCP audio content (" & mime & "), base64 length " &
+            $item{"data"}.getStr("").len & "]"))
         of "resource":
           let r = item{"resource"}
           if not r.isNil and r.kind == JObject:
@@ -953,13 +1110,30 @@ proc callMcpTool*(sess: McpServerSession, rawToolName: string, args: JsonNode, w
               blocks.add(textBlock(r["text"].getStr()))
             else:
               blocks.add(textBlock("[MCP resource: " & r{"uri"}.getStr("") & "]"))
+        of "resource_link":
+          let uri = item{"uri"}.getStr("")
+          let linkName = item{"name"}.getStr("")
+          var link = "[MCP resource link"
+          if linkName.len > 0: link.add(" " & linkName)
+          link.add(": " & uri & "]")
+          let desc = item{"description"}.getStr("")
+          if desc.len > 0: link.add(" " & desc)
+          blocks.add(textBlock(link))
         else:
           blocks.add(textBlock($item))
 
-    if blocks.len == 0 and res.hasKey("structuredContent"):
-      let (txt, sp) = middleTruncateMcpText($res["structuredContent"], sess.config.name)
-      savedPath = sp
-      blocks.add(textBlock(txt))
+    if res.hasKey("structuredContent") and not res["structuredContent"].isNil and
+        res["structuredContent"].kind != JNull:
+      let structuredText = encodeJsonUtf8(res["structuredContent"])
+      var duplicate = false
+      for blk in blocks:
+        if blk.kind == ckText and blk.text.strip() == structuredText.strip():
+          duplicate = true
+          break
+      if not duplicate:
+        let (txt, sp) = middleTruncateMcpText(structuredText, sess.config.name)
+        if sp.len > 0: savedPath = sp
+        blocks.add(textBlock(txt))
 
     if blocks.len == 0:
       blocks.add(textBlock("(empty MCP tool result)"))
@@ -975,11 +1149,22 @@ proc callMcpTool*(sess: McpServerSession, rawToolName: string, args: JsonNode, w
 
 # Manager: connect servers, register tools & resource tools into ToolRegistry, build <mcp_servers> prompt section
 
-proc registerMcpResourceTools(mgr: McpManager, reg: ToolRegistry, exposure: ToolExposure) =
-  let listTool = AgentTool(
-    name: "list_mcp_resources",
-    description: "List resources offered by connected MCP servers.",
-    snippet: "List MCP server resources",
+proc ensureLazyConnected*(mgr: McpManager)
+proc ensureServerConnected*(mgr: McpManager, serverName: string): bool
+proc refreshDynamicTools*(mgr: McpManager)
+
+proc mcpServerSummary(sess: McpServerSession): string =
+  result = sess.config.description.strip()
+  if result.len == 0 and sess.instructions.strip().len > 0:
+    result = sess.instructions.strip().splitLines()[0]
+
+proc makeMcpListTool(mgr: McpManager, exposure: ToolExposure, toolName, description,
+    snippet, methodName, responseKey, outputKey, errorPrefix: string,
+    skipUi: bool, ignoreMethodNotFound: bool): AgentTool =
+  AgentTool(
+    name: toolName,
+    description: description,
+    snippet: snippet,
     guidelines: @[],
     exposure: exposure,
     namespace: "mcp_resources",
@@ -992,28 +1177,66 @@ proc registerMcpResourceTools(mgr: McpManager, reg: ToolRegistry, exposure: Tool
     },
     execute: proc(args: JsonNode, ctx: ToolContext): ToolOutput =
       let targetSrv = args{"server"}.getStr("").strip()
-      let cursor = args{"cursor"}.getStr("")
-      var resourcesArr = newJArray()
+      let initialCursor = args{"cursor"}.getStr("")
+      if targetSrv.len > 0:
+        if not mgr.servers.hasKey(targetSrv):
+          return ToolOutput(content: @[textBlock("Unknown MCP server: " & targetSrv)], isError: true)
+        discard ensureServerConnected(mgr, targetSrv)
+      else:
+        ensureLazyConnected(mgr)
+      refreshDynamicTools(mgr)
+      var itemsArr = newJArray()
       for sname, sess in mgr.servers.pairs:
         if sess.state != mcsConnected or not sess.hasResources:
           continue
         if targetSrv.len > 0 and sname != targetSrv:
           continue
         try:
-          let params = if cursor.len > 0: %*{ "cursor": cursor } else: newJObject()
-          let res = sess.rpcRequest("resources/list", params, mgr.workspaceRoot, ctx.abort)
-          if res.hasKey("resources") and res["resources"].kind == JArray:
-            for item in res["resources"].items:
-              if item.kind == JObject:
-                let uri = item{"uri"}.getStr("")
-                if uri.startsWith("ui://"): continue
-                var copyItem = copy(item)
-                copyItem["server"] = %sname
-                resourcesArr.add(copyItem)
+          var cursor = initialCursor
+          var pages = 0
+          while pages < 50:
+            inc pages
+            let params = if cursor.len > 0: %*{ "cursor": cursor } else: newJObject()
+            let res = try:
+                sess.rpcRequest(methodName, params, mgr.workspaceRoot, ctx.abort)
+              except CatchableError as e:
+                if ignoreMethodNotFound and
+                    ("-32601" in e.msg or "method not found" in e.msg.toLowerAscii()):
+                  break
+                raise e
+            if res.hasKey(responseKey) and res[responseKey].kind == JArray:
+              for item in res[responseKey].items:
+                if item.kind == JObject:
+                  if skipUi:
+                    let uri = item{"uri"}.getStr(item{"uriTemplate"}.getStr(""))
+                    if uri.startsWith("ui://"):
+                      continue
+                  var copyItem = copy(item)
+                  copyItem["server"] = %sname
+                  itemsArr.add(copyItem)
+            cursor = res{"nextCursor"}.getStr("")
+            if cursor.len == 0:
+              break
         except CatchableError as e:
-          return ToolOutput(content: @[textBlock("Failed to list MCP resources: " & e.msg)], isError: true)
-      ToolOutput(content: @[textBlock($(%*{ "resources": resourcesArr }))], isError: false)
+          return ToolOutput(content: @[textBlock(errorPrefix & e.msg)], isError: true)
+      ToolOutput(content: @[textBlock($(%*{ outputKey: itemsArr }))], isError: false)
   )
+
+proc registerMcpResourceTools(mgr: McpManager, reg: ToolRegistry, exposure: ToolExposure) =
+  let listTool = makeMcpListTool(mgr, exposure,
+    "list_mcp_resources",
+    "List resources offered by connected MCP servers.",
+    "List MCP server resources",
+    "resources/list", "resources", "resources",
+    "Failed to list MCP resources: ",
+    skipUi = true, ignoreMethodNotFound = false)
+  let templatesTool = makeMcpListTool(mgr, exposure,
+    "list_mcp_resource_templates",
+    "List resource templates offered by connected MCP servers.",
+    "List MCP resource templates",
+    "resources/templates/list", "resourceTemplates", "templates",
+    "Failed to list MCP resource templates: ",
+    skipUi = true, ignoreMethodNotFound = true)
 
   let readResTool = AgentTool(
     name: "read_mcp_resource",
@@ -1035,6 +1258,8 @@ proc registerMcpResourceTools(mgr: McpManager, reg: ToolRegistry, exposure: Tool
       let uri = args{"uri"}.getStr("").strip()
       if not mgr.servers.hasKey(sname):
         return ToolOutput(content: @[textBlock("Unknown MCP server: " & sname)], isError: true)
+      discard ensureServerConnected(mgr, sname)
+      refreshDynamicTools(mgr)
       let sess = mgr.servers[sname]
       if sess.state != mcsConnected:
         return ToolOutput(content: @[textBlock("MCP server '" & sname & "' is not connected")], isError: true)
@@ -1062,12 +1287,15 @@ proc registerMcpResourceTools(mgr: McpManager, reg: ToolRegistry, exposure: Tool
   )
 
   reg.tools[listTool.name] = listTool
+  reg.tools[templatesTool.name] = templatesTool
   reg.tools[readResTool.name] = readResTool
   if exposure == teDirect:
     reg.activeNames.incl(listTool.name)
+    reg.activeNames.incl(templatesTool.name)
     reg.activeNames.incl(readResTool.name)
   else:
     reg.discoverableNames.incl(listTool.name)
+    reg.discoverableNames.incl(templatesTool.name)
     reg.discoverableNames.incl(readResTool.name)
 
 proc buildMcpAgentTool(sess: McpServerSession, rt: McpRemoteTool, serverName, workspaceRoot: string): AgentTool =
@@ -1084,53 +1312,176 @@ proc buildMcpAgentTool(sess: McpServerSession, rt: McpRemoteTool, serverName, wo
       callMcpTool(sess, rawToolName, args, workspaceRoot, ctx.abort)
   )
 
+proc registerServerToolsInto(mgr: McpManager, srvName: string, sess: McpServerSession,
+    oldTools: seq[McpRemoteTool], preserveActive: bool): bool =
+  ## Add or refresh one server's tools in the registry. Returns true if any deferred tools exist.
+  let reg = mgr.registry
+  if reg.isNil:
+    return false
+  var oldNames = initHashSet[string]()
+  var preservedActive = initHashSet[string]()
+  for rt in oldTools:
+    oldNames.incl(rt.qualifiedName)
+    if rt.qualifiedName in reg.activeNames:
+      preservedActive.incl(rt.qualifiedName)
+  var newNames = initHashSet[string]()
+  for rt in sess.remoteTools:
+    newNames.incl(rt.qualifiedName)
+    reg.tools[rt.qualifiedName] = buildMcpAgentTool(sess, rt, srvName, mgr.workspaceRoot)
+    reg.activeNames.excl(rt.qualifiedName)
+    reg.discoverableNames.excl(rt.qualifiedName)
+    let keepActive = preserveActive and rt.qualifiedName in preservedActive
+    if rt.effectiveExposure == teDirect:
+      reg.activeNames.incl(rt.qualifiedName)
+    elif rt.effectiveExposure in {teDeferred, teCodemode}:
+      reg.discoverableNames.incl(rt.qualifiedName)
+      if keepActive:
+        reg.activeNames.incl(rt.qualifiedName)
+      result = true
+    if sess.config.lazy and rt.effectiveExposure == teDirect:
+      mgr.lazyDirectTools.incl(rt.qualifiedName)
+    else:
+      mgr.lazyDirectTools.excl(rt.qualifiedName)
+  for old in oldNames:
+    if old notin newNames:
+      if reg.tools.hasKey(old):
+        reg.tools.del(old)
+      reg.activeNames.excl(old)
+      reg.discoverableNames.excl(old)
+      mgr.lazyDirectTools.excl(old)
+
+proc ensureResourceTools(mgr: McpManager) =
+  if mgr.isNil or mgr.registry.isNil or mgr.resourcesRegistered:
+    return
+  var anyResources = false
+  var widestResExposure = teDeferred
+  for _, sess in mgr.servers.pairs:
+    if sess.state == mcsConnected and sess.hasResources and
+        sess.config.exposure != teHidden:
+      anyResources = true
+      if sess.config.exposure == teDirect:
+        widestResExposure = teDirect
+  if anyResources:
+    registerMcpResourceTools(mgr, mgr.registry, widestResExposure)
+    mgr.resourcesRegistered = true
+
+proc enableToolSearchIfNeeded(mgr: McpManager) =
+  if mgr.isNil or mgr.registry.isNil:
+    return
+  var needed = false
+  for _, sess in mgr.servers.pairs:
+    if not sess.config.enabled:
+      continue
+    if sess.config.lazy and sess.state in {mcsIdle, mcsFailed}:
+      needed = true
+    if sess.state == mcsConnected:
+      if sess.hasResources and sess.config.exposure in {teDeferred, teCodemode}:
+        needed = true
+      for rt in sess.remoteTools:
+        if rt.effectiveExposure in {teDeferred, teCodemode}:
+          needed = true
+  if needed and mgr.registry.tools.hasKey("tool_search"):
+    mgr.registry.activeNames.incl("tool_search")
+
+proc applyRegisteredToolOverrides(mgr: McpManager) =
+  if mgr.toolOverrides.len > 0 and not mgr.registry.isNil:
+    for entries in mgr.toolOverrides:
+      mgr.registry.applyToolOverrides(entries)
+
+proc connectLazyServer(mgr: McpManager, srvName: string): bool =
+  if mgr.isNil or mgr.registry.isNil or not mgr.servers.hasKey(srvName):
+    return false
+  let sess = mgr.servers[srvName]
+  if not sess.config.enabled or not sess.config.lazy:
+    return sess.state == mcsConnected
+  if sess.state == mcsConnected:
+    return true
+  if sess.state != mcsIdle:
+    return false
+  sess.connectServer(mgr.cfg, mgr.security)
+  if sess.state == mcsFailed:
+    mgr.diagnostics.add("MCP server '" & srvName & "' failed to connect: " & sess.lastError)
+    return false
+  discard registerServerToolsInto(mgr, srvName, sess, @[], preserveActive = true)
+  ensureResourceTools(mgr)
+  enableToolSearchIfNeeded(mgr)
+  applyRegisteredToolOverrides(mgr)
+  true
+
+proc ensureLazyConnected*(mgr: McpManager) =
+  ## Connect enabled lazy servers on first use (tool search or resource listing).
+  if mgr.isNil:
+    return
+  for name, sess in mgr.servers.pairs:
+    if sess.config.enabled and sess.config.lazy and sess.state == mcsIdle:
+      discard connectLazyServer(mgr, name)
+
+proc ensureServerConnected*(mgr: McpManager, serverName: string): bool =
+  if mgr.isNil or not mgr.servers.hasKey(serverName):
+    return false
+  let sess = mgr.servers[serverName]
+  if sess.state == mcsConnected:
+    return true
+  if sess.config.enabled and sess.config.lazy and sess.state == mcsIdle:
+    return connectLazyServer(mgr, serverName)
+  false
+
+proc refreshDynamicTools*(mgr: McpManager) =
+  ## Poll stdio notifications and refresh tools/list after tools/list_changed.
+  if mgr.isNil or mgr.registry.isNil:
+    return
+  for name, sess in mgr.servers.pairs:
+    if sess.state != mcsConnected:
+      continue
+    if sess.config.transportKind == mtkStdio:
+      try: sess.pollStdioNotifications(mgr.workspaceRoot)
+      except CatchableError: discard
+    sess.resourcesListChanged = false
+    if not sess.toolsListChanged:
+      continue
+    sess.toolsListChanged = false
+    let oldTools = sess.remoteTools
+    try:
+      let fresh = fetchServerTools(sess, mgr.workspaceRoot)
+      sess.remoteTools = fresh
+      discard registerServerToolsInto(mgr, name, sess, oldTools, preserveActive = true)
+      ensureResourceTools(mgr)
+      enableToolSearchIfNeeded(mgr)
+      applyRegisteredToolOverrides(mgr)
+      sess.lastError = ""
+    except CatchableError as e:
+      sess.remoteTools = oldTools
+      mgr.diagnostics.add("MCP server '" & name & "' tool refresh failed: " & e.msg)
+
 proc newMcpManager*(cfg: ConfigBundle, reg: ToolRegistry, connectNow = true, security: SecurityPolicy = nil): McpManager =
   ## Load MCP configurations, connect enabled servers, and bind their tools into ToolRegistry.
   let (configs, diags) = loadMcpConfigs(cfg)
   result = McpManager(
     servers: initOrderedTable[string, McpServerSession](),
     diagnostics: diags,
-    workspaceRoot: cfg.cwd
+    workspaceRoot: cfg.cwd,
+    registry: reg,
+    cfg: cfg,
+    security: security,
+    lazyDirectTools: initHashSet[string]()
   )
-
-  var needToolSearch = false
-  var anyResources = false
-  var widestResExposure = teDeferred
 
   for name, scfg in configs.pairs:
     let sess = McpServerSession(
       config: scfg,
       state: (if scfg.enabled: mcsIdle else: mcsDisabled)
     )
-    if connectNow and scfg.enabled:
+    if connectNow and scfg.enabled and not scfg.lazy:
       sess.connectServer(cfg, security)
       if sess.state == mcsFailed:
         result.diagnostics.add("MCP server '" & name & "' failed to connect: " & sess.lastError)
     result.servers[name] = sess
 
     if sess.state == mcsConnected:
-      if sess.hasResources and scfg.exposure != teHidden:
-        anyResources = true
-        if scfg.exposure == teDirect:
-          widestResExposure = teDirect
+      discard registerServerToolsInto(result, name, sess, @[], preserveActive = false)
 
-      for rt in sess.remoteTools:
-        let agentTool = buildMcpAgentTool(sess, rt, name, cfg.cwd)
-        reg.tools[rt.qualifiedName] = agentTool
-        if rt.effectiveExposure == teDirect:
-          reg.activeNames.incl(rt.qualifiedName)
-        elif rt.effectiveExposure in {teDeferred, teCodemode}:
-          reg.discoverableNames.incl(rt.qualifiedName)
-          needToolSearch = true
-
-  if anyResources:
-    registerMcpResourceTools(result, reg, widestResExposure)
-    if widestResExposure != teDirect:
-      needToolSearch = true
-
-  # Auto-enable tool_search when deferred/codemode MCP tools are present so any Pi mcp.json works seamlessly!
-  if needToolSearch and reg.tools.hasKey("tool_search"):
-    reg.activeNames.incl("tool_search")
+  ensureResourceTools(result)
+  enableToolSearchIfNeeded(result)
 
 proc configureRuntimeTools*(cfg: ConfigBundle, overrides: seq[seq[string]],
                             noTools, noMcp: bool, security: SecurityPolicy = nil,
@@ -1141,12 +1492,25 @@ proc configureRuntimeTools*(cfg: ConfigBundle, overrides: seq[seq[string]],
     McpManager(servers: initOrderedTable[string, McpServerSession](), workspaceRoot: cfg.cwd)
   else:
     newMcpManager(cfg, result.tools, security = security)
+  if not result.mcp.isNil:
+    result.mcp.toolOverrides = overrides
   if not noTools:
     for tool in additionalTools:
       result.tools.tools[tool.name] = tool
       result.tools.activeNames.incl(tool.name)
     for entries in overrides:
       result.tools.applyToolOverrides(entries)
+
+proc attachMcpManager*(ctx: ToolContext, mgr: McpManager) =
+  ## Wire dynamic MCP refresh/lazy hooks into one tool execution context.
+  if ctx.isNil or mgr.isNil:
+    return
+  ctx.mcpRefresh = proc() {.closure.} =
+    mgr.refreshDynamicTools()
+  ctx.mcpEnsureLazyConnected = proc() {.closure.} =
+    mgr.ensureLazyConnected()
+  ctx.mcpIsLazyDirectTool = proc(name: string): bool {.closure.} =
+    name in mgr.lazyDirectTools
 
 proc closeAll*(mgr: McpManager) =
   ## Shut down all connected MCP servers cleanly.
@@ -1156,11 +1520,19 @@ proc closeAll*(mgr: McpManager) =
     sess.closeServer()
 
 proc formatMcpServersPromptSection*(mgr: McpManager): string =
-  ## Build <mcp_servers> summary for deferred/codemode servers, matching Pi's prompt layout.
+  ## Build <mcp_servers> summary for lazy servers and deferred/codemode tools.
   if mgr.isNil or mgr.servers.len == 0:
     return ""
   var lines: seq[string] = @[]
   for name, sess in mgr.servers.pairs:
+    let summary = mcpServerSummary(sess)
+    if sess.config.lazy and sess.state in {mcsIdle, mcsFailed}:
+      var line = "- " & name & " (lazy, namespace: mcp__" & sanitizeMcpIdent(name) &
+        ", not connected yet — call `tool_search` to connect and load its tools)"
+      if summary.len > 0:
+        line.add(": " & summary)
+      lines.add(line)
+      continue
     if sess.state != mcsConnected:
       continue
     var indirectCount = 0
@@ -1169,13 +1541,9 @@ proc formatMcpServersPromptSection*(mgr: McpManager): string =
         inc indirectCount
     if indirectCount == 0:
       continue
-    var summary = sess.config.description.strip()
-    if summary.len == 0 and sess.instructions.strip().len > 0:
-      summary = sess.instructions.strip().splitLines()[0]
-    if summary.len == 0:
-      summary = $indirectCount & " indirect tool(s)"
+    let desc = if summary.len > 0: summary else: $indirectCount & " indirect tool(s)"
     lines.add("- " & name & " (namespace: mcp__" & sanitizeMcpIdent(name) & ", " &
-              $indirectCount & " deferred tools — discover and load with `tool_search`): " & summary)
+              $indirectCount & " deferred tools — discover and load with `tool_search`): " & desc)
   if lines.len == 0:
     return ""
-  "Connected MCP servers with deferred tools (use `tool_search` to load matching tools before calling):\n" & lines.join("\n")
+  "MCP servers with lazy or deferred tools (use `tool_search` to connect/search and load matching tools before calling):\n" & lines.join("\n")

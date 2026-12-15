@@ -956,7 +956,10 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
         """{"id":"empty","type":"get_entries"}""",
         """{"id":"3","type":"prompt","message":"/pingtpl Alice"}""",
         """{"id":"4","type":"get_last_assistant_text"}""",
-        """{"id":"5","type":"get_tree"}"""
+        """{"id":"5","type":"get_tree"}""",
+        """{"id":"6","type":"get_browser_status"}""",
+        """{"id":"7","type":"set_browser_config","mode":"profile","headed":true,"cdp":"9333"}""",
+        """{"id":"8","type":"get_browser_status"}"""
       ].join("\n") & "\n"
 
       rpcProc.inputStream.write(rpcInput)
@@ -972,6 +975,8 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       var sawAgentEnd = false
       var sawLastText = false
       var sawTree = false
+      var sawBrowserStatus = false
+      var sawBrowserConfig = false
       for line in rpcOut.splitLines():
         let t = line.strip()
         if t.len == 0: continue
@@ -996,6 +1001,16 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
           check tree[0]["entry"]["message"]["role"].getStr() == "user"
           check tree[0]["children"][0]["entry"]["id"] == j["data"]["leafId"]
           sawTree = true
+        elif j{"id"}.getStr("") == "6" and j{"success"}.getBool():
+          check j["data"]["mode"].getStr() == "auto-connect"
+          sawBrowserStatus = true
+        elif j{"id"}.getStr("") == "7" and j{"success"}.getBool():
+          check j["data"]["mode"].getStr() == "profile"
+          check j["data"]["headed"].getBool()
+          check j["data"]["cdp"].getStr() == "9333"
+          sawBrowserConfig = true
+        elif j{"id"}.getStr("") == "8" and j{"success"}.getBool():
+          check j["data"]["mode"].getStr() == "profile"
 
       check sawState
       check sawPromptCmd
@@ -1003,6 +1018,9 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       check sawAgentEnd
       check sawLastText
       check sawTree
+      check sawBrowserStatus
+      check sawBrowserConfig
+      check parseJson(readFile(agentDir / "settings.json"))["browser"]["mode"].getStr() == "profile"
       check "\"type\":\"message_start\"" in rpcOut
       check "\"type\":\"message_update\"" in rpcOut
       check "\"type\":\"message_end\"" in rpcOut

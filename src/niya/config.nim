@@ -8,6 +8,7 @@ import ./types
 const
   ProjectConfigDirName* = ".pi"
   DefaultBuiltInTools* = @["read", "bash", "edit", "write", "grep", "find", "ls", "ask_question"]
+  BrowserModes* = ["auto-connect", "profile", "cdp", "isolated"]
 
 type
   ProjectTrustMode* = enum
@@ -83,6 +84,13 @@ type
     timeoutMs*: int
     servers*: OrderedTable[string, LspServerConfig]
 
+  BrowserSettings* = object
+    mode*: string
+    headed*: bool
+    cdp*: string
+    profileDir*: string
+    executablePath*: string
+
   NiyaSettings* = object
     defaultProvider*: string
     defaultModel*: string
@@ -97,6 +105,7 @@ type
     goal*: GoalSettings
     permissions*: PermissionRules
     lsp*: LspSettings
+    browser*: BrowserSettings
     sessionDir*: string
     compaction*: CompactionSettings
     httpProxy*: string
@@ -375,6 +384,7 @@ proc defaultSettings*(): NiyaSettings =
       evidenceBytes: 32 * 1024, diffBytes: 12 * 1024),
     permissions: PermissionRules(allow: @[], ask: @[], deny: @[]),
     lsp: LspSettings(enabled: false, timeoutMs: 2500, servers: initOrderedTable[string, LspServerConfig]()),
+    browser: BrowserSettings(mode: "auto-connect", headed: false, cdp: "", profileDir: "", executablePath: ""),
     sessionDir: "",
     compaction: CompactionSettings(enabled: true, reserveTokens: 16384, keepRecentTokens: 20000),
     httpProxy: "",
@@ -390,6 +400,15 @@ proc defaultSettings*(): NiyaSettings =
     enableSkillCommands: true,
     securityMode: smAuto
   )
+
+proc normalizeBrowserSettings*(cfg: BrowserSettings): BrowserSettings =
+  result = cfg
+  result.mode = cfg.mode.strip().toLowerAscii()
+  if result.mode notin BrowserModes:
+    result.mode = "auto-connect"
+  result.cdp = cfg.cdp.strip()
+  result.profileDir = cfg.profileDir.strip()
+  result.executablePath = cfg.executablePath.strip()
 
 proc readJsonFileSafe*(path: string, diagnostics: var seq[string]): Option[JsonNode] =
   ## Read and parse a JSON file safely, recording diagnostics on malformed JSON.
@@ -537,6 +556,23 @@ proc mergeSettingsNode*(s: var NiyaSettings, node: JsonNode, baseDir: string, is
               let e = ext.getStr().strip().toLowerAscii()
               if e.len > 0: cfgSrv.extensions.add(if e.startsWith("."): e else: "." & e)
         s.lsp.servers[name] = cfgSrv
+
+  # Browser control applies only to user-scoped configuration so untrusted
+  # projects cannot choose an executable, profile directory, or CDP target.
+  if isUserScope and node.hasKey("browser") and node["browser"].kind == JObject:
+    let b = node["browser"]
+    if b.hasKey("mode") and b["mode"].kind == JString:
+      let rawMode = b["mode"].getStr().strip().toLowerAscii()
+      s.browser.mode = if rawMode in BrowserModes: rawMode else: "auto-connect"
+    assignBool(b, "headed", s.browser.headed)
+    if b.hasKey("cdp") and b["cdp"].kind == JString:
+      s.browser.cdp = b["cdp"].getStr().strip()
+    if b.hasKey("profileDir") and b["profileDir"].kind == JString:
+      let rawDir = b["profileDir"].getStr().strip()
+      s.browser.profileDir = if rawDir.len > 0: resolvePathFrom(rawDir, baseDir) else: ""
+    if b.hasKey("executablePath") and b["executablePath"].kind == JString:
+      let rawExe = b["executablePath"].getStr().strip()
+      s.browser.executablePath = if rawExe.len > 0: resolvePathFrom(rawExe, baseDir) else: ""
 
   if node.hasKey("sessionDir") and node["sessionDir"].kind == JString:
     let rawDir = node["sessionDir"].getStr().strip()
@@ -725,6 +761,30 @@ proc saveDefaultModelInSettings*(agentDir, providerId, modelId: string): bool =
   let root = parsed.get
   root["defaultProvider"] = %providerId
   root["defaultModel"] = %modelId
+  try:
+    writeFileAtomic(settingsPath, root.pretty() & "\n")
+    true
+  except CatchableError:
+    false
+
+proc saveBrowserSettings*(agentDir: string, cfg: BrowserSettings): bool =
+  ## Persist the user-scoped `browser` object into ~/.pi/agent/settings.json while preserving other keys.
+  let settingsPath = agentDir / "settings.json"
+  let parsed = loadJsonObjectStrict(settingsPath)
+  if parsed.isNone: return false
+  let norm = normalizeBrowserSettings(cfg)
+  var obj = newJObject()
+  obj["mode"] = %norm.mode
+  if norm.headed:
+    obj["headed"] = %true
+  if norm.cdp.len > 0:
+    obj["cdp"] = %norm.cdp
+  if norm.profileDir.len > 0:
+    obj["profileDir"] = %norm.profileDir
+  if norm.executablePath.len > 0:
+    obj["executablePath"] = %norm.executablePath
+  let root = parsed.get
+  root["browser"] = obj
   try:
     writeFileAtomic(settingsPath, root.pretty() & "\n")
     true

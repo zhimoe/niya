@@ -21,6 +21,7 @@ type
     subagentsEnabled*: bool
     maxTurns*: int
     transport*: HttpStreamTransport
+    shellTaskStoreDir*: string
 
   RuntimeBundle* = ref object
     rt*: AgentRuntime
@@ -117,7 +118,7 @@ proc buildRuntimeBundle*(opts: RuntimeBuildOptions, session: SessionManager,
     rt.toolOverrides = opts.toolOverrides
     rt.noTools = opts.noTools
     rt.noMcp = opts.noMcp
-    rt.shellTasks = newShellTaskManager()
+    rt.shellTasks = newShellTaskManager(opts.shellTaskStoreDir)
     rt.subagentsEnabled = opts.subagentsEnabled and not opts.noTools
     rt.subagentProfiles = discoveredProfiles.profiles
     rt.subagentProfileDiagnostics = discoveredProfiles.diagnostics

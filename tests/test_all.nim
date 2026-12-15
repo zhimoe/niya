@@ -12,3 +12,4 @@ include ./test_goal
 include ./test_subagents
 include ./test_sdk
 include ./test_properties
+include ./test_browser

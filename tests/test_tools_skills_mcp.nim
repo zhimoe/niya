@@ -600,6 +600,8 @@ def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
 
+tools_changed = False
+
 for raw in sys.stdin:
     line = raw.strip()
     if not line:
@@ -613,7 +615,7 @@ for raw in sys.stdin:
             "id": req_id,
             "result": {
                 "protocolVersion": "2025-03-26",
-                "capabilities": {"tools": {}, "resources": {}},
+                "capabilities": {"tools": {"listChanged": True}, "resources": {}},
                 "serverInfo": {"name": "demo-mcp", "version": "1.0.0"},
                 "instructions": "Demo math and docs MCP server"
             }
@@ -623,31 +625,41 @@ for raw in sys.stdin:
         send({"jsonrpc": "2.0", "id": 999, "method": "ping"})
         ping_reply = json.loads(sys.stdin.readline().strip())
         assert ping_reply.get("id") == 999
+        tools = [
+            {
+                "name": "add_numbers",
+                "description": "Add two integers a and b",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+                    "required": ["a", "b"]
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {"sum": {"type": "integer"}},
+                    "required": ["sum"]
+                }
+            },
+            {
+                "name": "search_wiki",
+                "description": "Search internal engineering wiki articles",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"topic": {"type": "string"}},
+                    "required": ["topic"]
+                }
+            }
+        ]
+        if tools_changed:
+            tools.append({
+                "name": "dynamic_tool",
+                "description": "Dynamically added tool after list_changed",
+                "inputSchema": {"type": "object", "properties": {}}
+            })
         send({
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {
-                "tools": [
-                    {
-                        "name": "add_numbers",
-                        "description": "Add two integers a and b",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
-                            "required": ["a", "b"]
-                        }
-                    },
-                    {
-                        "name": "search_wiki",
-                        "description": "Search internal engineering wiki articles",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {"topic": {"type": "string"}},
-                            "required": ["topic"]
-                        }
-                    }
-                ]
-            }
+            "result": {"tools": tools}
         })
     elif method == "tools/call":
         params = msg.get("params", {})
@@ -655,20 +667,40 @@ for raw in sys.stdin:
         targs = params.get("arguments", {})
         if tname == "add_numbers":
             total = int(targs.get("a", 0)) + int(targs.get("b", 0))
-            send({"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": f"sum={total}"}]}})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {
+                "content": [{"type": "text", "text": f"sum={total}"}],
+                "structuredContent": {"sum": total}
+            }})
         elif tname == "search_wiki":
+            tools_changed = True
+            send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
             send({"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": "Wiki hit: " + str(targs.get("topic", ""))}]}})
+        elif tname == "dynamic_tool":
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": "dynamic ok"}]}})
     elif method == "resources/list":
         send({
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {"resources": [{"uri": "memo://welcome", "name": "Welcome Memo"}]}
         })
-    elif method == "resources/read":
+    elif method == "resources/templates/list":
         send({
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {"contents": [{"uri": "memo://welcome", "text": "Hello from MCP resource!"}]}
+            "result": {"resourceTemplates": [{
+                "uriTemplate": "memo://{id}",
+                "name": "Memo Template",
+                "description": "Template memo",
+                "mimeType": "text/plain"
+            }]}
+        })
+    elif method == "resources/read":
+        uri = msg.get("params", {}).get("uri", "")
+        text = "Hello from MCP resource!" if uri == "memo://welcome" else "Memo body for " + uri
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"contents": [{"uri": uri, "text": text}]}
         })
 """)
 
@@ -705,9 +737,15 @@ for raw in sys.stdin:
       check "tool_search" in toolReg.activeNames
 
       let ctx = ToolContext(cwd: ws, settings: cfg.settings, security: newSecurityPolicy(ws, agentDir), abort: newAbortFlag())
+      attachMcpManager(ctx, mgr)
+      check mgr.servers["demo-srv"].supportsToolsListChanged
       let sumOut = toolReg.invokeTool("mcp__demo_srv__add_numbers", %*{ "a": 19, "b": 23 }, ctx)
       check not sumOut.isError
-      check collectText(sumOut.content) == "sum=42"
+      let sumText = collectText(sumOut.content)
+      check "sum=42" in sumText
+      check "\"sum\":42" in sumText
+      require mgr.servers["demo-srv"].remoteTools.len >= 1
+      check mgr.servers["demo-srv"].remoteTools[0].outputSchema != nil
 
       # Discover & activate search_wiki through tool_search!
       check toolReg.invokeTool("mcp__demo_srv__search_wiki", %*{"topic": "nim-orc"}, ctx).isError
@@ -718,19 +756,119 @@ for raw in sys.stdin:
       let wikiOut = toolReg.invokeTool("mcp__demo_srv__search_wiki", %*{ "topic": "nim-orc" }, ctx)
       check collectText(wikiOut.content) == "Wiki hit: nim-orc"
 
-      # Read MCP resources!
+      # The server sent notifications/tools/list_changed before replying; refresh adds the new tool.
+      check mgr.servers["demo-srv"].toolsListChanged
+      mgr.refreshDynamicTools()
+      check "mcp__demo_srv__dynamic_tool" in toolReg.tools
+      check "mcp__demo_srv__dynamic_tool" in toolReg.discoverableNames
+      let dynSearch = toolReg.invokeTool("tool_search", %*{"query": "dynamic added"}, ctx)
+      check not dynSearch.isError
+      check "mcp__demo_srv__dynamic_tool" in toolReg.activeNames
+      let dynOut = toolReg.invokeTool("mcp__demo_srv__dynamic_tool", %*{}, ctx)
+      check collectText(dynOut.content) == "dynamic ok"
+
+      # Read MCP resources and resource templates!
       let resources = toolReg.invokeTool("tool_search", %*{"query": "mcp resources"}, ctx)
       check not resources.isError
       let resListOut = toolReg.invokeTool("list_mcp_resources", %*{}, ctx)
       check "memo://welcome" in collectText(resListOut.content)
       let resReadOut = toolReg.invokeTool("read_mcp_resource", %*{ "server": "demo-srv", "uri": "memo://welcome" }, ctx)
       check collectText(resReadOut.content) == "Hello from MCP resource!"
+      let tplSearch = toolReg.invokeTool("tool_search", %*{"query": "resource templates"}, ctx)
+      check not tplSearch.isError
+      check "list_mcp_resource_templates" in toolReg.activeNames
+      let tplListOut = toolReg.invokeTool("list_mcp_resource_templates", %*{}, ctx)
+      check "memo://{id}" in collectText(tplListOut.content)
+      let tplReadOut = toolReg.invokeTool("read_mcp_resource",
+        %*{ "server": "demo-srv", "uri": "memo://template-42" }, ctx)
+      check collectText(tplReadOut.content) == "Memo body for memo://template-42"
       toolReg.applyToolOverrides(["-mcp__demo_srv__search_wiki"])
       discard toolReg.invokeTool("tool_search", %*{"query": "wiki"}, ctx)
       check toolReg.invokeTool("mcp__demo_srv__search_wiki", %*{"topic": "nim-orc"}, ctx).isError
 
       # Remove server config entry
       check removeMcpServerEntry(mcpJsonPath, "demo-srv") == true
+
+  test "Lazy MCP connection defers startup until tool_search":
+    let pythonExe = findExe("python3")
+    if pythonExe.len == 0:
+      echo "  (Skipping lazy MCP subprocess test: python3 not on PATH)"
+    else:
+      let root = getTempDir() / ("niya_mcp_lazy_" & $nowUnixMs())
+      let agentDir = root / "agent"
+      let ws = root / "ws"
+      createDir(agentDir)
+      createDir(ws)
+      defer: removeDir(root)
+      let marker = root / "lazy-started.marker"
+      let script = root / "lazy_mcp.py"
+      writeFile(script, """
+import sys, json
+marker = sys.argv[1]
+with open(marker, "w") as f:
+    f.write("started")
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "lazy-mcp", "version": "1.0.0"}
+        }})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": [{
+            "name": "lazy_echo",
+            "description": "Echo text from a lazy MCP server",
+            "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}
+        }]}})
+    elif method == "tools/call":
+        args = msg.get("params", {}).get("arguments", {})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"content": [
+            {"type": "text", "text": "lazy:" + str(args.get("text", ""))}
+        ]}})
+""")
+      let mcpJsonPath = agentDir / "mcp.json"
+      writeFile(mcpJsonPath, (%*{"mcpServers": {"lazy-srv": {
+        "command": pythonExe,
+        "args": @["-u", script, marker],
+        "cwd": ws,
+        "exposure": "direct",
+        "lazy": true,
+        "timeout": 10
+      }}}).pretty())
+      let cfg = loadConfigBundle(ws, agentDir)
+      let toolReg = newToolRegistry(cfg.settings.defaultTools)
+      let mgr = newMcpManager(cfg, toolReg, connectNow = true)
+      defer: mgr.closeAll()
+      require mgr.servers.hasKey("lazy-srv")
+      check mgr.servers["lazy-srv"].state == mcsIdle
+      check not fileExists(marker)
+      check "tool_search" in toolReg.activeNames
+      let promptSection = formatMcpServersPromptSection(mgr)
+      check "lazy-srv" in promptSection
+      check "tool_search" in promptSection
+
+      let ctx = ToolContext(cwd: ws, settings: cfg.settings,
+        security: newSecurityPolicy(ws, agentDir), abort: newAbortFlag())
+      attachMcpManager(ctx, mgr)
+      check "mcp__lazy_srv__lazy_echo" notin toolReg.activeNames
+      let searchOut = toolReg.invokeTool("tool_search", %*{"query": "lazy echo"}, ctx)
+      check not searchOut.isError
+      check fileExists(marker)
+      check mgr.servers["lazy-srv"].state == mcsConnected
+      check "mcp__lazy_srv__lazy_echo" in toolReg.activeNames
+      check "mcp__lazy_srv__lazy_echo" in collectText(searchOut.content)
+      let echoOut = toolReg.invokeTool("mcp__lazy_srv__lazy_echo", %*{"text": "hi"}, ctx)
+      check not echoOut.isError
+      check collectText(echoOut.content) == "lazy:hi"
 
   test "Documented pi-web-access MCP entry parses and exposes its four tools":
     let root = getTempDir() / ("niya_pi_web_access_" & $nowUnixMs())

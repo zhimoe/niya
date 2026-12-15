@@ -152,3 +152,33 @@ suite "Embedding SDK":
     # Cross-workspace session search.
     let hits = agent.searchSessions("Step one", allWorkspaces = true)
     check hits.len >= 1
+
+  test "SDK exposes browser status, configuration, and validation":
+    let root = getTempDir() / ("niya_sdk_browser_" & $nowUnixMs())
+    let agentDir = root / "agent"
+    let ws = root / "ws"
+    createDir(agentDir)
+    createDir(ws)
+    defer: removeDir(root)
+    writeFile(agentDir / "models.json", """{"providers":{"local-test":{
+      "api":"openai-completions","apiKey":"test",
+      "baseUrl":"http://127.0.0.1:9/v1",
+      "models":[{"id":"sdk"}]}}}""")
+    let agent = newNiyaAgent(NiyaAgentOptions(
+      cwd: ws, agentDir: agentDir, model: "local-test/sdk",
+      noMcp: true, persist: false))
+    defer: agent.close()
+
+    let initial = agent.browserStatusJson()
+    check initial["mode"].getStr() == "auto-connect"
+    check initial["cdp"].getStr() == "9222"
+    let updated = agent.setBrowserConfig(%*{"mode": "isolated", "headed": true, "cdp": "9333"})
+    check updated["mode"].getStr() == "isolated"
+    check updated["headed"].getBool()
+    check updated["cdp"].getStr() == "9333"
+    check agent.browserStatusJson()["mode"].getStr() == "isolated"
+    check parseJson(readFile(agentDir / "settings.json"))["browser"]["mode"].getStr() == "isolated"
+    expect ValueError:
+      discard agent.setBrowserConfig(%*{"mode": "bogus"})
+    expect ValueError:
+      discard agent.setBrowserConfig(%*{"headed": "yes"})
