@@ -571,6 +571,7 @@ Step 1: Run full suite before tagging.""")
 
     let xml = formatSkillsForPrompt(skillsList)
     check "<name>nim-style</name>" in xml
+    check "read its SKILL.md and any needed reference/resource files together in one turn" in xml
     # disable-model-invocation skill is hidden from automatic prompt XML
     check "deploy-only" notin xml
 

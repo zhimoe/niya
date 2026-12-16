@@ -277,6 +277,7 @@ proc formatSkillsForPrompt*(skills: openArray[Skill], readerTool = "read"): stri
     else:
       "Load a skill's file when the task matches its description."),
     "Resolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.",
+    "When a skill applies, read its SKILL.md and any needed reference/resource files together in one turn instead of listing directories first.",
     "",
     "<available_skills>"
   ]

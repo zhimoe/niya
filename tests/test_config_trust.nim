@@ -1,6 +1,6 @@
 # Unit tests for Pi configuration loading, value interpolation, project trust, and runtime security policy.
 
-import std/[json, options, os, osproc, strutils, tables, unittest]
+import std/[json, options, os, osproc, strtabs, strutils, tables, unittest]
 import ../src/niya/[types, config, trust, agent, sandbox]
 
 proc makeTempTestDir(prefix: string): string =
@@ -249,6 +249,57 @@ suite "Config, Auth, Models, and Trust Security":
       let res = execCmdEx(quoteShellCommand(@[exe] & args))
       check res.exitCode != 0
       check "TOP_SECRET_HOME_PROBE" notin res.output
+
+  test "Sandboxed environment preserves toolchain vars and allows skill reads":
+    let root = makeTempTestDir("sandbox_env")
+    defer: removeDir(root)
+    let agentDir = root / "agent"
+    let ws = root / "ws"
+    let scratch = root / "scratch"
+    createDir(agentDir / "skills" / "demo")
+    createDir(ws)
+    createDir(scratch)
+    writeFile(agentDir / "skills" / "demo" / "SKILL.md", "---\nname: demo\ndescription: Demo\n---\nBody")
+    writeFile(agentDir / "auth.json", "{}")
+    let keys = ["GOCACHE", "GOPATH", "GOMODCACHE", "GOROOT", "GOTMPDIR",
+                "RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN"]
+    putEnv("GOCACHE", "/custom/go-cache")
+    putEnv("GOPATH", "/custom/gopath")
+    putEnv("GOMODCACHE", "/custom/gomodcache")
+    putEnv("GOROOT", "/custom/goroot")
+    putEnv("GOTMPDIR", "/custom/gotmp")
+    putEnv("RUSTUP_HOME", "/custom/rustup")
+    putEnv("CARGO_HOME", "/custom/cargo")
+    putEnv("RUSTUP_TOOLCHAIN", "stable-test")
+    defer:
+      for key in keys:
+        delEnv(key)
+
+    let policy = newSecurityPolicy(ws, agentDir, smAuto)
+    policy.sandboxMode = sandboxWorkspaceWrite
+    policy.sandboxTempDir = scratch
+    let env = policy.processEnvironment()
+    check env["GOCACHE"] == "/custom/go-cache"
+    check env["GOPATH"] == "/custom/gopath"
+    check env["GOMODCACHE"] == "/custom/gomodcache"
+    check env["GOROOT"] == "/custom/goroot"
+    check env["GOTMPDIR"] == "/custom/gotmp"
+    check env["RUSTUP_HOME"] == "/custom/rustup"
+    check env["CARGO_HOME"] == "/custom/cargo"
+    check env["RUSTUP_TOOLCHAIN"] == "stable-test"
+    check env["TMPDIR"] == scratch
+
+    for key in keys:
+      delEnv(key)
+    let defaults = policy.processEnvironment()
+    check defaults["GOCACHE"] == scratch / "go-build"
+    check defaults["GOPATH"] == scratch / "gopath"
+    check defaults["GOMODCACHE"] == scratch / "gomodcache"
+    check defaults["GOTMPDIR"] == scratch / "go-tmp"
+    check defaults["CARGO_HOME"] == scratch / "cargo"
+
+    check policy.checkFileRead(agentDir / "skills" / "demo" / "SKILL.md") == ""
+    check policy.checkFileRead(agentDir / "auth.json").len > 0
 
   test "Fine-grained allow/ask/deny permission rules enforce precedence and stay user-scoped":
     let root = makeTempTestDir("perm_rules")

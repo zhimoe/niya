@@ -43,7 +43,7 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
     var sensitiveReadDirs: seq[string] = @[]
     if homeDir.len > 0 and homeDir != "/":
       for rel in [".local", ".cargo", ".rustup", ".nimble", ".choosenim", ".nvm",
-                  ".pyenv", ".rbenv", ".asdf", ".mise", ".bun", "go/bin"]:
+                  ".pyenv", ".rbenv", ".asdf", ".mise", ".bun", "go/bin", ".agents/skills"]:
         let p = homeDir / rel
         if dirExists(p):
           let canon = try: expandFilename(p) except OSError: p
@@ -54,6 +54,8 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
         if dirExists(p):
           try: sensitiveReadDirs.add(expandFilename(p))
           except OSError: sensitiveReadDirs.add(p)
+    let agentSkillsDir = if agentDir.len > 0: agentDir / "skills" else: ""
+    let hasAgentSkills = agentSkillsDir.len > 0 and dirExists(agentSkillsDir)
     when defined(macosx):
       policy.sandboxKind = sbSeatbelt
       # Seatbelt uses last-match-wins: deny $HOME reads broadly first, then selectively
@@ -80,6 +82,8 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
         addHomeAncestors(scratch)
         for tdir in allowedHomeToolDirs:
           addHomeAncestors(tdir)
+        if hasAgentSkills:
+          addHomeAncestors(agentSkillsDir)
         for adir in ancestorDirs:
           profile.add("(allow file-read-metadata (literal " & escapeJson(adir) & ")) ")
         for tdir in allowedHomeToolDirs:
@@ -96,6 +100,8 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
           profile.add("(deny file-write* (literal " & escapeJson(wsRoot / ".git" / "config") & ")) ")
       if agentDir.len > 0:
         profile.add("(deny file-read* file-write* (subpath " & escapeJson(agentDir) & ")) ")
+      if hasAgentSkills:
+        profile.add("(allow file-read* (subpath " & escapeJson(agentSkillsDir) & ")) ")
       for sdir in sensitiveReadDirs:
         var insideAny = false
         for wsRoot in allWorkspaces:
@@ -133,6 +139,8 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
         wrap.add(["--bind", scratch, scratch])
         if agentDir.len > 0 and dirExists(agentDir) and (not maskHome or not isPathWithinDir(homeDir, agentDir) or isPathWithinDir(workspace, agentDir)):
           wrap.add(["--tmpfs", agentDir, "--remount-ro", agentDir])
+          if hasAgentSkills:
+            wrap.add(["--ro-bind", agentSkillsDir, agentSkillsDir])
         for sdir in sensitiveReadDirs:
           if dirExists(sdir) and not isPathWithinDir(sdir, workspace) and
              (not maskHome or isPathWithinDir(workspace, sdir)):

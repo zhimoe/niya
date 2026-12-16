@@ -313,6 +313,18 @@ proc addWorkspaceDir*(policy: SecurityPolicy, rawDir: string): tuple[ok: bool, p
   policy.additionalWorkspaces.add(resolved)
   (true, resolved, "")
 
+proc isSkillReadablePath(policy: SecurityPolicy, path: string): bool =
+  ## User and project skill files are intentionally readable inside the sandbox
+  ## while the rest of the agent configuration directory remains protected.
+  if policy.isNil:
+    return false
+  if policy.agentDir.len > 0 and isPathWithinDir(policy.agentDir / "skills", path):
+    return true
+  let home = getHomeDir()
+  if home.len > 0 and isPathWithinDir(home / ".agents" / "skills", path):
+    return true
+  false
+
 proc checkFileRead*(policy: SecurityPolicy, path: string,
                     promptOverride: PermissionPromptCallback = nil): string =
   if policy.isNil:
@@ -321,8 +333,9 @@ proc checkFileRead*(policy: SecurityPolicy, path: string,
     let inWorkspace = policy.isWithinWorkspace(path)
     let inSandboxTemp = policy.sandboxTempDir.len > 0 and
       isPathWithinDir(policy.sandboxTempDir, path)
-    if (not inWorkspace and not inSandboxTemp) or
-        (policy.agentDir.len > 0 and isPathWithinDir(policy.agentDir, path)):
+    let inSkillDir = policy.isSkillReadablePath(path)
+    if (not inWorkspace and not inSandboxTemp and not inSkillDir) or
+        (policy.agentDir.len > 0 and isPathWithinDir(policy.agentDir, path) and not inSkillDir):
       return "Sandbox only allows file tools to access the workspace: " & path
     if policy.workspaceReadsOnly and policy.isSensitivePath(path).sensitive:
       return "Subagents cannot read sensitive workspace files: " & path
@@ -339,9 +352,11 @@ proc checkFileRead*(policy: SecurityPolicy, path: string,
 proc processEnvironment*(policy: SecurityPolicy): StringTableRef =
   result = newStringTable(modeCaseSensitive)
   let sandboxed = not policy.isNil and policy.sandboxMode != sandboxOff
+  const passthrough = ["PATH", "HOME", "USER", "SHELL", "TERM", "LANG", "TZ",
+    "GOCACHE", "GOPATH", "GOMODCACHE", "GOROOT", "GOTMPDIR",
+    "RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN"]
   for key, value in envPairs():
-    if not sandboxed or
-        key in ["PATH", "HOME", "USER", "SHELL", "TERM", "LANG", "TZ"] or key.startsWith("LC_"):
+    if not sandboxed or key in passthrough or key.startsWith("LC_"):
       result[key] = value
   if not policy.isNil:
     let temp = policy.sandboxTempDir
@@ -356,6 +371,16 @@ proc processEnvironment*(policy: SecurityPolicy): StringTableRef =
       if temp.len > 0:
         result["XDG_CONFIG_HOME"] = temp / ".config"
         result["XDG_CACHE_HOME"] = temp / ".cache"
+        if not result.hasKey("GOCACHE") or result["GOCACHE"].len == 0:
+          result["GOCACHE"] = temp / "go-build"
+        if not result.hasKey("GOPATH") or result["GOPATH"].len == 0:
+          result["GOPATH"] = temp / "gopath"
+        if not result.hasKey("GOMODCACHE") or result["GOMODCACHE"].len == 0:
+          result["GOMODCACHE"] = temp / "gomodcache"
+        if not result.hasKey("GOTMPDIR") or result["GOTMPDIR"].len == 0:
+          result["GOTMPDIR"] = temp / "go-tmp"
+        if not result.hasKey("CARGO_HOME") or result["CARGO_HOME"].len == 0:
+          result["CARGO_HOME"] = temp / "cargo"
 
 proc wrapProcess*(policy: SecurityPolicy, exe: string, args: seq[string], cwd: string):
     tuple[exe: string, args: seq[string]] =
