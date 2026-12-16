@@ -1551,3 +1551,41 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
 
     let allHits = searchSessions(sessionsRoot, "", cwdFilter = "")
     check allHits.len == 2
+
+  test "buildCompletionsMessages replays DeepSeek reasoning_content only for current user turn":
+    let dsModel = ModelConfig(
+      id: "deepseek-flash",
+      name: "DeepSeek V4.1 Flash",
+      provider: "deepseek",
+      api: "openai-completions",
+      baseUrl: "https://api.deepseek.com",
+      reasoning: true
+    )
+    let msgs = @[
+      newUserMessage("turn 1"),
+      AgentMessage(role: mrAssistant, assistantBlocks: @[
+        thinkingBlock("old turn thinking"),
+        textBlock("turn 1 answer")
+      ]),
+      newUserMessage("turn 2"),
+      AgentMessage(role: mrAssistant, assistantBlocks: @[
+        thinkingBlock("step 1 thinking"),
+        toolCallBlock("c1", "read", %*{"path": "a.txt"})
+      ]),
+      newToolResultMessage("c1", "read", ToolOutput(content: @[textBlock("file a")], isError: false)),
+      AgentMessage(role: mrAssistant, assistantBlocks: @[
+        toolCallBlock("c2", "read", %*{"path": "b.txt"})
+      ]),
+      newToolResultMessage("c2", "read", ToolOutput(content: @[textBlock("file b")], isError: false))
+    ]
+    let wire = buildCompletionsMessages(ProviderRequest(
+      model: dsModel,
+      systemPrompt: "",
+      messages: msgs,
+      thinkingLevel: tlHigh
+    ))
+    require wire.len == 7
+    check not wire[1].hasKey("reasoning_content")
+    check wire[3]["reasoning_content"].getStr() == "step 1 thinking"
+    check wire[5].hasKey("reasoning_content")
+    check wire[5]["reasoning_content"].getStr() == ""

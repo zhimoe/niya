@@ -535,6 +535,10 @@ proc buildCompletionsMessages*(req: ProviderRequest): JsonNode =
     })
 
   let needReasoningField = requiresReasoningFieldOnAssistant(req.model) and req.model.reasoning
+  var lastUserIdx = -1
+  for idx, msg in req.messages.pairs:
+    if msg.role == mrUser:
+      lastUserIdx = idx
 
   var pendingToolImages: seq[ContentBlock] = @[]
   template flushPendingToolImages() =
@@ -549,7 +553,7 @@ proc buildCompletionsMessages*(req: ProviderRequest): JsonNode =
       result.add(%*{ "role": "user", "content": imgParts })
       pendingToolImages.setLen(0)
 
-  for msg in req.messages:
+  for idx, msg in req.messages.pairs:
     if msg.role != mrToolResult:
       flushPendingToolImages()
     case msg.role
@@ -597,11 +601,13 @@ proc buildCompletionsMessages*(req: ProviderRequest): JsonNode =
       elif req.model.compat.requiresNonNullAssistantContent or tcs.len > 0:
         amsg["content"] = %""
 
-      if thinkTxt.len > 0:
-        amsg["reasoning_content"] = %thinkTxt
-      elif needReasoningField:
-        # DeepSeek reasoner requires reasoning_content on every assistant message in multi-turn tool calls.
-        amsg["reasoning_content"] = %""
+      # DeepSeek thinking mode requires reasoning_content on assistant messages
+      # within the current user turn (tool-call sub-turns), while earlier turns omit it.
+      if idx > lastUserIdx:
+        if thinkTxt.len > 0:
+          amsg["reasoning_content"] = %thinkTxt
+        elif needReasoningField:
+          amsg["reasoning_content"] = %""
 
       if tcs.len > 0:
         var tcArr = newJArray()

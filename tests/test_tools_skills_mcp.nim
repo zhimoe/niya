@@ -1237,3 +1237,37 @@ while True:
         let bashWriteOut = reg.invokeTool("bash", %*{"command": "echo nope > " & quoteShell(outside / "bad.txt")}, ctx)
         check bashWriteOut.isError
         check not fileExists(outside / "bad.txt")
+
+    test "grep reports matches limit reached when rg output exceeds limit":
+      let ws = getTempDir() / ("niya_grep_limit_" & $nowUnixMs())
+      let agentDir = ws / "agent"
+      createDir(ws)
+      createDir(agentDir)
+      defer: removeDir(ws)
+
+      var lines: seq[string] = @[]
+      for i in 1 .. 15:
+        lines.add("row " & $i & " NEEDLE_ITEM")
+      writeFile(ws / "sample.txt", lines.join("\n") & "\n")
+
+      let reg = newToolRegistry(["grep"])
+      let ctx = ToolContext(cwd: ws, settings: defaultSettings(),
+        security: newSecurityPolicy(ws, agentDir, smAuto), abort: newAbortFlag())
+
+      let truncRes = reg.invokeTool("grep", %*{"pattern": "NEEDLE_ITEM", "limit": 5}, ctx)
+      let truncTxt = collectText(truncRes.content)
+      check not truncRes.isError
+      check "[5 matches limit reached]" in truncTxt
+      check "row 5 NEEDLE_ITEM" in truncTxt
+      check "row 6 NEEDLE_ITEM" notin truncTxt
+
+      let exactRes = reg.invokeTool("grep", %*{"pattern": "NEEDLE_ITEM", "limit": 15}, ctx)
+      let exactTxt = collectText(exactRes.content)
+      check not exactRes.isError
+      check "matches limit reached" notin exactTxt
+      check "row 15 NEEDLE_ITEM" in exactTxt
+
+      let ctxTruncRes = reg.invokeTool("grep", %*{"pattern": "NEEDLE_ITEM", "context": 1, "limit": 2}, ctx)
+      let ctxTruncTxt = collectText(ctxTruncRes.content)
+      check not ctxTruncRes.isError
+      check "[2 matches limit reached]" in ctxTruncTxt

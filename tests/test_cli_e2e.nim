@@ -127,6 +127,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(("data: " + json.dumps({"choices": [choice]}) + "\n\n").encode("utf-8"))
                 self.wfile.write(b"data: [DONE]\n\n")
                 return
+            if prompt == "Check exposed tools":
+                names = sorted(t.get("function", {}).get("name", "") for t in body.get("tools", []))
+                choice = {"delta": {"content": "TOOLS=" + ",".join(names)}, "finish_reason": "stop"}
+                self.wfile.write(("data: " + json.dumps({"choices": [choice]}) + "\n\n").encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                return
             if prompt in ("Record the seed", "Recall the seed", "Finish on turn 2",
                           "Use tools forever", "Truncated tool call"):
                 result_count = sum(m.get("role") == "tool" for m in msgs)
@@ -413,6 +419,20 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       let (customFinished, customFinishedCode) = execInWorkspace(cli & " -p --max-turns 2 --no-session " & quoteShell("Finish on turn 2"))
       check customFinishedCode == 0
       check customFinished.strip() == "Completed at the limit"
+
+      # Non-interactive print/json modes must omit ask_question; RPC mode keeps it.
+      let (toolsPrintOut, toolsPrintCode) = execInWorkspace(cli & " -p --no-session " & quoteShell("Check exposed tools"))
+      check toolsPrintCode == 0
+      check "TOOLS=" in toolsPrintOut
+      check "ask_question" notin toolsPrintOut
+      let (toolsJsonOut, toolsJsonCode) = execInWorkspace(cli & " --mode json --no-session " & quoteShell("Check exposed tools"))
+      check toolsJsonCode == 0
+      check "TOOLS=" in toolsJsonOut
+      check "ask_question" notin toolsJsonOut
+      let (toolsRpcOut, toolsRpcCode) = execCmdEx(cli & " --mode rpc --no-session", workingDir = ws,
+        input = $(%*{"type": "prompt", "message": "Check exposed tools"}) & "\n")
+      check toolsRpcCode == 0
+      check "ask_question" in toolsRpcOut
       let (longOut, longCode) = execInWorkspace(cli &
         " --model mocklocal/long-run-coder --mode json --no-session --timeout 30 " & quoteShell("Read all 80 lines"))
       check longCode == 0

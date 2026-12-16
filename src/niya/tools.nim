@@ -1568,21 +1568,22 @@ proc execGrepTool(args: JsonNode, ctx: ToolContext): ToolOutput =
     return errorOutput("grep error: " & res.output.strip())
 
   var formatted: seq[string] = @[]
+  let maxLines = limit * max(1, ctxLines * 2 + 1)
+  var hitLimit = false
   for rawLine in res.output.replace("\r\n", "\n").split('\n'):
     if rawLine.len == 0:
       continue
+    if formatted.len >= maxLines:
+      hitLimit = true
+      break
     var line = rawLine
     if line.startsWith("./"):
       line = line[2 .. ^1]
     formatted.add(clipGrepLine(line))
-    if formatted.len >= limit * max(1, ctxLines * 2 + 1):
-      break
 
   if formatted.len == 0:
     return okTextOutput("No matches found")
-  let hitLimit = formatted.len > limit and ctxLines == 0
-  let kept = if hitLimit: formatted[0 ..< limit] else: formatted
-  let trunc = truncateHead(kept.join("\n"), maxLines = high(int))
+  let trunc = truncateHead(formatted.join("\n"), maxLines = high(int))
   var finalOut = trunc.content
   if hitLimit:
     finalOut.add("\n\n[" & $limit & " matches limit reached]")

@@ -1,6 +1,6 @@
 # CLI entry point for `niya` coding agent (`niya`, `niya mcp ...`, `niya auth ...`).
 
-import std/[json, options, os, strutils, tables]
+import std/[json, options, os, sets, strutils, tables]
 import ./niya/[types, config, trust, provider, tools, mcp, session, agent, terminal_io, tui, rpc, acp, serve, sandbox, subagents, subagent_profiles, subagent_worker, file_snapshots, rewind, checkpoint, utf8, release_info, cli_options, doctor, shell_tasks]
 
 proc printCliHelp() =
@@ -1114,6 +1114,8 @@ proc main(): int =
   let subagentProfileSet = discoverSubagentProfiles(cfg.agentDir, cfg.cwd, cfg.projectTrusted)
   let extraTools = if subagentsEnabled: subagentTools(subagentProfileSet.profiles) else: @[]
   let (toolReg, mcpMgr) = configureRuntimeTools(cfg, toolOverrides, noTools, noMcp, secPolicy, extraTools)
+  if not isInteractive and outputMode != "rpc":
+    toolReg.activeNames.excl("ask_question")
   defer: mcpMgr.closeAll()
   let (skillList, promptTplList, _) = discoverRuntimeResources(cfg, configOverrides)
 
