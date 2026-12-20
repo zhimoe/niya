@@ -286,7 +286,7 @@ with tempfile.TemporaryDirectory(prefix="niya-scroll-") as tmp, \
         apply_repaints(bottom, initial)
         assert b"Latest reply" in initial and len(bottom) == 20
         assert b"\t" not in initial
-        assert b"7 tok" in bottom[20]
+        assert "↑4 ↓3 tok".encode() in bottom[20]
 
         history_row, history_line = next((row, text) for row, text in bottom.items() if b"Latest reply" in text)
         first = history_line.index(b"Latest reply") + 1
@@ -426,9 +426,9 @@ with tempfile.TemporaryDirectory(prefix="niya-scroll-") as tmp, \
         assert b"Thinking (0s" in live_screen[16] and b"Esc to interrupt" in live_screen[16]
         assert b"Type a message" in live_screen[18]
         assert all("❯".encode() not in row for row in live_screen.values())
-        assert b"7 tok" in live_screen[20]
-        before = int(re.search(rb"(\d+)%/", bottom[20])[1])
-        after = int(re.search(rb"(\d+)%/", live_screen[20])[1])
+        assert "↑4 ↓3 tok".encode() in live_screen[20]
+        before = int(re.search(rb"ctx (\d+)%", bottom[20])[1])
+        after = int(re.search(rb"ctx (\d+)%", live_screen[20])[1])
         assert after > before
 
         tick = read_repaints(master, marker=b"Thinking (1", stop_on_marker=True)
@@ -456,7 +456,7 @@ with tempfile.TemporaryDirectory(prefix="niya-scroll-") as tmp, \
         apply_repaints(live_screen, final)
         assert any(b"STREAM_DONE" in row for row in live_screen.values())
         assert b"Generating" not in live_screen[16]
-        assert b"34 tok" in live_screen[20]
+        assert "↑24 ↓10 tok".encode() in live_screen[20]
         assert len(model_requests) == 1
         frames = (first + final).count(b"\x1b[?2026h")
         # The mock sends 120 deltas. Fewer frames than deltas proves chunk

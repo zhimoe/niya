@@ -108,7 +108,10 @@ suite "TUI Layout, Multi-line Input Editor, and Terminal Markdown Renderer":
       costUsd: 0.0125
     ), 80)
     check frame.len == 5
-    check "claude-sonnet-4-6:high" in stripAnsi(frame[^1])
+    let footer = stripAnsi(frame[^1])
+    check "● auto" in footer
+    check "claude-sonnet-4-6:high" in footer
+    check "$" notin footer
 
     # Submit expands paste marker and persists history
     let subOpt = ed.handleKeyEvent(KeyEvent(kind: kkEnter))
@@ -572,7 +575,8 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
     check frame.len == 16
     let tail = stripAnsi(frame[^1])
     check "local-model" in tail
-    check "niya" in tail
+    check "● auto" in tail
+    check "ctx 12%" in tail
     check stripAnsi(frame[^3]).strip() == "draft prompt"
     for row in frame[^4 .. ^2]:
       check row.startsWith("\x1b[" & fg(AmberToken.text) & ";" & bg(AmberToken.surface) & "m")
@@ -585,17 +589,64 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
 
     var active = status
     active.workingStatus = "• Thinking (15s · Esc to interrupt)"
-    active.totalTokens = 1200
+    active.inputTokens = 1200
+    active.outputTokens = 340
     let working = t.composeScreen(ed, active, 70, 16)
     check working.len == frame.len
     check stripAnsi(working[^5]).strip() == active.workingStatus
     check working[^4 .. ^2] == frame[^4 .. ^2]
-    check "1.2k tok" in stripAnsi(working[^1])
+    check "ctx 12%" in stripAnsi(working[^1])
+    check "↑1.2k ↓340 tok" in stripAnsi(working[^1])
     check "transcript 39" in stripAnsi(working[^6])
     let short = t.composeScreen(ed, active, 22, 6)
     check short.len == 6
     check "draft prompt" in stripAnsi(short[^2])
-    check "1.2k tok" in stripAnsi(short[^1])
+    check "local-model" in stripAnsi(short[^1])
+    for row in short:
+      check visibleWidth(row) <= 21
+
+  test "Unified status line mirrors mote/jig/ris and degrades by width":
+    let ed = newInputEditor()
+    let status = EditorStatusInfo(
+      modeLabel: "auto",
+      cwd: "/workspace/project",
+      gitBranch: "main",
+      modelLabel: "deepseek-flash",
+      thinkingLabel: "high",
+      contextPct: 12,
+      contextWindow: 200000,
+      inputTokens: 12000,
+      outputTokens: 3400,
+      costUsd: 0.1234,
+      runningShellTasks: 2
+    )
+    let full = stripAnsi(renderEditorFrame(ed, status, 120)[^1])
+    check "● auto" in full
+    check "deepseek-flash:high" in full
+    check "/workspace/project (main)" in full
+    check "2 bg" in full
+    check "ctx 12%" in full
+    check "↑12k ↓3.4k tok" in full
+    check "$" notin full
+
+    var yolo = status
+    yolo.modeLabel = "yolo"
+    check "● yolo" in stripAnsi(renderEditorFrame(ed, yolo, 120)[^1])
+    var plan = status
+    plan.modeLabel = "plan"
+    check "● plan" in stripAnsi(renderEditorFrame(ed, plan, 120)[^1])
+
+    for width in [120, 80, 60, 50, 40, 30]:
+      for row in renderEditorFrame(ed, status, width):
+        check visibleWidth(row) <= width
+      let footer = stripAnsi(renderEditorFrame(ed, status, width)[^1])
+      check "● auto" in footer
+      check "deepseek-flash:high" in footer
+    let medium = stripAnsi(renderEditorFrame(ed, status, 50)[^1])
+    check "ctx 12%" in medium
+    check "↑" notin medium
+    let minimal = stripAnsi(renderEditorFrame(ed, status, 30)[^1])
+    check "● auto" in minimal
 
   test "Screen selection copies displayed Chinese, combining marks, and draft text without ANSI":
     let prevColors = colorsActive()
@@ -1319,13 +1370,14 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     check modeYolo.ok and modeYolo.value == smYolo
     check rt.security.mode == smYolo
     check rt.statusSnapshot().securityMode == smYolo
-    check "[YOLO]" in buildEditorStatus(rt, "main").sessionName
+    check buildEditorStatus(rt, "main").modeLabel == "yolo"
+    check "[YOLO]" notin buildEditorStatus(rt, "main").sessionName
     check not opSetSecurityMode(rt, "bogus").ok
 
     check opCycleSecurityMode(rt).value == smAuto
-    check "[YOLO]" notin buildEditorStatus(rt, "main").sessionName
+    check buildEditorStatus(rt, "main").modeLabel == "auto"
     check opCycleSecurityMode(rt).value == smYolo
-    check "[YOLO]" in buildEditorStatus(rt, "main").sessionName
+    check buildEditorStatus(rt, "main").modeLabel == "yolo"
     check opSetSecurityMode(rt, "auto").ok
 
     let u1 = rt.session.appendMessage(newUserMessage("first"))

@@ -1,7 +1,7 @@
 # Interactive multi-line TUI input editor: UTF-8/CJK cursor editing, undo/kill-ring, persistent history, bracketed paste markers, $EDITOR, and /command + @file autocomplete.
 
 import std/[algorithm, json, monotimes, options, os, osproc, parseutils, sets, strutils, tables, tempfiles, times, unicode]
-import ./[brand, terminal_io, trust]
+import ./[terminal_io, trust]
 
 const
   MaxHistoryEntries* = 200
@@ -50,6 +50,7 @@ type
     gitBranch*: string
     sessionName*: string
     modelLabel*: string
+    modeLabel*: string
     thinkingLabel*: string
     contextPct*: int
     contextWindow*: int
@@ -1089,6 +1090,43 @@ proc wrapUserPrompt*(displayText: string, width: int): seq[string] =
   for line in stripAnsi(displayText).replace("\r\n", "\n").split('\n'):
     result.add(wrapAnsiText(line, width, firstIndent = "  ", contIndent = "  "))
 
+# Unified status line shared with mote/jig/ris:
+#   ● <mode> · <model>[:<effort>] · <cwd> (<branch>)    ctx N% · ↑in ↓out tok
+
+proc statusJoin(parts: seq[string]): string =
+  var kept: seq[string] = @[]
+  for part in parts:
+    if part.len > 0:
+      kept.add(part)
+  kept.join(styleHint(" · "))
+
+proc statusModeStyled(modeLabel: string): string =
+  let raw = modeLabel.strip().toLowerAscii()
+  let mode = if raw.len > 0: raw else: "auto"
+  let text = "● " & mode
+  case mode
+  of "plan": styleBold(styleTool(text))
+  of "yolo": styleBold(styleWarning(text))
+  else: styleBold(styleBrand(text))
+
+proc statusCwdPart(cwd, branch: string, maxCols: int, withBranch: bool): string =
+  if cwd.len == 0:
+    return ""
+  result = styleMuted(shortenPathForStatus(cwd, maxCols))
+  if withBranch and branch.len > 0:
+    result.add(" " & styleTool("(" & branch & ")"))
+
+proc composeStatusLine(left, stats: string, cols: int): string =
+  let lw = visibleWidth(left)
+  let rw = visibleWidth(stats)
+  if stats.len == 0:
+    if lw <= cols:
+      return left
+    return truncateVisible(left, cols)
+  if lw + 2 + rw <= cols:
+    return left & spaces(cols - lw - rw) & stats
+  ""
+
 proc renderEditorFrame*(ed: InputEditor, status: EditorStatusInfo, termCols: int,
                         maxRows = high(int), caret: ptr EditorCaret = nil): seq[string] =
   ## Render the dock with working status above the input and usage in the footer.
@@ -1210,43 +1248,11 @@ proc renderEditorFrame*(ed: InputEditor, status: EditorStatusInfo, termCols: int
     result.add(padding)
     if not caret.isNil: inc caret[].row
 
-  # Two-column justified footer matching Pi's FooterComponent:
-  # Left:  ◈ niya · ~/workspace (branch) [• sessionName]
-  # Right: total tok ↑in ↓out [Rcache] [$cost] [ctx%/win] · model:thinking
-  var leftRest = ""
-  if status.runningShellTasks > 0:
-    leftRest.add(" · " & $status.runningShellTasks & " bg")
-  if status.cwd.len > 0:
-    leftRest.add(" · " & shortenPathForStatus(status.cwd, max(16, cols div 3)))
-    if status.gitBranch.len > 0:
-      leftRest.add(" (" & status.gitBranch & ")")
-    if status.sessionName.len > 0:
-      leftRest.add(" · " & truncateVisible(status.sessionName, 18))
-
-  var statsParts: seq[string] = @[]
-  if status.totalTokens > 0:
-    statsParts.add(formatCompactCount(status.totalTokens) & " tok")
-  if status.inputTokens > 0:
-    statsParts.add("↑" & formatCompactCount(status.inputTokens))
-  if status.outputTokens > 0:
-    statsParts.add("↓" & formatCompactCount(status.outputTokens))
-  if status.cacheReadTokens > 0:
-    statsParts.add("R" & formatCompactCount(status.cacheReadTokens))
-  if status.costUsd > 0.0 or status.isSubscription:
-    let cstr = "$" & formatFloat(status.costUsd, ffDecimal, 3) & (if status.isSubscription: " (sub)" else: "")
-    statsParts.add(cstr)
-  if status.contextPct > 0:
-    let ctxDisp = if status.contextWindow > 0:
-      $status.contextPct & "%/" & formatCompactCount(status.contextWindow)
-    else:
-      $status.contextPct & "% ctx"
-    if status.contextPct > 90:
-      statsParts.add(styleError(ctxDisp))
-    elif status.contextPct > 70:
-      statsParts.add(styleWarning(ctxDisp))
-    else:
-      statsParts.add(ctxDisp)
-
+  # Unified status line shared with mote/jig/ris:
+  # Left:  ● <mode> · <model>[:<effort>] · <cwd> (<branch>) [status badges]
+  # Right: ctx N% · ↑in ↓out tok (no cost)
+  let modeLabel = if status.modeLabel.len > 0: status.modeLabel else: "auto"
+  let modeStyled = statusModeStyled(modeLabel)
   let modelDisp = if status.modelLabel.len > 0:
     (if status.thinkingLabel.len > 0 and status.thinkingLabel != "off":
       status.modelLabel & ":" & status.thinkingLabel
@@ -1254,33 +1260,55 @@ proc renderEditorFrame*(ed: InputEditor, status: EditorStatusInfo, termCols: int
       status.modelLabel)
   else:
     ""
+  let modelStyled = if modelDisp.len > 0: styleText(modelDisp) else: ""
+  let cwdFull = statusCwdPart(status.cwd, status.gitBranch, 28, true)
+  let cwdShort = statusCwdPart(status.cwd, status.gitBranch, 16, false)
+  var extraParts: seq[string] = @[]
+  if status.runningShellTasks > 0:
+    extraParts.add(styleTool($status.runningShellTasks & " bg"))
+  if status.sessionName.len > 0:
+    extraParts.add(styleMuted(truncateVisible(status.sessionName, 18)))
 
-  var rightStyled = ""
-  if statsParts.len > 0 and modelDisp.len > 0:
-    rightStyled = styleMuted(statsParts.join(" ") & " · ") & styleBrand(modelDisp)
-  elif modelDisp.len > 0:
-    rightStyled = styleBrand(modelDisp)
-  elif statsParts.len > 0:
-    rightStyled = styleMuted(statsParts.join(" "))
+  var fullParts: seq[string] = @[modeStyled, modelStyled]
+  if cwdFull.len > 0:
+    fullParts.add(cwdFull)
+  for extra in extraParts:
+    fullParts.add(extra)
+  var compactParts: seq[string] = @[modeStyled, modelStyled]
+  if cwdShort.len > 0:
+    compactParts.add(cwdShort)
+  for extra in extraParts:
+    compactParts.add(extra)
+  let leftFull = statusJoin(fullParts)
+  let leftCompact = statusJoin(compactParts)
+  let leftMin = statusJoin(@[modeStyled, modelStyled])
 
-  let leftStyled = styleBold(styleBrand(NiyaMark & " niya")) & styleMuted(leftRest)
-  let leftW = visibleWidth(leftStyled)
-  let rightW = visibleWidth(rightStyled)
-
-  if leftW > 0 and rightW > 0 and leftW + 2 + rightW <= cols:
-    result.add(leftStyled & spaces(cols - leftW - rightW) & rightStyled)
-  elif rightW > 0 and rightW <= cols:
-    let remLeft = cols - rightW - 2
-    if remLeft >= 8 and leftW > 0:
-      let lTrunc = truncateVisible(leftStyled, remLeft)
-      let pad = max(1, cols - visibleWidth(lTrunc) - rightW)
-      result.add(lTrunc & spaces(pad) & rightStyled)
+  var ctxPart = ""
+  if status.contextWindow > 0 or status.contextPct > 0:
+    let ctxText = "ctx " & $status.contextPct & "%"
+    if status.contextPct >= 90:
+      ctxPart = styleError(ctxText)
+    elif status.contextPct >= 70:
+      ctxPart = styleWarning(ctxText)
     else:
-      result.add(truncateVisible(rightStyled, cols))
-  elif rightW > cols:
-    result.add(truncateVisible(rightStyled, cols))
-  else:
-    result.add(truncateVisible(leftStyled, cols))
+      ctxPart = styleMuted(ctxText)
+  var tokPart = ""
+  if status.inputTokens > 0 or status.outputTokens > 0:
+    tokPart = styleMuted("↑" & formatCompactCount(status.inputTokens) &
+      " ↓" & formatCompactCount(status.outputTokens) & " tok")
+  let statsFull = statusJoin(@[ctxPart, tokPart])
+  let statsShort = if ctxPart.len > 0: ctxPart else: tokPart
+
+  var footerLine = composeStatusLine(leftFull, statsFull, cols)
+  if footerLine.len == 0:
+    footerLine = composeStatusLine(leftCompact, statsFull, cols)
+  if footerLine.len == 0:
+    footerLine = composeStatusLine(leftMin, statsFull, cols)
+  if footerLine.len == 0:
+    footerLine = composeStatusLine(leftMin, statsShort, cols)
+  if footerLine.len == 0:
+    footerLine = truncateVisible(leftMin, cols)
+  result.add(footerLine)
 
 # Interactive prompt read loop
 

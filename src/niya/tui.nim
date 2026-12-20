@@ -507,21 +507,19 @@ proc buildEditorStatus*(rt: AgentRuntime, gitBranch: string, workingStatus = "",
   for item in followUp: queued.add(item)
 
   var badges: seq[string] = @[]
-  if snap.planMode:
-    badges.add("[PLAN]")
-  if snap.securityMode == smYolo:
-    badges.add("[YOLO]")
   if pendingImageCount > 0:
     badges.add("[+" & $pendingImageCount & " img]")
   if snap.sessionName.len > 0:
     badges.add(snap.sessionName)
   let displaySessionName = badges.join(" ")
+  let modeName = if snap.planMode: "plan" else: $snap.securityMode
 
   EditorStatusInfo(
     cwd: rt.cfg.cwd,
     gitBranch: gitBranch,
     sessionName: displaySessionName,
     modelLabel: snap.model.id,
+    modeLabel: modeName,
     thinkingLabel: (if snap.model.reasoning: $snap.thinkingLevel else: "off"),
     contextPct: (if contextPct >= 0: contextPct else: snap.contextPct),
     contextWindow: snap.model.contextWindow,
