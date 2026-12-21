@@ -7,8 +7,8 @@ import ./[types, config, trust, provider, tools, skills, mcp, session, prompt, s
 
 const MaxAgentTurnsPerRun* = 0 # No default turn limit for the primary agent.
 const EmptyReplyNudge* = "Continue the task. Your previous reply was empty; if the work is complete, briefly confirm what changed."
-const ParallelReadOnlyTools* = ["read", "ls", "find", "grep"]
-const PlanReadOnlyTools* = ["read", "grep", "find", "ls", "edit", "ask_question", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]
+const ParallelReadOnlyTools* = ["read", "ls", "find", "grep", "web_fetch"]
+const PlanReadOnlyTools* = ["read", "grep", "find", "ls", "web_fetch", "edit", "ask_question", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]
 const MaxParallelReadTools* = 8
 
 type
@@ -27,6 +27,18 @@ type
     aekQueueUpdate
     aekNotice
     aekRunEnd
+
+  RunMetrics* = object
+    durationMs*: int64
+    timeToFirstTokenMs*: int64
+    timeToFirstToolMs*: int64
+    timeToFirstUsefulResultMs*: int64
+    modelDurationMs*: int64
+    toolDurationMs*: int64
+    approvalWaitMs*: int64
+    modelRounds*: int
+    toolCalls*: int
+    cacheHitTokens*: int
 
   AgentEvent* = object
     case kind*: AgentEventKind
@@ -74,6 +86,7 @@ type
       finalMessage*: AgentMessage
       totalTurns*: int
       runMessages*: seq[AgentMessage]
+      metrics*: RunMetrics
 
   AgentEventCallback* = proc(ev: AgentEvent) {.closure.}
 
@@ -740,6 +753,8 @@ proc runtimeSystemPrompt*(rt: AgentRuntime): string =
     rt.mcpManager.refreshDynamicTools()
   result = buildSystemPrompt(PromptBuildInput(
     cwd: rt.cfg.cwd,
+    provider: rt.currentModel.provider,
+    modelId: rt.currentModel.id,
     additionalWorkspaces: (if not rt.security.isNil: rt.security.additionalWorkspaces else: @[]),
     customSystemPrompt: rt.cfg.customSystemPrompt,
     appendSystemPrompt: rt.cfg.appendSystemPrompt,
@@ -1483,6 +1498,8 @@ proc runPrompt*(
   discard rt.appendObservedMessage(userMsg, onEvent)
   let snapshotStore = openFileSnapshotStore(rt.session)
 
+  let runStartedAt = getMonoTime()
+  var metrics = RunMetrics()
   var turns = 0
   template hasTurnBudget(): bool = rt.maxTurnsPerRun == 0 or turns < rt.maxTurnsPerRun
   var emptyReplyRetries = 0
@@ -1528,6 +1545,7 @@ proc runPrompt*(
       break
 
     var assistantMsg: AgentMessage
+    let modelStartedAt = getMonoTime()
     for attempt in 0..1:
       let (historyMsgs, _, _) = rt.session.buildActiveContext()
       let modelMessages = taintMessages(historyMsgs, rt.cfg.settings.safety)
@@ -1537,6 +1555,10 @@ proc runPrompt*(
         cfg = rt.cfg, model = rt.currentModel, systemPrompt = sysPrompt, messages = modelMessages,
         tools = toolSchemas, thinkingLevel = rt.thinkingLevel, cliApiKey = rt.cliApiKey,
         onEvent = proc(sev: StreamEvent) =
+          if metrics.timeToFirstTokenMs == 0 and
+              ((sev.kind == sekTextDelta and sev.textDelta.len > 0) or
+               (sev.kind == sekThinkingDelta and sev.thinkingDelta.len > 0)):
+            metrics.timeToFirstTokenMs = max((getMonoTime() - runStartedAt).inMilliseconds, 1'i64)
           if not onEvent.isNil:
             onEvent(AgentEvent(kind: aekStream, streamEvent: sev)),
         abort = turnAbort)
@@ -1546,6 +1568,9 @@ proc runPrompt*(
           onEvent(AgentEvent(kind: aekAssistantEnd, assistantMessage: assistantMsg))
         continue
       break
+    inc metrics.modelRounds
+    metrics.modelDurationMs += max((getMonoTime() - modelStartedAt).inMilliseconds, 0'i64)
+    metrics.cacheHitTokens += assistantMsg.usage.cacheReadTokens
 
     if turnAbort.aborted:
       assistantMsg.stopReason = srAborted
@@ -1730,7 +1755,9 @@ proc runPrompt*(
       )
 
     proc isParallelReadOnly(name: string): bool =
-      name in ParallelReadOnlyTools and rt.toolRegistry.tools.hasKey(name)
+      if not rt.toolRegistry.tools.hasKey(name):
+        return false
+      name in ParallelReadOnlyTools or rt.toolRegistry.tools[name].readOnly
 
     var loopAborted = false
     var loopAbortReason = ""
@@ -1786,6 +1813,8 @@ proc runPrompt*(
       if not onEvent.isNil:
         onEvent(AgentEvent(kind: aekToolEnd, endToolCallId: tc.id, endToolName: tc.name, toolOutput: outp,
           toolDurationMs: durationMs))
+      if not outp.isError and metrics.timeToFirstUsefulResultMs == 0:
+        metrics.timeToFirstUsefulResultMs = max((getMonoTime() - runStartedAt).inMilliseconds, 1'i64)
 
       var prepared: PreparedChanges = nil
       if snapshotStore.isSome and rt.session.persist and outp.mutations.len > 0:
@@ -1814,6 +1843,10 @@ proc runPrompt*(
           discard rt.appendObservedMessage(skippedMessage, onEvent)
 
     var toolResults: seq[AgentMessage]
+    if metrics.timeToFirstToolMs == 0 and toolCalls.len > 0:
+      metrics.timeToFirstToolMs = max((getMonoTime() - runStartedAt).inMilliseconds, 1'i64)
+    metrics.toolCalls += toolCalls.len
+    let toolBatchStartedAt = getMonoTime()
     var toolIndex = 0
     while toolIndex < toolCalls.len:
       let tc = toolCalls[toolIndex]
@@ -1955,6 +1988,7 @@ proc runPrompt*(
         break
       inc toolIndex
 
+    metrics.toolDurationMs += max((getMonoTime() - toolBatchStartedAt).inMilliseconds, 0'i64)
     if not onEvent.isNil:
       onEvent(AgentEvent(kind: aekTurnEnd, assistantMessage: assistantMsg, turnToolResults: toolResults))
     if loopAborted:
@@ -1985,12 +2019,13 @@ proc runPrompt*(
     let subUsage = pool.drainUnreportedUsage()
     rt.session.recordAuxiliaryUsage(subUsage)
     rt.refreshStatusSnapshot()
+  metrics.durationMs = max((getMonoTime() - runStartedAt).inMilliseconds, 0'i64)
   if not onEvent.isNil:
     var messages: seq[AgentMessage]
     for i in firstNewEntry ..< rt.session.entries.len:
       let entry = rt.session.entries[i]
       if entry.kind == sekMessage: messages.add(entry.message)
-    onEvent(AgentEvent(kind: aekRunEnd, finalMessage: lastAssistant, totalTurns: turns, runMessages: messages))
+    onEvent(AgentEvent(kind: aekRunEnd, finalMessage: lastAssistant, totalTurns: turns, runMessages: messages, metrics: metrics))
   lastAssistant
 
 proc collectSessionTouchedFiles*(rt: AgentRuntime): tuple[readFiles, modifiedFiles: seq[string]] =

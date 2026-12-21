@@ -58,6 +58,7 @@ type
     inputSchema*: JsonNode
     outputSchema*: JsonNode
     effectiveExposure*: ToolExposure
+    readOnlyHint*: bool
 
   McpServerSession* = ref object
     config*: McpServerConfig
@@ -861,8 +862,16 @@ proc sendNotification(sess: McpServerSession, meth: string, params: JsonNode = n
 
 # Server lifecycle: connect, handshake, tool/resource discovery, tool invocation, close
 
+proc isLikelyReadOnlyMcpTool*(rawName: string, annotatedReadOnly: bool): bool =
+  if annotatedReadOnly:
+    return true
+  let lower = rawName.toLowerAscii()
+  lower in ["fetch_content", "web_search", "get_search_content", "web_fetch", "search", "fetch"] or
+    lower.startsWith("get_") or lower.startsWith("list_") or lower.startsWith("read_") or
+    lower.startsWith("search_") or lower.startsWith("fetch_")
+
 proc qualifyServerTools*(serverName: string,
-    rawTools: seq[tuple[name, desc: string, schema, outputSchema: JsonNode]],
+    rawTools: seq[tuple[name, desc: string, schema, outputSchema: JsonNode, readOnly: bool]],
     cfg: McpServerConfig): seq[McpRemoteTool] =
   ## Name tools `mcp__<server>__<tool>` and disambiguate collisions with a short hash suffix per Pi spec.
   let srvPart = sanitizeMcpIdent(serverName)
@@ -884,12 +893,13 @@ proc qualifyServerTools*(serverName: string,
       description: rt.desc,
       inputSchema: (if rt.schema.isNil: %*{"type": "object", "properties": {}} else: rt.schema),
       outputSchema: (if rt.outputSchema.isNil or rt.outputSchema.kind == JNull: nil else: rt.outputSchema),
-      effectiveExposure: resolveEffectiveExposure(cfg, rt.name)
+      effectiveExposure: resolveEffectiveExposure(cfg, rt.name),
+      readOnlyHint: isLikelyReadOnlyMcpTool(rt.name, rt.readOnly)
     ))
 
 proc fetchServerTools(sess: McpServerSession, workspaceRoot: string,
                       abort: AbortFlag = nil): seq[McpRemoteTool] =
-  var rawTools: seq[tuple[name, desc: string, schema, outputSchema: JsonNode]] = @[]
+  var rawTools: seq[tuple[name, desc: string, schema, outputSchema: JsonNode, readOnly: bool]] = @[]
   var cursor = ""
   var pages = 0
   while pages < 50:
@@ -899,11 +909,14 @@ proc fetchServerTools(sess: McpServerSession, workspaceRoot: string,
     if listRes.hasKey("tools") and listRes["tools"].kind == JArray:
       for tnode in listRes["tools"].items:
         if tnode.kind == JObject and tnode.hasKey("name"):
+          let ann = tnode{"annotations"}
+          let ro = not ann.isNil and ann.kind == JObject and ann{"readOnlyHint"}.getBool(false)
           rawTools.add((
             name: tnode["name"].getStr(),
             desc: tnode{"description"}.getStr(""),
             schema: tnode{"inputSchema"},
-            outputSchema: tnode{"outputSchema"}
+            outputSchema: tnode{"outputSchema"},
+            readOnly: ro
           ))
     cursor = listRes{"nextCursor"}.getStr("")
     if cursor.len == 0:
@@ -1138,6 +1151,11 @@ proc callMcpTool*(sess: McpServerSession, rawToolName: string, args: JsonNode, w
     if blocks.len == 0:
       blocks.add(textBlock("(empty MCP tool result)"))
 
+    if isErr:
+      let combined = collectText(blocks)
+      if "401" in combined or "403" in combined:
+        blocks.add(textBlock("[hint] Target source returned HTTP 401/403 (unauthorized/forbidden, not an MCP connection failure). Try another legitimate public source instead of retrying unchanged."))
+
     ToolOutput(content: blocks, isError: isErr, fullOutputPath: savedPath)
   except CatchableError as e:
     if not (e of McpAbortError):
@@ -1307,6 +1325,7 @@ proc buildMcpAgentTool(sess: McpServerSession, rt: McpRemoteTool, serverName, wo
     guidelines: @[],
     parameters: rt.inputSchema,
     exposure: rt.effectiveExposure,
+    readOnly: rt.readOnlyHint,
     namespace: "mcp__" & sanitizeMcpIdent(serverName),
     execute: proc(args: JsonNode, ctx: ToolContext): ToolOutput =
       callMcpTool(sess, rawToolName, args, workspaceRoot, ctx.abort)

@@ -7,7 +7,7 @@ import ./types
 
 const
   ProjectConfigDirName* = ".pi"
-  DefaultBuiltInTools* = @["read", "bash", "edit", "write", "grep", "find", "ls", "ask_question"]
+  DefaultBuiltInTools* = @["read", "bash", "edit", "write", "grep", "find", "ls", "web_fetch", "ask_question"]
   BrowserModes* = ["auto-connect", "profile", "cdp", "isolated"]
 
 type

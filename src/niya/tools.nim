@@ -1,6 +1,6 @@
 # Built-in coding agent tools (read, write, edit, bash, powershell, grep, find, ls, ask_question, tool_search).
 
-import std/[algorithm, base64, json, options, os, sets, strtabs, strutils, tables, tempfiles]
+import std/[algorithm, base64, httpclient, json, options, os, sets, strtabs, strutils, tables, tempfiles, times, uri]
 when not defined(windows):
   import std/monotimes
   from std/posix import getuid
@@ -41,6 +41,7 @@ type
     guidelines*: seq[string]
     parameters*: JsonNode
     exposure*: ToolExposure
+    readOnly*: bool
     namespace*: string
     execute*: ToolExecuteProc
 
@@ -1139,6 +1140,15 @@ proc manageShellTask(manager: ShellTaskManager, action: string, args: JsonNode):
   else:
     return errorOutput("Unknown shell task action: " & action)
 
+proc shellRecoveryHint*(exitCode: int, output: string): string =
+  if exitCode == 127 or "command not found" in output:
+    return "[hint] Command not found (exit 127). Verify the executable is installed or use an available alternative tool instead of retrying."
+  if "Operation not permitted" in output or "Read-only file system" in output:
+    return "[hint] Operation denied by sandbox. Keep temporary files inside the workspace or $TMPDIR (not /tmp), and use web_fetch for HTTP requests if shell networking is restricted."
+  if "HTTP/1.1 401" in output or "HTTP/1.1 403" in output or "HTTP/2 401" in output or "HTTP/2 403" in output:
+    return "[hint] Endpoint returned HTTP 401/403 (unauthorized/forbidden). Try another legitimate public source instead of retrying the same URL."
+  ""
+
 proc execShellCommon(shellKind: string, exe: string, baseArgs: seq[string], args: JsonNode, ctx: ToolContext): ToolOutput =
   let action = args{"action"}.getStr("run")
   if action != "run":
@@ -1232,6 +1242,9 @@ proc execShellCommon(shellKind: string, exe: string, baseArgs: seq[string], args
                     "; page through it with read(offset/limit) or search it with grep." else: "") & "]")
     if res.exitCode != 0:
       rendered.add("\n[Command exited with code " & $res.exitCode & "]")
+      let hint = shellRecoveryHint(res.exitCode, rendered)
+      if hint.len > 0:
+        rendered.add("\n" & hint)
       return ToolOutput(content: @[textBlock(rendered)], isError: true,
         fullOutputPath: captured.fullPath)
     return okTextOutput(rendered, fullPath = captured.fullPath)
@@ -1752,6 +1765,205 @@ proc makeToolSearchTool*(reg: ToolRegistry): AgentTool =
 
 # ToolRegistry construction and loadout preparation
 
+proc isPrivateHost*(host: string): bool =
+  let h = host.strip(chars = {'[', ']'}).toLowerAscii()
+  if h.len == 0 or h == "localhost" or h.endsWith(".localhost") or h.endsWith(".local") or h.endsWith(".internal"):
+    return true
+  if h == "::1" or h == "::" or h.startsWith("127.") or h == "0.0.0.0" or
+      h.startsWith("10.") or h.startsWith("192.168.") or h.startsWith("169.254.") or
+      h.startsWith("fc") or h.startsWith("fd") or h.startsWith("fe80:"):
+    return true
+  if h.startsWith("172."):
+    let parts = h.split('.')
+    if parts.len >= 2:
+      try:
+        let second = parseInt(parts[1])
+        if second >= 16 and second <= 31:
+          return true
+      except ValueError:
+        discard
+  false
+
+proc selectJsonPath*(root: JsonNode, exprIn: string): Option[JsonNode] =
+  let expr = exprIn.strip()
+  if expr.len == 0:
+    return some(root)
+  var cur = root
+  var i = 0
+  while i < expr.len:
+    if expr[i] == '.':
+      inc i
+      continue
+    if expr[i] == '[':
+      let closeIdx = expr.find(']', start = i + 1)
+      if closeIdx < 0 or cur.isNil or cur.kind != JArray:
+        return none(JsonNode)
+      let inner = expr[i + 1 ..< closeIdx].strip()
+      let colon = inner.find(':')
+      if colon >= 0:
+        let left = inner[0 ..< colon].strip()
+        let right = inner[colon + 1 .. ^1].strip()
+        var startIdx = 0
+        var endIdx = cur.len
+        try:
+          if left.len > 0: startIdx = parseInt(left)
+          if right.len > 0: endIdx = parseInt(right)
+        except ValueError:
+          return none(JsonNode)
+        if startIdx < 0 or endIdx < 0:
+          return none(JsonNode)
+        let lo = min(startIdx, cur.len)
+        let hi = min(endIdx, cur.len)
+        var sliced = newJArray()
+        for k in lo ..< hi:
+          sliced.add(cur[k])
+        cur = sliced
+      else:
+        var idx = 0
+        try:
+          idx = parseInt(inner)
+        except ValueError:
+          return none(JsonNode)
+        if idx < 0 or idx >= cur.len:
+          return none(JsonNode)
+        cur = cur[idx]
+      i = closeIdx + 1
+      continue
+    var endPos = i
+    while endPos < expr.len and expr[endPos] notin {'.', '['}:
+      inc endPos
+    let key = expr[i ..< endPos]
+    if key.len == 0 or cur.isNil:
+      return none(JsonNode)
+    if cur.kind == JObject:
+      if not cur.hasKey(key):
+        return none(JsonNode)
+      cur = cur[key]
+    elif cur.kind == JArray:
+      var projected = newJArray()
+      for elem in cur.items:
+        if elem.kind == JObject and elem.hasKey(key):
+          projected.add(elem[key])
+      cur = projected
+    else:
+      return none(JsonNode)
+    i = endPos
+  some(cur)
+
+proc stripHtmlToText(html: string): string =
+  var outStr = newStringOfCap(html.len)
+  var i = 0
+  var skipTag = ""
+  while i < html.len:
+    if skipTag.len > 0:
+      let pos = html.toLowerAscii().find(skipTag, start = i)
+      if pos < 0: break
+      i = pos + skipTag.len
+      skipTag = ""
+      continue
+    if html[i] == '<':
+      let closePos = html.find('>', start = i + 1)
+      if closePos < 0: break
+      let tag = html[i + 1 ..< closePos].strip().toLowerAscii()
+      if tag.startsWith("script"): skipTag = "</script>"
+      elif tag.startsWith("style"): skipTag = "</style>"
+      elif tag.startsWith("br") or tag.startsWith("p") or tag.startsWith("/p") or
+          tag.startsWith("div") or tag.startsWith("li") or tag.startsWith("h"):
+        if outStr.len > 0 and outStr[^1] != '\n':
+          outStr.add('\n')
+      i = closePos + 1
+      continue
+    outStr.add(html[i])
+    inc i
+  var lines: seq[string] = @[]
+  for rawLine in outStr.splitLines():
+    let cleaned = rawLine.splitWhitespace().join(" ").strip()
+    if cleaned.len > 0:
+      lines.add(cleaned)
+  lines.join("\n")
+
+proc execWebFetchTool(args: JsonNode, ctx: ToolContext): ToolOutput =
+  let rawUrl = args{"url"}.getStr("").strip()
+  if rawUrl.len == 0:
+    return errorOutput("url is required")
+  let parsed = parseUri(rawUrl)
+  if parsed.scheme.toLowerAscii() notin ["http", "https"]:
+    return errorOutput("only http:// and https:// URLs are supported")
+  if parsed.hostname.len == 0:
+    return errorOutput("URL has no host")
+  if isPrivateHost(parsed.hostname):
+    return errorOutput("refusing to fetch private/loopback host: " & parsed.hostname)
+
+  let responseType = args{"response_type"}.getStr("auto").toLowerAscii().strip()
+  let selectExpr = args{"select"}.getStr("").strip()
+  let timeoutMs = clamp(args{"timeout_ms"}.getInt(15000), 1000, 60000)
+  let maxChars = clamp(args{"max_chars"}.getInt(20000), 500, 200000)
+
+  let client = newHttpClient(userAgent = "niya-agent/1.0", timeout = timeoutMs)
+  defer: client.close()
+  client.headers = newHttpHeaders({
+    "Accept": if responseType == "json" or selectExpr.len > 0:
+      "application/json,text/plain;q=0.8,*/*;q=0.5"
+    else:
+      "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5"
+  })
+  try:
+    let resp = client.get(rawUrl)
+    let status = resp.code.int
+    let contentType = resp.headers.getOrDefault("content-type").toLowerAscii()
+    let lastMod = resp.headers.getOrDefault("last-modified")
+    let fetchedAt = now().utc().format("yyyy-MM-dd'T'HH:mm:ss'Z'")
+    if status == 401 or status == 403:
+      return errorOutput("HTTP " & $status & " fetching " & rawUrl &
+        "\n[hint] Source returned HTTP " & $status & " (unauthorized/forbidden). Try another legitimate public source instead of retrying unchanged.")
+    if status < 200 or status >= 300:
+      return errorOutput("HTTP " & $status & " fetching " & rawUrl)
+    let rawBody = resp.body
+    let looksJson = responseType == "json" or selectExpr.len > 0 or ("json" in contentType)
+    if looksJson and responseType notin ["html", "text"]:
+      try:
+        let parsedJson = parseJson(rawBody)
+        var selected = parsedJson
+        if selectExpr.len > 0:
+          let selOpt = selectJsonPath(parsedJson, selectExpr)
+          if selOpt.isNone:
+            return errorOutput("JSON selector '" & selectExpr & "' did not match response from " & rawUrl)
+          selected = selOpt.get()
+        let encoded = $selected
+        let truncated = encoded.len > maxChars
+        if not truncated:
+          let envelope = %*{
+            "status": status,
+            "truncated": false,
+            "source": rawUrl,
+            "fetched_at": fetchedAt,
+            "data": selected
+          }
+          if lastMod.len > 0:
+            envelope["last_modified"] = %lastMod
+          return okTextOutput($envelope)
+        let cut = encoded[0 ..< utf8BoundaryBefore(encoded, maxChars)]
+        return okTextOutput("URL: " & rawUrl & "\nStatus: " & $status & "\nFetched-At: " & fetchedAt &
+          "\nTruncated: true\n\n" & cut &
+          "\n[truncated; pass a narrower `select` (e.g. \"data[0:5]\") or larger `max_chars` to read complete data]")
+      except CatchableError as e:
+        if responseType == "json" or selectExpr.len > 0:
+          return errorOutput("response from " & rawUrl & " is not valid JSON: " & e.msg)
+    let isHtml = responseType == "html" or (responseType == "auto" and ("html" in contentType or rawBody.strip().toLowerAscii().startsWith("<!doctype html") or rawBody.strip().toLowerAscii().startsWith("<html")))
+    let text = if isHtml: stripHtmlToText(rawBody) else: rawBody.strip()
+    let truncated = text.len > maxChars
+    let shown = if truncated: text[0 ..< utf8BoundaryBefore(text, maxChars)] else: text
+    var header = "URL: " & rawUrl & "\nStatus: " & $status & "\nFetched-At: " & fetchedAt &
+      "\nTruncated: " & $truncated
+    if lastMod.len > 0:
+      header.add("\nLast-Modified: " & lastMod)
+    header.add("\n\n" & shown)
+    if truncated:
+      header.add("\n[truncated; increase max_chars if more content is needed]")
+    okTextOutput(header)
+  except CatchableError as e:
+    errorOutput("web_fetch failed for " & rawUrl & ": " & e.msg)
+
 proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(windows)) =
   ## Register all built-in coding agent tools into reg.
   reg.tools["read"] = AgentTool(
@@ -2005,6 +2217,28 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
       "required": ["questions"]
     },
     execute: execAskQuestionTool
+  )
+
+  reg.tools["web_fetch"] = AgentTool(
+    name: "web_fetch",
+    description: "Fetch a public HTTP(S) URL and return structured JSON (with optional path/slice selection) or readable text from HTML. Blocks private/loopback hosts and includes fetched_at/last_modified freshness metadata.",
+    snippet: "Fetch a public HTTP(S) URL with structured JSON selection and freshness metadata",
+    guidelines: @["Use web_fetch for known public URLs; use select (e.g. data[0:5]) to extract JSON fields cleanly without shell temp files."],
+    exposure: teDirect,
+    readOnly: true,
+    namespace: "builtin",
+    parameters: %*{
+      "type": "object",
+      "properties": {
+        "url": { "type": "string", "description": "Absolute http:// or https:// URL" },
+        "response_type": { "type": "string", "enum": ["auto", "json", "text", "html"], "description": "Expected response handling (default auto)" },
+        "select": { "type": "string", "description": "Optional JSON path/slice selector such as 'data[0:5]' or 'data[0:5].title'" },
+        "timeout_ms": { "type": "integer", "description": "Request timeout in milliseconds (1000-60000, default 15000)" },
+        "max_chars": { "type": "integer", "description": "Max characters to return (default 20000)" }
+      },
+      "required": ["url"]
+    },
+    execute: execWebFetchTool
   )
 
   reg.tools["tool_search"] = makeToolSearchTool(reg)

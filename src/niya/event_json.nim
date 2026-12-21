@@ -143,7 +143,19 @@ proc makeJsonEventPrinter*(emit: proc(record: JsonNode) {.closure.} = nil): Agen
       for message in ev.runMessages: messages.add(message.toJson())
       let reason = ev.finalMessage.stopReason
       let ended = %*{"type": "agent_end", "messages": messages, "willRetry": false,
-        "turns": ev.totalTurns, "stopReason": $reason, "exitCode": runExitCode(reason)}
+        "turns": ev.totalTurns, "stopReason": $reason, "exitCode": runExitCode(reason),
+        "metrics": {
+          "duration_ms": ev.metrics.durationMs,
+          "time_to_first_token_ms": ev.metrics.timeToFirstTokenMs,
+          "time_to_first_tool_ms": ev.metrics.timeToFirstToolMs,
+          "time_to_first_useful_result_ms": ev.metrics.timeToFirstUsefulResultMs,
+          "model_duration_ms": ev.metrics.modelDurationMs,
+          "tool_duration_ms": ev.metrics.toolDurationMs,
+          "approval_wait_ms": ev.metrics.approvalWaitMs,
+          "model_rounds": ev.metrics.modelRounds,
+          "tool_calls": ev.metrics.toolCalls,
+          "cache_hit_tokens": ev.metrics.cacheHitTokens
+        }}
       if reason != srStop:
         ended["errorMessage"] = %runStopMessage(ev.finalMessage, ev.totalTurns)
       sink(ended)
