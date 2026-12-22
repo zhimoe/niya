@@ -1882,30 +1882,47 @@ proc stripHtmlToText(html: string): string =
       lines.add(cleaned)
   lines.join("\n")
 
-proc execWebFetchTool(args: JsonNode, ctx: ToolContext): ToolOutput =
-  let rawUrl = args{"url"}.getStr("").strip()
-  if rawUrl.len == 0:
-    return errorOutput("url is required")
+proc collectCandidateUrls*(args: JsonNode): seq[string] =
+  var seen = initHashSet[string]()
+  let single = args{"url"}.getStr("").strip()
+  if single.len > 0 and single notin seen:
+    seen.incl(single)
+    result.add(single)
+  let urlsNode = args{"urls"}
+  if not urlsNode.isNil and urlsNode.kind == JArray:
+    for item in urlsNode.items:
+      let u = item.getStr("").strip()
+      if u.len > 0 and u notin seen and result.len < 6:
+        seen.incl(u)
+        result.add(u)
+
+proc newProxiedHttpClient(url: string, timeoutMs: int): HttpClient =
+  let proxyUrl = resolveEffectiveProxy(url, "")
+  let proxy = if proxyUrl.len > 0: newProxy(proxyUrl) else: nil
+  newHttpClient(
+    userAgent = "Mozilla/5.0 (compatible; niya-agent/1.0)",
+    timeout = timeoutMs,
+    proxy = proxy
+  )
+
+proc fetchSingleUrl(rawUrl, responseType, selectExpr: string, timeoutMs, maxChars: int): tuple[ok: bool, output: ToolOutput, errMsg: string] =
   let parsed = parseUri(rawUrl)
   if parsed.scheme.toLowerAscii() notin ["http", "https"]:
-    return errorOutput("only http:// and https:// URLs are supported")
+    return (false, errorOutput("only http:// and https:// URLs are supported"), "unsupported scheme")
   if parsed.hostname.len == 0:
-    return errorOutput("URL has no host")
+    return (false, errorOutput("URL has no host"), "URL has no host")
   if isPrivateHost(parsed.hostname):
-    return errorOutput("refusing to fetch private/loopback host: " & parsed.hostname)
+    let msg = "refusing to fetch private/loopback host: " & parsed.hostname
+    return (false, errorOutput(msg), msg)
 
-  let responseType = args{"response_type"}.getStr("auto").toLowerAscii().strip()
-  let selectExpr = args{"select"}.getStr("").strip()
-  let timeoutMs = clamp(args{"timeout_ms"}.getInt(15000), 1000, 60000)
-  let maxChars = clamp(args{"max_chars"}.getInt(20000), 500, 200000)
-
-  let client = newHttpClient(userAgent = "niya-agent/1.0", timeout = timeoutMs)
+  let client = newProxiedHttpClient(rawUrl, timeoutMs)
   defer: client.close()
   client.headers = newHttpHeaders({
     "Accept": if responseType == "json" or selectExpr.len > 0:
       "application/json,text/plain;q=0.8,*/*;q=0.5"
     else:
-      "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5"
+      "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"
   })
   try:
     let resp = client.get(rawUrl)
@@ -1914,10 +1931,12 @@ proc execWebFetchTool(args: JsonNode, ctx: ToolContext): ToolOutput =
     let lastMod = resp.headers.getOrDefault("last-modified")
     let fetchedAt = now().utc().format("yyyy-MM-dd'T'HH:mm:ss'Z'")
     if status == 401 or status == 403:
-      return errorOutput("HTTP " & $status & " fetching " & rawUrl &
-        "\n[hint] Source returned HTTP " & $status & " (unauthorized/forbidden). Try another legitimate public source instead of retrying unchanged.")
+      let msg = "HTTP " & $status & " fetching " & rawUrl &
+        "\n[hint] Source returned HTTP " & $status & " (unauthorized/forbidden). Try another legitimate public source instead of retrying unchanged."
+      return (false, errorOutput(msg), "HTTP " & $status)
     if status < 200 or status >= 300:
-      return errorOutput("HTTP " & $status & " fetching " & rawUrl)
+      let msg = "HTTP " & $status & " fetching " & rawUrl
+      return (false, errorOutput(msg), "HTTP " & $status)
     let rawBody = resp.body
     let looksJson = responseType == "json" or selectExpr.len > 0 or ("json" in contentType)
     if looksJson and responseType notin ["html", "text"]:
@@ -1927,7 +1946,8 @@ proc execWebFetchTool(args: JsonNode, ctx: ToolContext): ToolOutput =
         if selectExpr.len > 0:
           let selOpt = selectJsonPath(parsedJson, selectExpr)
           if selOpt.isNone:
-            return errorOutput("JSON selector '" & selectExpr & "' did not match response from " & rawUrl)
+            let msg = "JSON selector '" & selectExpr & "' did not match response from " & rawUrl
+            return (false, errorOutput(msg), msg)
           selected = selOpt.get()
         let encoded = $selected
         let truncated = encoded.len > maxChars
@@ -1941,14 +1961,15 @@ proc execWebFetchTool(args: JsonNode, ctx: ToolContext): ToolOutput =
           }
           if lastMod.len > 0:
             envelope["last_modified"] = %lastMod
-          return okTextOutput($envelope)
+          return (true, okTextOutput($envelope), "")
         let cut = encoded[0 ..< utf8BoundaryBefore(encoded, maxChars)]
-        return okTextOutput("URL: " & rawUrl & "\nStatus: " & $status & "\nFetched-At: " & fetchedAt &
+        return (true, okTextOutput("URL: " & rawUrl & "\nStatus: " & $status & "\nFetched-At: " & fetchedAt &
           "\nTruncated: true\n\n" & cut &
-          "\n[truncated; pass a narrower `select` (e.g. \"data[0:5]\") or larger `max_chars` to read complete data]")
+          "\n[truncated; pass a narrower `select` (e.g. \"data[0:5]\") or larger `max_chars` to read complete data]"), "")
       except CatchableError as e:
         if responseType == "json" or selectExpr.len > 0:
-          return errorOutput("response from " & rawUrl & " is not valid JSON: " & e.msg)
+          let msg = "response from " & rawUrl & " is not valid JSON: " & e.msg
+          return (false, errorOutput(msg), msg)
     let isHtml = responseType == "html" or (responseType == "auto" and ("html" in contentType or rawBody.strip().toLowerAscii().startsWith("<!doctype html") or rawBody.strip().toLowerAscii().startsWith("<html")))
     let text = if isHtml: stripHtmlToText(rawBody) else: rawBody.strip()
     let truncated = text.len > maxChars
@@ -1960,9 +1981,149 @@ proc execWebFetchTool(args: JsonNode, ctx: ToolContext): ToolOutput =
     header.add("\n\n" & shown)
     if truncated:
       header.add("\n[truncated; increase max_chars if more content is needed]")
-    okTextOutput(header)
+    (true, okTextOutput(header), "")
   except CatchableError as e:
-    errorOutput("web_fetch failed for " & rawUrl & ": " & e.msg)
+    let msg = "web_fetch failed for " & rawUrl & ": " & e.msg
+    (false, errorOutput(msg), e.msg)
+
+type
+  FetchWorkerSlot = object
+    ok: bool
+    output: ToolOutput
+    errMsg: string
+
+  FetchWorkerJob = object
+    url: string
+    responseType: string
+    selectExpr: string
+    timeoutMs: int
+    maxChars: int
+    slot: ptr FetchWorkerSlot
+
+proc runFetchWorker(job: FetchWorkerJob) {.thread, gcsafe.} =
+  {.cast(gcsafe).}:
+    let res = fetchSingleUrl(job.url, job.responseType, job.selectExpr, job.timeoutMs, job.maxChars)
+    job.slot[] = FetchWorkerSlot(ok: res.ok, output: res.output, errMsg: res.errMsg)
+
+proc execWebFetchTool*(args: JsonNode, ctx: ToolContext): ToolOutput =
+  let candidates = collectCandidateUrls(args)
+  if candidates.len == 0:
+    return errorOutput("url or urls is required")
+
+  let responseType = args{"response_type"}.getStr("auto").toLowerAscii().strip()
+  let selectExpr = args{"select"}.getStr("").strip()
+  let timeoutMs = clamp(args{"timeout_ms"}.getInt(8000), 1000, 60000)
+  let maxChars = clamp(args{"max_chars"}.getInt(20000), 500, 200000)
+
+  if candidates.len == 1:
+    return fetchSingleUrl(candidates[0], responseType, selectExpr, timeoutMs, maxChars).output
+
+  let raceTimeout = min(timeoutMs, 4000)
+  var slots = newSeq[FetchWorkerSlot](candidates.len)
+  var threads = newSeq[Thread[FetchWorkerJob]](candidates.len)
+  for i, u in candidates.pairs:
+    createThread(threads[i], runFetchWorker, FetchWorkerJob(
+      url: u,
+      responseType: responseType,
+      selectExpr: selectExpr,
+      timeoutMs: raceTimeout,
+      maxChars: maxChars,
+      slot: addr slots[i]
+    ))
+  for i in 0 ..< threads.len:
+    joinThread(threads[i])
+  for i in 0 ..< slots.len:
+    if slots[i].ok:
+      return slots[i].output
+  var summary: seq[string] = @[]
+  for i, u in candidates.pairs:
+    summary.add("- " & u & ": " & slots[i].errMsg)
+  errorOutput("All " & $candidates.len & " candidate URLs failed:\n" & summary.join("\n") &
+    "\n[hint] Try different public candidate URLs or web_search.")
+
+proc extractDdgResults*(html: string, maxResults: int): seq[tuple[title, url: string]] =
+  var i = 0
+  let lower = html.toLowerAscii()
+  while result.len < maxResults:
+    let clsPos = lower.find("result__a", start = i)
+    if clsPos < 0: break
+    let tagStart = lower.rfind("<a", last = clsPos)
+    let tagEnd = html.find('>', start = clsPos)
+    if tagStart < 0 or tagEnd < 0:
+      i = clsPos + 9
+      continue
+    let openTag = html[tagStart .. tagEnd]
+    var href = ""
+    let hrefPos = openTag.toLowerAscii().find("href=\"")
+    if hrefPos >= 0:
+      let qEnd = openTag.find('"', start = hrefPos + 6)
+      if qEnd > hrefPos + 6:
+        href = openTag[hrefPos + 6 ..< qEnd]
+    let closeTag = lower.find("</a>", start = tagEnd + 1)
+    if closeTag < 0: break
+    let title = stripHtmlToText(html[tagEnd + 1 ..< closeTag]).strip()
+    if href.len > 0 and title.len > 0:
+      # Unwrap DuckDuckGo uddg redirect parameter if present.
+      let uddgIdx = href.find("uddg=")
+      if uddgIdx >= 0:
+        var enc = href[uddgIdx + 5 .. ^1]
+        let amp = enc.find('&')
+        if amp >= 0: enc = enc[0 ..< amp]
+        href = decodeUrl(enc)
+      elif href.startsWith("//"):
+        href = "https:" & href
+      if href.startsWith("http://") or href.startsWith("https://"):
+        result.add((title: title, url: href))
+    i = closeTag + 4
+
+proc execWebSearchTool*(args: JsonNode, ctx: ToolContext): ToolOutput =
+  let query = args{"query"}.getStr("").strip()
+  if query.len == 0:
+    return errorOutput("query is required")
+  let maxResults = clamp(args{"max_results"}.getInt(5), 1, 10)
+  let customBase = getEnv("NIYA_SEARCH_URL").strip()
+  let searchUrl =
+    if customBase.len > 0: customBase & encodeUrl(query)
+    else: "https://html.duckduckgo.com/html/?q=" & encodeUrl(query)
+  let parsed = parseUri(searchUrl)
+  if parsed.scheme.toLowerAscii() notin ["http", "https"] or isPrivateHost(parsed.hostname):
+    return errorOutput("invalid or private search endpoint")
+
+  let client = newProxiedHttpClient(searchUrl, 3000)
+  defer: client.close()
+  client.headers = newHttpHeaders({"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"})
+  try:
+    let resp = client.get(searchUrl)
+    let status = resp.code.int
+    if status < 200 or status >= 300:
+      return errorOutput("web_search HTTP " & $status & " from search endpoint\n[hint] Search endpoint failed; use web_fetch(urls=[...]) with candidate public URLs directly instead.")
+    let body = resp.body
+    let ct = resp.headers.getOrDefault("content-type").toLowerAscii()
+    if "json" in ct:
+      try:
+        let doc = parseJson(body)
+        if doc.kind == JObject and doc.hasKey("results") and doc["results"].kind == JArray:
+          var lines: seq[string] = @[]
+          for item in doc["results"].items:
+            if lines.len >= maxResults: break
+            let t = item{"title"}.getStr("").strip()
+            let u = item{"url"}.getStr("").strip()
+            let s = item{"content"}.getStr(item{"snippet"}.getStr("")).strip()
+            if u.len > 0:
+              lines.add($(lines.len + 1) & ". " & t & "\n   " & u & (if s.len > 0: "\n   " & s else: ""))
+          if lines.len > 0:
+            return okTextOutput(lines.join("\n\n"))
+      except CatchableError:
+        discard
+    let items = extractDdgResults(body, maxResults)
+    if items.len == 0:
+      return okTextOutput("No search results found for: " & query)
+    var lines: seq[string] = @[]
+    for idx, it in items.pairs:
+      lines.add($(idx + 1) & ". " & it.title & "\n   " & it.url)
+    okTextOutput(lines.join("\n\n"))
+  except CatchableError as e:
+    errorOutput("web_search failed: " & e.msg & "\n[hint] Search endpoint is unreachable or timed out (configure NIYA_SEARCH_URL or HTTPS_PROXY if needed). Use web_fetch(urls=[...]) with candidate public URLs directly instead.")
 
 proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(windows)) =
   ## Register all built-in coding agent tools into reg.
@@ -2221,9 +2382,9 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
 
   reg.tools["web_fetch"] = AgentTool(
     name: "web_fetch",
-    description: "Fetch a public HTTP(S) URL and return structured JSON (with optional path/slice selection) or readable text from HTML. Blocks private/loopback hosts and includes fetched_at/last_modified freshness metadata.",
-    snippet: "Fetch a public HTTP(S) URL with structured JSON selection and freshness metadata",
-    guidelines: @["Use web_fetch for known public URLs; use select (e.g. data[0:5]) to extract JSON fields cleanly without shell temp files."],
+    description: "Fetch one public HTTP(S) URL or race multiple candidate URLs concurrently (returning the first valid 2xx response in a single call). Returns structured JSON (with optional path/slice selection) or readable text from HTML, plus fetched_at/last_modified freshness metadata.",
+    snippet: "Fetch one or more public HTTP(S) URLs concurrently with JSON selection and freshness metadata",
+    guidelines: @["Use web_fetch for public URLs; when an endpoint might return 401/403 or fail, pass 2-4 candidate URLs in `urls` to race them in one call instead of probing sequentially. Use `select` (e.g. data[0:5]) to extract JSON fields cleanly."],
     exposure: teDirect,
     readOnly: true,
     namespace: "builtin",
@@ -2231,14 +2392,33 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
       "type": "object",
       "properties": {
         "url": { "type": "string", "description": "Absolute http:// or https:// URL" },
+        "urls": { "type": "array", "items": { "type": "string" }, "description": "Optional list of candidate public URLs to fetch concurrently; returns the first HTTP 2xx response" },
         "response_type": { "type": "string", "enum": ["auto", "json", "text", "html"], "description": "Expected response handling (default auto)" },
         "select": { "type": "string", "description": "Optional JSON path/slice selector such as 'data[0:5]' or 'data[0:5].title'" },
         "timeout_ms": { "type": "integer", "description": "Request timeout in milliseconds (1000-60000, default 15000)" },
         "max_chars": { "type": "integer", "description": "Max characters to return (default 20000)" }
-      },
-      "required": ["url"]
+      }
     },
     execute: execWebFetchTool
+  )
+
+  reg.tools["web_search"] = AgentTool(
+    name: "web_search",
+    description: "Search the web for current information and return ranked titles and URLs. Uses NIYA_SEARCH_URL when configured, or DuckDuckGo HTML otherwise.",
+    snippet: "Search the web for current information and URLs",
+    guidelines: @["Prefer web_fetch(urls=[...]) when you already know candidate public URLs/APIs; use web_search only when you need to discover unknown URLs (may be unavailable without NIYA_SEARCH_URL or proxy)."],
+    exposure: teDirect,
+    readOnly: true,
+    namespace: "builtin",
+    parameters: %*{
+      "type": "object",
+      "properties": {
+        "query": { "type": "string", "description": "Search query" },
+        "max_results": { "type": "integer", "description": "Number of results (default 5, max 10)" }
+      },
+      "required": ["query"]
+    },
+    execute: execWebSearchTool
   )
 
   reg.tools["tool_search"] = makeToolSearchTool(reg)

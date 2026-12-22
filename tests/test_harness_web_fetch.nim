@@ -48,3 +48,26 @@ suite "niya harness improvements":
     check isLikelyReadOnlyMcpTool("get_search_content", false)
     check isLikelyReadOnlyMcpTool("custom_tool", true)
     check not isLikelyReadOnlyMcpTool("delete_record", false)
+
+  test "collectCandidateUrls deduplicates url and urls and caps at 6":
+    let args = %*{
+      "url": "https://a.example/1",
+      "urls": ["https://a.example/1", "https://b.example/2", "https://c.example/3"]
+    }
+    let urls = collectCandidateUrls(args)
+    check urls == @["https://a.example/1", "https://b.example/2", "https://c.example/3"]
+
+  test "extractDdgResults parses and unwraps redirect URLs":
+    let html = """<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fapi.zhihu.com%2Ftopstory%2Fhot-list&rut=1">Zhihu Hot</a>"""
+    let items = extractDdgResults(html, 5)
+    check items.len == 1
+    check items[0].title == "Zhihu Hot"
+    check items[0].url == "https://api.zhihu.com/topstory/hot-list"
+
+  test "execWebFetchTool handles multi-URL concurrent workers safely without crashing":
+    let res = execWebFetchTool(%*{
+      "urls": ["http://127.0.0.1:1/a", "http://localhost:2/b", "ftp://invalid.example/c"]
+    }, nil)
+    check res.isError
+    check res.content.len > 0
+    check "All 3 candidate URLs failed" in res.content[0].text

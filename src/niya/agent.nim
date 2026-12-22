@@ -7,8 +7,8 @@ import ./[types, config, trust, provider, tools, skills, mcp, session, prompt, s
 
 const MaxAgentTurnsPerRun* = 0 # No default turn limit for the primary agent.
 const EmptyReplyNudge* = "Continue the task. Your previous reply was empty; if the work is complete, briefly confirm what changed."
-const ParallelReadOnlyTools* = ["read", "ls", "find", "grep", "web_fetch"]
-const PlanReadOnlyTools* = ["read", "grep", "find", "ls", "web_fetch", "edit", "ask_question", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]
+const ParallelReadOnlyTools* = ["read", "ls", "find", "grep", "web_fetch", "web_search"]
+const PlanReadOnlyTools* = ["read", "grep", "find", "ls", "web_fetch", "web_search", "edit", "ask_question", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]
 const MaxParallelReadTools* = 8
 
 type
