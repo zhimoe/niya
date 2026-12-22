@@ -1759,6 +1759,15 @@ proc runPrompt*(
         return false
       name in ParallelReadOnlyTools or rt.toolRegistry.tools[name].readOnly
 
+    # Multi-URL fetch already owns a worker pool. Keep it out of the outer
+    # read batch to bound worker count and avoid nested HTTP thread lifetimes.
+    proc canBatchRead(index: int): bool =
+      let call = toolCalls[index]
+      if call.name == "web_fetch" and not call.arguments.isNil and
+          collectCandidateUrls(call.arguments).len > 1:
+        return false
+      isParallelReadOnly(call.name)
+
     var loopAborted = false
     var loopAbortReason = ""
 
@@ -1859,11 +1868,11 @@ proc runPrompt*(
         continue
 
       # Execute consecutive built-in read-only tool calls concurrently, then commit results in deterministic order.
-      if isParallelReadOnly(tc.name) and toolIndex + 1 < toolCalls.len and
-          isParallelReadOnly(toolCalls[toolIndex + 1].name):
+      if canBatchRead(toolIndex) and toolIndex + 1 < toolCalls.len and
+          canBatchRead(toolIndex + 1):
         var batchEnd = toolIndex + 1
         while batchEnd < toolCalls.len and batchEnd - toolIndex < MaxParallelReadTools and
-            isParallelReadOnly(toolCalls[batchEnd].name):
+            canBatchRead(batchEnd):
           inc batchEnd
         let batchLen = batchEnd - toolIndex
         var hookFiles = newSeq[string](batchLen)

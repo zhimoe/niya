@@ -59,6 +59,16 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
     let sec = newSecurityPolicy(ws, ws / ".agent", smYolo)
     let ctx = ToolContext(cwd: ws, settings: defaultSettings(), security: sec, abort: newAbortFlag())
 
+    let rows = %*[{"title": "海风", "body": repeat("x", 60000)}]
+    writeFile(ws / "rows.json", $rows)
+    let picked = reg.invokeTool("read", %*{"path": "rows.json", "select": "[0].title"}, ctx)
+    check not picked.isError
+    check collectText(picked.content) == $rows[0]["title"]
+    check reg.invokeTool("read", %*{"path": "rows.json", "select": "[0:1].absent"}, ctx).isError
+    let preview = reg.invokeTool("read", %*{"path": "rows.json"}, ctx)
+    check collectText(preview.content).len < 8500
+    check "select" in collectText(preview.content)
+
     # Write & Read with offset/limit
     let wOut = reg.invokeTool("write", %*{
       "path": "src/demo.nim",

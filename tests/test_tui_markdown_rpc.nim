@@ -1635,13 +1635,15 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     check "Batch independent read-only tool calls" in sysPrompt
     check "omit redundant 'cd <cwd> && ' prefixes" in sysPrompt
     check "Use grep instead of shell grep/rg" in sysPrompt
-    check "read whole files or generous line ranges" in sysPrompt
+    check "for JSON use select to extract only requested fields" in sysPrompt
 
     let cwd = "/Users/zhimoe/code/niya-agent"
     check stripLeadingCwdCd("cd /Users/zhimoe/code/niya-agent && git status", cwd) == "git status"
     check stripLeadingCwdCd("cd \"/Users/zhimoe/code/niya-agent/\" && git log -5", cwd) == "git log -5"
     check stripLeadingCwdCd("cd '/Users/zhimoe/code/niya-agent'; ls -la", cwd) == "ls -la"
     check stripLeadingCwdCd("cd /Users/zhimoe/other && ls", cwd) == "cd /Users/zhimoe/other && ls"
+    check summarizeToolArgs("web_fetch", %*{"urls": ["a", "b"], "select": "data[0:5]"}) == "2 candidate URLs → data[0:5]"
+    check summarizeToolArgs("web_fetch", %*{"url": "https://example.com/path?q=1"}) == "https://example.com/path"
     check summarizeToolArgs("bash", %*{"command": "cd /Users/zhimoe/code/niya-agent && git log --oneline -5"}, cwd) ==
       "git log --oneline -5"
 

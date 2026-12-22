@@ -1373,7 +1373,13 @@ proc summarizeToolArgs*(name: string, args: JsonNode, cwd = ""): string =
     args{"pattern"}.getStr("") & (if args.hasKey("path"): " in " & args{"path"}.getStr("") else: "")
   of "ls":
     args{"path"}.getStr(".")
-  of "tool_search":
+  of "web_fetch":
+    let urls = args{"urls"}
+    let count = if not urls.isNil and urls.kind == JArray: urls.len else: 0
+    let source = if count > 0: $count & " candidate URLs" else: args{"url"}.getStr("").split({'?', '#'}, 1)[0]
+    let selector = args{"select"}.getStr("")
+    source & (if selector.len > 0: " → " & selector else: "")
+  of "tool_search", "web_search":
     args{"query"}.getStr("")
   of "ask_question":
     let qs = args{"questions"}

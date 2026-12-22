@@ -488,6 +488,8 @@ proc looksBinary(sample: string): bool =
       return true
   false
 
+proc selectJsonPath*(root: JsonNode, exprIn: string): Option[JsonNode]
+
 proc execReadTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   let rawPath = args{"path"}.getStr("").strip()
   if rawPath.len == 0:
@@ -499,7 +501,12 @@ proc execReadTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   if not fileExists(fullPath):
     return errorOutput("File not found: " & rawPath)
 
+  let selector = args{"select"}.getStr("").strip()
+  if selector.len > 0 and (args.hasKey("offset") or args.hasKey("limit")):
+    return errorOutput("Use select without offset or limit")
   let mime = detectImageMime(fullPath)
+  if selector.len > 0 and mime.len > 0:
+    return errorOutput("select requires a JSON file")
   if mime.len > 0:
     try:
       let rawBytes = readFile(fullPath)
@@ -524,6 +531,18 @@ proc execReadTool(args: JsonNode, ctx: ToolContext): ToolOutput =
     return errorOutput("Cannot read binary file as text: " & rawPath & " (" & $rawContent.len & " bytes)")
 
   let clean = stripUtf8Bom(rawContent).replace("\r\n", "\n")
+  if selector.len > 0:
+    try:
+      let selected = selectJsonPath(parseJson(clean), selector)
+      if selected.isNone:
+        return errorOutput("JSON selector did not match. Try [4].title or data[0:5]")
+      let encoded = $selected.get()
+      if encoded.len > DefaultMaxBytes:
+        return errorOutput("JSON result too large. Select a narrower field or slice.")
+      return okTextOutput(encoded)
+    except ValueError:
+      return errorOutput("Invalid JSON in " & rawPath)
+
   let allLines = clean.split('\n')
   let totalFileLines = allLines.len
 
@@ -539,7 +558,10 @@ proc execReadTool(args: JsonNode, ctx: ToolContext): ToolOutput =
     totalFileLines
 
   let sliceText = allLines[startIdx ..< endIdx].join("\n")
-  let trunc = truncateHead(sliceText)
+  let jsonFile = rawPath.toLowerAscii().endsWith(".json")
+  let trunc = truncateHead(sliceText, maxBytes = if jsonFile: 8192 else: DefaultMaxBytes)
+  if jsonFile and trunc.truncated:
+    return okTextOutput(trunc.content & "\n[JSON preview truncated. Use select for fields or slices, e.g. [4].title or data[0:5].]")
   var outText = trunc.content
   let lastShownLine = startIdx + trunc.shownLines
   if trunc.truncated or lastShownLine < totalFileLines:
@@ -1844,6 +1866,8 @@ proc selectJsonPath*(root: JsonNode, exprIn: string): Option[JsonNode] =
       for elem in cur.items:
         if elem.kind == JObject and elem.hasKey(key):
           projected.add(elem[key])
+      if cur.len > 0 and projected.len == 0:
+        return none(JsonNode)
       cur = projected
     else:
       return none(JsonNode)
@@ -2002,8 +2026,12 @@ type
 
 proc runFetchWorker(job: FetchWorkerJob) {.thread, gcsafe.} =
   {.cast(gcsafe).}:
-    let res = fetchSingleUrl(job.url, job.responseType, job.selectExpr, job.timeoutMs, job.maxChars)
-    job.slot[] = FetchWorkerSlot(ok: res.ok, output: res.output, errMsg: res.errMsg)
+    try:
+      let res = fetchSingleUrl(job.url, job.responseType, job.selectExpr, job.timeoutMs, job.maxChars)
+      job.slot[] = FetchWorkerSlot(ok: res.ok, output: res.output, errMsg: res.errMsg)
+    except CatchableError as e:
+      # Client/proxy setup can fail before any HTTP response is available.
+      job.slot[] = FetchWorkerSlot(ok: false, errMsg: e.msg)
 
 proc execWebFetchTool*(args: JsonNode, ctx: ToolContext): ToolOutput =
   let candidates = collectCandidateUrls(args)
@@ -2131,13 +2159,14 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
     name: "read",
     description: "Read the contents of a file (text or PNG/JPG/GIF/WebP image). Text output is capped at 2000 lines or 50KB; use offset (1-indexed) and limit for large files.",
     snippet: "Read file contents",
-    guidelines: @["Use read to examine files instead of shell commands like cat, head, tail, or sed; read whole files or generous line ranges rather than tiny slices."],
+    guidelines: @["Use read to examine files instead of shell commands like cat, head, tail, or sed; for JSON use select to extract only requested fields (preview limited to 8 KiB)."],
     exposure: teDirect,
     namespace: "builtin",
     parameters: %*{
       "type": "object",
       "properties": {
         "path": { "type": "string", "description": "Path to the file to read (relative or absolute)" },
+        "select": { "type": "string", "description": "JSON index, field or slice such as [4].title or data[0:5].title instead of line ranges" },
         "offset": { "type": "integer", "description": "1-indexed line number to start reading from" },
         "limit": { "type": "integer", "description": "Maximum number of lines to read" }
       },
@@ -2395,7 +2424,7 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
         "urls": { "type": "array", "items": { "type": "string" }, "description": "Optional list of candidate public URLs to fetch concurrently; returns the first HTTP 2xx response" },
         "response_type": { "type": "string", "enum": ["auto", "json", "text", "html"], "description": "Expected response handling (default auto)" },
         "select": { "type": "string", "description": "Optional JSON path/slice selector such as 'data[0:5]' or 'data[0:5].title'" },
-        "timeout_ms": { "type": "integer", "description": "Request timeout in milliseconds (1000-60000, default 15000)" },
+        "timeout_ms": { "type": "integer", "description": "Request timeout in milliseconds (1000-60000, default 8000, capped at 4000 per candidate for multiple URLs)" },
         "max_chars": { "type": "integer", "description": "Max characters to return (default 20000)" }
       }
     },
