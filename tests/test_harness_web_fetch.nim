@@ -71,3 +71,12 @@ suite "niya harness improvements":
     check res.isError
     check res.content.len > 0
     check "All 3 candidate URLs failed" in res.content[0].text
+    check "Avoid guessing mirrors" in res.content[0].text
+
+  test "repeated six-worker fetch failures join before slot storage is released":
+    let requests = %*{"urls": ["ftp://a.invalid", "ftp://b.invalid", "ftp://c.invalid",
+      "ftp://d.invalid", "ftp://e.invalid", "ftp://f.invalid"]}
+    for i in 0 ..< 40:
+      let failed = execWebFetchTool(requests, nil)
+      require failed.isError
+      check "All 6 candidate URLs failed" in failed.content[0].text

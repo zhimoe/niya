@@ -2049,17 +2049,22 @@ proc execWebFetchTool*(args: JsonNode, ctx: ToolContext): ToolOutput =
   let raceTimeout = min(timeoutMs, 4000)
   var slots = newSeq[FetchWorkerSlot](candidates.len)
   var threads = newSeq[Thread[FetchWorkerJob]](candidates.len)
-  for i, u in candidates.pairs:
-    createThread(threads[i], runFetchWorker, FetchWorkerJob(
-      url: u,
-      responseType: responseType,
-      selectExpr: selectExpr,
-      timeoutMs: raceTimeout,
-      maxChars: maxChars,
-      slot: addr slots[i]
-    ))
-  for i in 0 ..< threads.len:
-    joinThread(threads[i])
+  # Slot storage must outlive every started worker, even on partial creation.
+  var started = 0
+  try:
+    for i, u in candidates.pairs:
+      createThread(threads[i], runFetchWorker, FetchWorkerJob(
+        url: u,
+        responseType: responseType,
+        selectExpr: selectExpr,
+        timeoutMs: raceTimeout,
+        maxChars: maxChars,
+        slot: addr slots[i]
+      ))
+      inc started
+  finally:
+    for i in 0 ..< started:
+      joinThread(threads[i])
   for i in 0 ..< slots.len:
     if slots[i].ok:
       return slots[i].output
@@ -2067,7 +2072,7 @@ proc execWebFetchTool*(args: JsonNode, ctx: ToolContext): ToolOutput =
   for i, u in candidates.pairs:
     summary.add("- " & u & ": " & slots[i].errMsg)
   errorOutput("All " & $candidates.len & " candidate URLs failed:\n" & summary.join("\n") &
-    "\n[hint] Try different public candidate URLs or web_search.")
+    "\n[hint] Prefer a distinct public API or feed maintained by the publisher. Avoid guessing mirrors, shell retry loops or probing site scripts. If no credible source remains, report the limitation.")
 
 proc extractDdgResults*(html: string, maxResults: int): seq[tuple[title, url: string]] =
   var i = 0
@@ -2151,7 +2156,7 @@ proc execWebSearchTool*(args: JsonNode, ctx: ToolContext): ToolOutput =
       lines.add($(idx + 1) & ". " & it.title & "\n   " & it.url)
     okTextOutput(lines.join("\n\n"))
   except CatchableError as e:
-    errorOutput("web_search failed: " & e.msg & "\n[hint] Search endpoint is unreachable or timed out (configure NIYA_SEARCH_URL or HTTPS_PROXY if needed). Use web_fetch(urls=[...]) with candidate public URLs directly instead.")
+    errorOutput("web_search failed: " & e.msg & "\n[hint] Search transport failed. Changing the query will not repair this endpoint. Use a known public first-party source if available, otherwise report the limitation (check NIYA_SEARCH_URL or HTTPS_PROXY).")
 
 proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(windows)) =
   ## Register all built-in coding agent tools into reg.

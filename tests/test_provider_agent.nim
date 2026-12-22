@@ -1552,7 +1552,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     let allHits = searchSessions(sessionsRoot, "", cwdFilter = "")
     check allHits.len == 2
 
-  test "buildCompletionsMessages replays DeepSeek reasoning_content only for current user turn":
+  test "DeepSeek replays matching provider history only for requests with tools":
     let dsModel = ModelConfig(
       id: "deepseek-flash",
       name: "DeepSeek V4.1 Flash",
@@ -1563,7 +1563,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     )
     let msgs = @[
       newUserMessage("turn 1"),
-      AgentMessage(role: mrAssistant, assistantBlocks: @[
+      AgentMessage(role: mrAssistant, provider: "deepseek", assistantBlocks: @[
         thinkingBlock("old turn thinking"),
         textBlock("turn 1 answer")
       ]),
@@ -1578,14 +1578,16 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
       ]),
       newToolResultMessage("c2", "read", ToolOutput(content: @[textBlock("file b")], isError: false))
     ]
-    let wire = buildCompletionsMessages(ProviderRequest(
-      model: dsModel,
-      systemPrompt: "",
-      messages: msgs,
-      thinkingLevel: tlHigh
-    ))
+    var request = ProviderRequest(model: dsModel, messages: msgs, thinkingLevel: tlHigh)
+    let plain = buildCompletionsMessages(request)
+    check not plain[1].hasKey("reasoning_content")
+    check not plain[3].hasKey("reasoning_content")
+    request.tools = @[ToolSchemaDef(name: "read", parameters: %*{"type": "object"})]
+    let wire = buildCompletionsMessages(request)
     require wire.len == 7
-    check not wire[1].hasKey("reasoning_content")
+    check wire[1]["reasoning_content"].getStr() == "old turn thinking"
+    request.messages[1].provider = "different"
+    check not buildCompletionsMessages(request)[1].hasKey("reasoning_content")
     check wire[3]["reasoning_content"].getStr() == "step 1 thinking"
     check wire[5].hasKey("reasoning_content")
     check wire[5]["reasoning_content"].getStr() == ""

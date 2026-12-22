@@ -601,12 +601,18 @@ proc buildCompletionsMessages*(req: ProviderRequest): JsonNode =
       elif req.model.compat.requiresNonNullAssistantContent or tcs.len > 0:
         amsg["content"] = %""
 
-      # DeepSeek thinking mode requires reasoning_content on assistant messages
-      # within the current user turn (tool-call sub-turns), while earlier turns omit it.
-      if idx > lastUserIdx:
+      # Tool-enabled DeepSeek Chat requests include earlier DeepSeek turns.
+      # Do not import other providers' history or untagged archived turns.
+      let current = idx > lastUserIdx
+      let deepSeek = req.model.provider == "deepseek"
+      let replay = if deepSeek:
+        req.tools.len > 0 and (msg.provider == "deepseek" or (current and msg.provider.len == 0))
+      else:
+        current
+      if replay:
         if thinkTxt.len > 0:
           amsg["reasoning_content"] = %thinkTxt
-        elif needReasoningField:
+        elif needReasoningField and (not deepSeek or tcs.len > 0):
           amsg["reasoning_content"] = %""
 
       if tcs.len > 0:
