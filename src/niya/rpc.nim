@@ -471,7 +471,8 @@ proc runRpcMode*(rt: AgentRuntime): int =
           let data = %*{"output": trunc.content, "exitCode": (if res.aborted: newJNull() else: %res.exitCode),
             "cancelled": res.aborted, "truncated": trunc.truncated}
           if trunc.truncated:
-            let path = saveFullOutputTemp("bash", res.output)
+            let spillDir = if not rt.security.isNil: rt.security.sandboxTempDir else: ""
+            let path = saveFullOutputTemp("bash", res.output, tempDir = spillDir)
             if path.len > 0: data["fullOutputPath"] = %path
             else: data["fullOutputError"] = %"Unable to save the full Bash output"
           writeRpcLine(rpcOk(reqId, "bash", data))

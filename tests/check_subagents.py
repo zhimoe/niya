@@ -81,7 +81,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
             assert tools in (
                 {"read", "grep", "ask_parent"},
                 {"read", "grep", "ask_parent", "spawn_agent", "send_agent",
-                 "list_agents", "wait_agent", "cancel_agent", "answer_agent"})
+                 "list_agents", "get_agent", "wait_agent", "cancel_agent", "answer_agent"})
             assert request["max_tokens"] == 4096
             task = worker_messages[-1].split()[1]
             if task.startswith("follow"):
@@ -159,7 +159,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
         if prompt == "nested-root":
             assert tools == {"read", "grep", "ask_parent", "spawn_agent", "send_agent",
-                             "list_agents", "wait_agent", "cancel_agent", "answer_agent"}, tools
+                             "list_agents", "get_agent", "wait_agent", "cancel_agent", "answer_agent"}, tools
             if not results:
                 calls = [spawn("worker nested-child")]
             elif len(results) == 1:
@@ -177,7 +177,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
             self.send_stream({"content": "disabled verified"}, "stop")
             return
         assert tools == {"read", "grep", "spawn_agent", "send_agent", "list_agents",
-                         "wait_agent", "cancel_agent", "answer_agent"}
+                         "get_agent", "wait_agent", "cancel_agent", "answer_agent"}
         if prompt == "followup":
             if not results:
                 calls = [spawn("worker follow")]
@@ -377,7 +377,7 @@ with tempfile.TemporaryDirectory(prefix="niya-subagents-") as tmp, Server(("127.
     command = [str(Path(sys.argv[1]).resolve()), "--no-mcp", "--no-session", "--agent-dir", str(agent),
                "--model", "local-test/worker-test", "--api-key", "test-subagent-api-key"]
     active = command + ["--subagents", "--tools",
-                        "read,grep,spawn_agent,send_agent,list_agents,wait_agent,cancel_agent,answer_agent"]
+                        "read,grep,spawn_agent,send_agent,list_agents,get_agent,wait_agent,cancel_agent,answer_agent"]
 
     def run(args, prompt):
         result = subprocess.run(args + ["--mode", "json", prompt], cwd=workspace, env=env,

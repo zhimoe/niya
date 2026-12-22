@@ -8,8 +8,15 @@ import ./[types, config, trust, provider, tools, skills, mcp, session, prompt, s
 const MaxAgentTurnsPerRun* = 0 # No default turn limit for the primary agent.
 const EmptyReplyNudge* = "Continue the task. Your previous reply was empty; if the work is complete, briefly confirm what changed."
 const ParallelReadOnlyTools* = ["read", "ls", "find", "grep", "web_fetch", "web_search"]
-const PlanReadOnlyTools* = ["read", "grep", "find", "ls", "web_fetch", "web_search", "edit", "ask_question", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]
+const PlanReadOnlyTools* = ["read", "grep", "find", "ls", "web_fetch", "web_search", "ask_question", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]
 const MaxParallelReadTools* = 8
+const PlanModeEnterReminder* = "<system-reminder>\n" &
+  "Plan Mode (Read-Only) is active. Do NOT attempt to edit or write files or run mutating commands — " &
+  "mutating tools (edit, write, bash) are disabled. Inspect the codebase using read-only tools and output " &
+  "a concise, actionable Markdown implementation plan covering: (1) Goal & Scope, (2) Exact Files & Changes, " &
+  "(3) Risks & Edge Cases, and (4) Verification Plan.\n</system-reminder>"
+const PlanModeExitReminder* = "<system-reminder>\n" &
+  "Exited read-only Plan Mode. Standard write, edit, and shell tools are restored.\n</system-reminder>"
 
 type
   AgentEventKind* = enum
@@ -136,6 +143,10 @@ type
     session*: SessionManager
     sessionsRoot*: string
     shellTasks*: ShellTaskManager
+    fileStateCache*: FileStateCache
+    sessionDate*: string
+    cachedMcpSection: string
+    cachedMcpRef: McpManager
     currentModel*: ModelConfig
     thinkingLevel*: ThinkingLevel
     cliApiKey*: string
@@ -146,6 +157,7 @@ type
     maxCostUsd*: float
     timeoutSeconds*: int
     planMode*: bool
+    lastRemindedPlanMode: bool
     lastPlanText*: string
     planDraftVersion*: int
     suppressPlanCapture*: bool
@@ -236,12 +248,18 @@ proc buildUserPromptMessage*(
         return false
       let mime = detectPromptImageMime(full)
       if mime.len > 0:
-        let enc = base64.encode(readFile(full))
+        let rawBytes = readFile(full)
+        if not rt.fileStateCache.isNil:
+          rt.fileStateCache.recordRead(full, rawBytes, isPartial = false)
+        let enc = base64.encode(rawBytes)
         attachmentBlocks.add(imageBlock(enc, mime))
         attachedNotes.add("[Attached image: " & tokenPath & "]")
       else:
-        let txt = stripUtf8Bom(readFile(full))
+        let rawBytes = readFile(full)
+        let txt = stripUtf8Bom(rawBytes)
         let trunc = truncateHead(txt)
+        if not rt.fileStateCache.isNil:
+          rt.fileStateCache.recordRead(full, rawBytes, isPartial = trunc.truncated)
         let content = redactToolText(trunc.content &
           (if trunc.truncated: "\n...[truncated]" else: ""), rt.cfg.settings.safety)
         attachedNotes.add(if rt.cfg.settings.safety.taintData:
@@ -746,15 +764,27 @@ proc runGoalCheck*(rt: AgentRuntime, onEvent: AgentEventCallback = nil,
     onEvent(AgentEvent(kind: aekNotice, text: "[goal] check failed: " &
       redactToolText(result.error, rt.cfg.settings.safety)))
 
-proc runtimeSystemPrompt*(rt: AgentRuntime): string =
+proc splitStaticDynamicPrompt(fullPrompt: string): tuple[staticPrefix, dynamicContext: string] =
+  const splitMarker = "</untrusted_data_policy>\n\n"
+  let pos = fullPrompt.find(splitMarker)
+  if pos >= 0:
+    let cutAt = pos + "</untrusted_data_policy>".len
+    return (fullPrompt[0 ..< cutAt], fullPrompt[pos + splitMarker.len .. ^1])
+  (fullPrompt, "")
+
+proc runtimeSystemPromptParts*(rt: AgentRuntime): tuple[staticPrefix, dynamicContext: string] =
   if rt.exactSystemPrompt.len > 0:
-    return rt.exactSystemPrompt
+    return splitStaticDynamicPrompt(rt.exactSystemPrompt)
   if not rt.mcpManager.isNil:
     rt.mcpManager.refreshDynamicTools()
-  result = buildSystemPrompt(PromptBuildInput(
+  if rt.mcpManager != rt.cachedMcpRef:
+    rt.cachedMcpRef = rt.mcpManager
+    rt.cachedMcpSection = if rt.mcpManager.isNil: "" else: formatMcpServersPromptSection(rt.mcpManager)
+  buildSystemPromptParts(PromptBuildInput(
     cwd: rt.cfg.cwd,
     provider: rt.currentModel.provider,
     modelId: rt.currentModel.id,
+    dateOverride: rt.sessionDate,
     additionalWorkspaces: (if not rt.security.isNil: rt.security.additionalWorkspaces else: @[]),
     customSystemPrompt: rt.cfg.customSystemPrompt,
     appendSystemPrompt: rt.cfg.appendSystemPrompt,
@@ -762,13 +792,30 @@ proc runtimeSystemPrompt*(rt: AgentRuntime): string =
     contextFiles: rt.cfg.contextFiles,
     toolRegistry: rt.toolRegistry,
     skills: rt.skills,
-    mcpManager: rt.mcpManager
+    mcpManager: rt.mcpManager,
+    mcpSectionOverride: some(rt.cachedMcpSection)
   ))
-  if rt.planMode:
-    result.add("\n\n## Plan Mode (Read-Only)\n" &
-      "You are currently in read-only Plan Mode. Do NOT attempt to edit files or run mutating commands. " &
-      "Inspect the codebase using read-only tools and output a concise, actionable Markdown implementation plan " &
-      "covering: (1) Goal & Scope, (2) Exact Files & Changes, (3) Risks & Edge Cases, and (4) Verification Plan.")
+
+proc runtimeSystemPrompt*(rt: AgentRuntime): string =
+  if rt.exactSystemPrompt.len > 0:
+    return rt.exactSystemPrompt
+  let (staticPrefix, dynamicContext) = rt.runtimeSystemPromptParts()
+  if dynamicContext.len == 0:
+    return staticPrefix
+  if staticPrefix.len == 0:
+    return dynamicContext
+  staticPrefix & "\n\n" & dynamicContext
+
+proc consumePlanModeReminder*(rt: AgentRuntime): string =
+  if rt.isNil:
+    return ""
+  if rt.planMode and not rt.lastRemindedPlanMode:
+    rt.lastRemindedPlanMode = true
+    return PlanModeEnterReminder
+  if not rt.planMode and rt.lastRemindedPlanMode:
+    rt.lastRemindedPlanMode = false
+    return PlanModeExitReminder
+  ""
 
 proc enterPlanMode*(rt: AgentRuntime, preserveDraft = false) =
   ## Lock the runtime to read-only exploration tools for planning.
@@ -840,10 +887,17 @@ proc approvePlanDraft*(rt: AgentRuntime): tuple[text: string, version: int] =
   ("", 0)
 
 proc promptIdentityHash*(rt: AgentRuntime): string =
-  ## Hash everything that forms the provider cache prefix: system prompt and
-  ## the direct tool schemas. Sorting schemas keeps the hash stable across
-  ## process starts even if registration order changes.
-  var schemas = rt.toolRegistry.declaredToolSchemas()
+  ## Hash everything that forms the static provider cache prefix: system prompt and
+  ## the base direct tool schemas.
+  var schemas: seq[ToolSchemaDef] = @[]
+  if not rt.toolRegistry.isNil and rt.toolRegistry.basePromptTools.len > 0:
+    for name in rt.toolRegistry.basePromptTools:
+      if rt.toolRegistry.tools.hasKey(name):
+        let t = rt.toolRegistry.tools[name]
+        if t.exposure != teHidden:
+          schemas.add(ToolSchemaDef(name: t.name, description: t.description, parameters: t.parameters))
+  elif not rt.toolRegistry.isNil:
+    schemas = rt.toolRegistry.declaredToolSchemas()
   schemas.sort(proc(a, b: ToolSchemaDef): int = cmp(a.name, b.name))
   var h: Hash = hash(rt.runtimeSystemPrompt())
   for schema in schemas:
@@ -993,6 +1047,24 @@ proc contextOverflow(msg: AgentMessage): bool =
 
 # Main Agent Run Loop
 
+proc collectSessionTouchedFiles*(rt: AgentRuntime): tuple[readFiles, modifiedFiles: seq[string]]
+
+proc hydrateFileStateCacheFromSession(rt: AgentRuntime) =
+  if rt.isNil or rt.fileStateCache.isNil:
+    return
+  rt.fileStateCache.clear()
+  if rt.session.isNil:
+    return
+  let (readFiles, modifiedFiles) = rt.collectSessionTouchedFiles()
+  for rel in readFiles & modifiedFiles:
+    let full = resolvePathFrom(rel, rt.cfg.cwd)
+    if fileExists(full):
+      try:
+        if getFileSize(full) <= MaxFileSnapshotBytes:
+          rt.fileStateCache.recordRead(full, readFile(full), isPartial = false)
+      except CatchableError:
+        discard
+
 proc restoreSessionState*(rt: AgentRuntime, keepModel = false, keepThinking = false) =
   let (_, selectedModel, selectedThinking) = rt.session.buildActiveContext()
   var savedModel = selectedModel
@@ -1001,6 +1073,10 @@ proc restoreSessionState*(rt: AgentRuntime, keepModel = false, keepThinking = fa
   rt.lastDiff = ""
   rt.lastPlanText = ""
   rt.planDraftVersion = 0
+  let entries = rt.session.activeBranchEntries()
+  if entries.len == 0:
+    rt.lastRemindedPlanMode = false
+  rt.hydrateFileStateCacheFromSession()
   rt.planStore = openPlanStore(rt.session)
   if not rt.planStore.isNil and rt.planStore.path.len > 0:
     if rt.planStore.state.draftText.strip().len > 0 and rt.planStore.state.draftVersion > 0:
@@ -1011,7 +1087,6 @@ proc restoreSessionState*(rt: AgentRuntime, keepModel = false, keepThinking = fa
         rt.enterPlanMode(preserveDraft = true)
     elif rt.planMode:
       rt.exitPlanMode()
-  let entries = rt.session.activeBranchEntries()
   for i in countdown(entries.high, 0):
     if entries[i].kind != sekMessage: continue
     let msg = entries[i].message
@@ -1105,6 +1180,10 @@ proc newAgentRuntime*(
     security: security,
     session: session,
     sessionsRoot: resolveSessionsRoot(cfg),
+    fileStateCache: newFileStateCache(),
+    sessionDate: now().utc().format("yyyy-MM-dd"),
+    cachedMcpRef: mcpManager,
+    cachedMcpSection: (if mcpManager.isNil: "" else: formatMcpServersPromptSection(mcpManager)),
     currentModel: initialModel,
     thinkingLevel: thinkingLevel,
     cliApiKey: cliApiKey,
@@ -1118,6 +1197,8 @@ proc newAgentRuntime*(
   )
   initLock(result.queueLock)
   initLock(result.statusLock)
+  if not toolRegistry.isNil:
+    toolRegistry.syncInitialToolOrder()
   let discoveredProfiles = discoverSubagentProfiles(cfg.agentDir, cfg.cwd, cfg.projectTrusted)
   result.subagentProfiles = discoveredProfiles.profiles
   result.subagentProfileDiagnostics = discoveredProfiles.diagnostics
@@ -1291,9 +1372,13 @@ proc appendQueuedPrompts(rt: AgentRuntime, isSteering: bool,
   let prompts = rt.takeQueuedPrompts(isSteering)
   if prompts.len == 0:
     return false
-  for prompt in prompts:
-    let msg = if prompt.literal: buildLiteralUserMessage(prompt.text, prompt.images)
-      else: rt.buildUserPromptMessage(prompt.text, extraImages = prompt.images)
+  let planReminder = rt.consumePlanModeReminder()
+  for idx, prompt in prompts.pairs:
+    var text = prompt.text
+    if idx == 0 and planReminder.len > 0:
+      text = if text.len > 0: text & "\n\n" & planReminder else: planReminder
+    let msg = if prompt.literal: buildLiteralUserMessage(text, prompt.images)
+      else: rt.buildUserPromptMessage(text, extraImages = prompt.images)
     discard rt.appendObservedMessage(msg, onEvent)
   rt.emitQueueUpdate(onEvent)
   true
@@ -1493,6 +1578,9 @@ proc runPrompt*(
       onEvent(AgentEvent(kind: aekNotice,
         text: "Recovered " & $missingTools.len & " incomplete tool call(s) from an interrupted previous turn."))
 
+  let planReminder = rt.consumePlanModeReminder()
+  if planReminder.len > 0:
+    promptText = if promptText.len > 0: promptText & "\n\n" & planReminder else: planReminder
   let userMsg = if literalPrompt: buildLiteralUserMessage(promptText, extraImages)
     else: rt.buildUserPromptMessage(promptText, explicitFiles, extraImages)
   discard rt.appendObservedMessage(userMsg, onEvent)
@@ -1537,7 +1625,9 @@ proc runPrompt*(
     inc turns
     discard rt.compactSession(force = false, onEvent = onEvent, abort = turnAbort)
 
-    let sysPrompt = rt.runtimeSystemPrompt()
+    let (staticSys, dynSys) = rt.runtimeSystemPromptParts()
+    let sysPrompt = if dynSys.len > 0: staticSys & "\n\n" & dynSys else: staticSys
+    let sysParts = if dynSys.len > 0: @[staticSys, dynSys] else: @[staticSys]
     let toolSchemas = rt.toolRegistry.declaredToolSchemas()
 
     if turnAbort.aborted:
@@ -1561,7 +1651,7 @@ proc runPrompt*(
             metrics.timeToFirstTokenMs = max((getMonoTime() - runStartedAt).inMilliseconds, 1'i64)
           if not onEvent.isNil:
             onEvent(AgentEvent(kind: aekStream, streamEvent: sev)),
-        abort = turnAbort)
+        abort = turnAbort, systemParts = sysParts)
       if attempt == 0 and not turnAbort.aborted and contextOverflow(assistantMsg) and
           rt.compactSession(onEvent = onEvent, abort = turnAbort, overflow = true).isSome:
         if not onEvent.isNil:
@@ -1687,6 +1777,7 @@ proc runPrompt*(
       cwd: rt.cfg.cwd,
       settings: rt.cfg.settings,
       security: rt.security,
+      fileStateCache: rt.fileStateCache,
       askQuestion: rt.askQuestion,
       abort: turnAbort,
       shellTasks: rt.shellTasks,
@@ -1712,6 +1803,8 @@ proc runPrompt*(
 
       ParallelToolJob = object
         registry: ToolRegistry
+        mcpManager: McpManager
+        fileStateCache: FileStateCache
         name: string
         argsJson: string
         cwd: string
@@ -1733,10 +1826,14 @@ proc runPrompt*(
         cwd: job.cwd,
         settings: job.settings,
         security: job.security,
+        fileStateCache: job.fileStateCache,
         abort: workerAbort,
         sessionId: job.sessionId,
         modelId: job.modelId
       )
+      if not job.mcpManager.isNil:
+        {.cast(gcsafe).}:
+          attachMcpManager(ctx, job.mcpManager)
       let parsedArgs =
         if job.argsJson.len > 0:
           try: parseJson(job.argsJson)
@@ -1822,7 +1919,7 @@ proc runPrompt*(
       if not onEvent.isNil:
         onEvent(AgentEvent(kind: aekToolEnd, endToolCallId: tc.id, endToolName: tc.name, toolOutput: outp,
           toolDurationMs: durationMs))
-      if not outp.isError and metrics.timeToFirstUsefulResultMs == 0:
+      if not outp.isError and not outp.selectorMissed and metrics.timeToFirstUsefulResultMs == 0:
         metrics.timeToFirstUsefulResultMs = max((getMonoTime() - runStartedAt).inMilliseconds, 1'i64)
 
       var prepared: PreparedChanges = nil
@@ -1917,6 +2014,8 @@ proc runPrompt*(
             let call = toolCalls[toolIndex + k]
             let job = ParallelToolJob(
               registry: rt.toolRegistry,
+              mcpManager: rt.mcpManager,
+              fileStateCache: rt.fileStateCache,
               name: call.name,
               argsJson: (if call.arguments.isNil: "{}" else: $call.arguments),
               cwd: rt.cfg.cwd,
@@ -2059,13 +2158,13 @@ proc askSideQuestion*(
       model: rt.currentModel.id, stopReason: srError, errorMessage: "Question is empty")
   let (contextMsgs, _, _) = rt.session.buildActiveContext()
   var msgs = contextMsgs
-  msgs.add(newUserMessage(cleaned))
-  let sysPrompt = rt.runtimeSystemPrompt() &
-    "\n\n## Side Question (/btw)\n" &
-    "Answer the user's side question directly and concisely using the conversation context. " &
-    "Tools are disabled for this side question; do not attempt or emit tool calls."
+  msgs.add(newUserMessage("<system-reminder>\nSide Question (/btw): Answer the user's side question directly and concisely using the conversation context. Tools are disabled for this side question; do not attempt or emit tool calls.\n</system-reminder>\n\n" & cleaned))
+  let (staticSys, dynSys) = rt.runtimeSystemPromptParts()
+  let sysPrompt = if dynSys.len > 0: staticSys & "\n\n" & dynSys else: staticSys
+  let sysParts = if dynSys.len > 0: @[staticSys, dynSys] else: @[staticSys]
   let runAbort = if abort.isNil: newAbortFlag() else: abort
   rt.providerRegistry.streamCompletion(
     rt.cfg, rt.currentModel, sysPrompt, msgs, newSeq[ToolSchemaDef](),
-    rt.thinkingLevel, rt.cliApiKey, onEvent = onStream, abort = runAbort
+    rt.thinkingLevel, rt.cliApiKey, onEvent = onStream, abort = runAbort,
+    systemParts = sysParts
   )

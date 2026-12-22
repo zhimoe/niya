@@ -104,9 +104,12 @@ class Provider(http.server.BaseHTTPRequestHandler):
             assert "write" in tools, tools
             if not results:
                 self.send_stream({"tool_calls": [
+                    call("read", {"path": "base.txt"})]}, "tool_calls")
+            elif len(results) == 1:
+                self.send_stream({"tool_calls": [
                     call("edit", {"path": "base.txt", "edits": [
                         {"oldText": "base", "newText": "worktree edit"}]})]}, "tool_calls")
-            elif len(results) == 1:
+            elif len(results) == 2:
                 self.send_stream({"tool_calls": [
                     call("write", {"path": "worktree.txt", "content": "worktree wrote\n"})]}, "tool_calls")
             else:

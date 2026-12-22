@@ -213,6 +213,7 @@ proc runSubagentWorker*(): int =
   let cwd = getCurrentDir()
   let policy = newSecurityPolicy(cwd, request.agentDir, request.security)
   policy.workspaceReadsOnly = request.readOnly
+  policy.noNetwork = not request.network
   var sandboxMode = request.sandboxMode
   let nativeReadOnly = when defined(windows):
     # These read-only tools run in process, and grep does not start ripgrep in

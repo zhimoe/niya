@@ -94,13 +94,19 @@ suite "Config, Auth, Models, and Trust Security":
       }
     }""")
 
+    writeFile(agentDir / "AGENTS.md", "Global user agent rule")
     writeFile(root / "repo" / "AGENTS.md", "Root repo rule")
     writeFile(workspace / "AGENTS.override.md", "Subdir override rule")
     writeFile(workspace / "AGENTS.md", "Ignored because override exists")
 
+    check hasProtectedProjectResources(workspace)
+
     let untrustedCfg = loadConfigBundle(workspace, agentDir, projectTrusted = false)
     check untrustedCfg.settings.defaultThinkingLevel == tlHigh
     check untrustedCfg.settings.defaultTools == @["read", "edit", "write"]
+    # Untrusted project must NOT inject workspace/ancestor AGENTS.md / CLAUDE.md; global agentDir AGENTS.md still loads.
+    require untrustedCfg.contextFiles.len == 1
+    check untrustedCfg.contextFiles[0].content == "Global user agent rule"
 
     let trustedCfg = loadConfigBundle(workspace, agentDir, projectTrusted = true)
     check trustedCfg.settings.defaultThinkingLevel == tlLow
@@ -109,9 +115,10 @@ suite "Config, Auth, Models, and Trust Security":
     check trustedCfg.settings.defaultTools == @["read", "edit", "grep"]
     check trustedCfg.auth.hasKey("deepseek")
     check trustedCfg.customProviders.hasKey("local-vllm")
-    check trustedCfg.contextFiles.len == 2
-    check trustedCfg.contextFiles[0].content == "Root repo rule"
-    check trustedCfg.contextFiles[1].content == "Subdir override rule"
+    require trustedCfg.contextFiles.len == 3
+    check trustedCfg.contextFiles[0].content == "Global user agent rule"
+    check trustedCfg.contextFiles[1].content == "Root repo rule"
+    check trustedCfg.contextFiles[2].content == "Subdir override rule"
 
     check removeStoredCredential(agentDir, "deepseek") == true
     check removeStoredCredential(agentDir, "deepseek") == false

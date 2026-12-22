@@ -6,7 +6,7 @@ import ./[types, config, skills, jsonschema]
 const
   SubagentHardMaxTurns* = 50
   SubagentDefaultMaxTurns* = 8
-  SubagentControlTools* = ["spawn_agent", "send_agent", "list_agents", "wait_agent", "cancel_agent", "answer_agent"]
+  SubagentControlTools* = ["spawn_agent", "send_agent", "list_agents", "get_agent", "wait_agent", "cancel_agent", "answer_agent"]
   SubagentBuiltinTools* = ["read", "write", "edit", "bash", "powershell", "grep", "find", "ls"]
 
 type

@@ -1148,6 +1148,8 @@ proc subagentTools*(profiles: seq[AgentProfile] = @[]): seq[AgentTool] =
       }, "required": ["to", "text"]}),
     tool("list_agents", "List subagents with their profile, status, worktree, pending questions, and reported token usage.",
       %*{"type": "object", "properties": {}}),
+    tool("get_agent", "Inspect a single subagent's current status, output, structured report, worktree, pending questions, and token usage without waiting.",
+      %*{"type": "object", "properties": {"id": {"type": "string", "description": "Subagent ID, for example agent-1"}}, "required": ["id"]}),
     tool("wait_agent", "Wait for the selected subagents and return their status, findings, pending questions, and reported usage. " &
       "Returns early when a requested subagent asks a question.",
       %*{"type": "object", "properties": {
@@ -1159,7 +1161,7 @@ proc subagentTools*(profiles: seq[AgentProfile] = @[]): seq[AgentTool] =
   ]
 
 proc subagentResultSummary*(name: string, output: ToolOutput): seq[string] =
-  if name notin ["spawn_agent", "send_agent", "answer_agent", "list_agents", "wait_agent", "cancel_agent"]:
+  if name notin ["spawn_agent", "send_agent", "answer_agent", "list_agents", "get_agent", "wait_agent", "cancel_agent"]:
     return
   try:
     let reply = parseJson(collectText(output.content))

@@ -356,7 +356,7 @@ proc runMcpSubcommand(args: seq[string]): int =
         let target = if tool.len > 0: config.name & "/" & tool else: config.name
         stdout.writeLine(action.capitalizeAscii() & "d " & target & ".")
       of "reconnect":
-        let session = McpServerSession(config: config)
+        let session = newMcpServerSession(config = config)
         session.connectServer(cfg)
         defer: session.closeServer()
         if session.state != mcsConnected:
@@ -1116,6 +1116,9 @@ proc main(): int =
   let (toolReg, mcpMgr) = configureRuntimeTools(cfg, toolOverrides, noTools, noMcp, secPolicy, extraTools)
   if not isInteractive and outputMode != "rpc":
     toolReg.activeNames.excl("ask_question")
+  if not noTools:
+    toolReg.enableShellTaskParameters()
+  toolReg.syncInitialToolOrder()
   defer: mcpMgr.closeAll()
   let (skillList, promptTplList, _) = discoverRuntimeResources(cfg, configOverrides)
 
@@ -1154,6 +1157,8 @@ proc main(): int =
   rt.noMcp = noMcp
   rt.subagentsEnabled = subagentsEnabled and not noTools
   rt.sessionsRoot = sessionsRoot
+  let taskStoreDir = if noSession: "" else: shellTaskStoreDir(cfg.agentDir, cfg.cwd)
+  rt.shellTasks = newShellTaskManager(taskStoreDir)
   if goalText.strip().len > 0:
     if not rt.setGoal(goalText):
       raise newException(CliArgumentError, "Goal mode is disabled in settings.")

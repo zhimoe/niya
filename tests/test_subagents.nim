@@ -43,7 +43,7 @@ suite "Sub-agent profiles":
     check resolveSpawnIsolation(profile, "none").value == siNone
     check resolveSpawnIsolation(profile, "bogus").error.len > 0
 
-  test "subagent tools expose batch spawn, steer mode, and answer_agent":
+  test "subagent tools expose batch spawn, steer mode, get_agent, and answer_agent":
     let tools = subagentTools()
     let spawnTool = tools.filterIt(it.name == "spawn_agent")[0]
     check spawnTool.parameters["properties"].hasKey("tasks")
@@ -54,6 +54,9 @@ suite "Sub-agent profiles":
       modes.add(item.getStr())
     check "steer" in modes
     check "followup" in modes
+    let getToolMatches = tools.filterIt(it.name == "get_agent")
+    require getToolMatches.len == 1
+    check getToolMatches[0].parameters["required"] == %*["id"]
     let answerTool = tools.filterIt(it.name == "answer_agent")[0]
     check answerTool.parameters["required"] == %*["to", "text"]
 

@@ -65,9 +65,19 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
     check not picked.isError
     check collectText(picked.content) == $rows[0]["title"]
     check reg.invokeTool("read", %*{"path": "rows.json", "select": "[0:1].absent"}, ctx).isError
+    # A >8 KiB JSON file within DefaultMaxBytes (50 KiB) must be read in full without artificial 8 KiB truncation.
+    let mediumJson = $(%*{"name": "medium", "payload": repeat("m", 16000)})
+    writeFile(ws / "medium.json", mediumJson)
+    let medRead = reg.invokeTool("read", %*{"path": "medium.json"}, ctx)
+    check not medRead.isError
+    check collectText(medRead.content) == mediumJson
+    # A >50 KiB JSON file uses the standard DefaultMaxBytes window, continuation notice, and actual top-level JSON structure summary.
     let preview = reg.invokeTool("read", %*{"path": "rows.json"}, ctx)
-    check collectText(preview.content).len < 8500
-    check "select" in collectText(preview.content)
+    let previewText = collectText(preview.content)
+    check previewText.len > 40000 and previewText.len < DefaultMaxBytes + 512
+    check "[Showing lines 1-1 of 1." in previewText
+    check "array[1] of {title, body}" in previewText
+    check "select" in previewText
 
     # Write & Read with offset/limit
     let wOut = reg.invokeTool("write", %*{
@@ -1281,3 +1291,164 @@ while True:
       let ctxTruncTxt = collectText(ctxTruncRes.content)
       check not ctxTruncRes.isError
       check "[2 matches limit reached]" in ctxTruncTxt
+
+  test "Spilled MCP outputs and saveFullOutputTemp are readable with read and grep under sandbox":
+    let root = getTempDir() / ("niya_spill_read_" & $nowUnixMs())
+    let ws = root / "ws"
+    let agentDir = root / "agent"
+    let sbTmp = root / "sb_tmp"
+    createDir(ws)
+    createDir(agentDir)
+    createDir(sbTmp)
+    defer: removeDir(root)
+
+    let policy = newSecurityPolicy(ws, agentDir, smAuto)
+    policy.sandboxMode = sandboxReadOnly
+    policy.sandboxTempDir = sbTmp
+    let reg = newToolRegistry(["read", "grep"])
+    let ctx = ToolContext(cwd: ws, settings: defaultSettings(), security: policy, abort: newAbortFlag())
+
+    # 1. Spill routed explicitly to sandboxTempDir
+    var bigLines: seq[string] = @[]
+    for i in 1 .. 900:
+      bigLines.add("mcp-line-" & $i & ": payload-data-segment-xyz")
+    let clippedSandbox = middleTruncateMcpText(bigLines.join("\n"), "srv", tempDir = sbTmp)
+    require clippedSandbox.savedPath.len > 0
+    defer:
+      if fileExists(clippedSandbox.savedPath): removeFile(clippedSandbox.savedPath)
+    check isPathWithinDir(sbTmp, clippedSandbox.savedPath)
+    let pageSandbox = reg.invokeTool("read", %*{"path": clippedSandbox.savedPath, "offset": 450, "limit": 5}, ctx)
+    check not pageSandbox.isError
+    check "mcp-line-450:" in collectText(pageSandbox.content)
+
+    # 2. Default saveFullOutputTemp (/tmp/niya-output-<uid>) is also whitelisted read-only in checkFileRead
+    let defaultSpill = saveFullOutputTemp("mcp-host", bigLines.join("\n"))
+    require defaultSpill.len > 0
+    defer:
+      if fileExists(defaultSpill): removeFile(defaultSpill)
+    check policy.checkFileRead(defaultSpill).len == 0
+    let pageHost = reg.invokeTool("read", %*{"path": defaultSpill, "offset": 10, "limit": 3}, ctx)
+    check not pageHost.isError
+    check "mcp-line-10:" in collectText(pageHost.content)
+    let grepHost = reg.invokeTool("grep", %*{"pattern": "mcp-line-888:", "path": defaultSpill, "literal": true}, ctx)
+    check not grepHost.isError
+    check "mcp-line-888:" in collectText(grepHost.content)
+
+  test "FileStateCache enforces read-before-edit/overwrite, detects external edits, and allows new writes & chained edits":
+    let ws = getTempDir() / ("niya_fscache_" & $nowUnixMs())
+    createDir(ws)
+    defer: removeDir(ws)
+    writeFile(ws / "existing.nim", "let a = 1\nlet b = 2\n")
+
+    let reg = newToolRegistry(DefaultBuiltInTools)
+    let sec = newSecurityPolicy(ws, ws / ".agent", smAuto)
+    let cache = newFileStateCache()
+    let ctx = ToolContext(cwd: ws, settings: defaultSettings(), security: sec,
+      fileStateCache: cache, abort: newAbortFlag())
+
+    # 1. Creating a brand-new file via write works immediately without prior read, and populates FileStateCache.
+    let createNew = reg.invokeTool("write", %*{"path": "fresh.nim", "content": "echo 1\n"}, ctx)
+    check not createNew.isError
+    check cache.lookup(ws / "fresh.nim").isSome
+    check not cache.lookup(ws / "fresh.nim").get.isPartial
+
+    # Immediately editing the newly written file succeeds without needing a redundant read!
+    let editFresh = reg.invokeTool("edit", %*{
+      "path": "fresh.nim",
+      "edits": [{"oldText": "echo 1", "newText": "echo 2"}]
+    }, ctx)
+    check not editFresh.isError
+    check "Diff summary (+1 -1 lines):" in collectText(editFresh.content)
+
+    # 2. Editing or overwriting an unread existing file is blocked.
+    let blindEdit = reg.invokeTool("edit", %*{
+      "path": "existing.nim",
+      "edits": [{"oldText": "let a = 1", "newText": "let a = 10"}]
+    }, ctx)
+    check blindEdit.isError
+    check "must be read before editing" in collectText(blindEdit.content)
+
+    let blindOverwrite = reg.invokeTool("write", %*{
+      "path": "existing.nim",
+      "content": "overwritten\n"
+    }, ctx)
+    check blindOverwrite.isError
+    check "must be read before overwriting" in collectText(blindOverwrite.content)
+    check readFile(ws / "existing.nim") == "let a = 1\nlet b = 2\n"
+
+    # 3. Reading unlocks edit, and chained edits keep FileStateCache up to date.
+    let read1 = reg.invokeTool("read", %*{"path": "existing.nim", "offset": 1, "limit": 1}, ctx)
+    check not read1.isError
+    check cache.lookup(ws / "existing.nim").get.isPartial
+    let edit1 = reg.invokeTool("edit", %*{
+      "path": "existing.nim",
+      "edits": [{"oldText": "let a = 1", "newText": "let a = 10"}]
+    }, ctx)
+    check not edit1.isError
+    let edit2 = reg.invokeTool("edit", %*{
+      "path": "existing.nim",
+      "edits": [{"oldText": "let b = 2", "newText": "let b = 20"}]
+    }, ctx)
+    check not edit2.isError
+    check readFile(ws / "existing.nim") == "let a = 10\nlet b = 20\n"
+
+    # 4. External modification on disk blocks blind edit/overwrite until re-read.
+    writeFile(ws / "existing.nim", "let a = 999\nlet b = 20\n")
+    let staleEdit = reg.invokeTool("edit", %*{
+      "path": "existing.nim",
+      "edits": [{"oldText": "let b = 20", "newText": "let b = 30"}]
+    }, ctx)
+    check staleEdit.isError
+    check "modified externally" in collectText(staleEdit.content)
+    check readFile(ws / "existing.nim") == "let a = 999\nlet b = 20\n"
+
+    discard reg.invokeTool("read", %*{"path": "existing.nim"}, ctx)
+    check not cache.lookup(ws / "existing.nim").get.isPartial
+    let recoveredEdit = reg.invokeTool("edit", %*{
+      "path": "existing.nim",
+      "edits": [{"oldText": "let b = 20", "newText": "let b = 30"}]
+    }, ctx)
+    check not recoveredEdit.isError
+    check readFile(ws / "existing.nim") == "let a = 999\nlet b = 30\n"
+
+  test "ToolRegistry preserves deterministic tool prefix order and appends tool_search activations at the tail":
+    var reg = newToolRegistry(["ls", "read", "grep", "tool_search"], includePowerShell = false)
+    # Register a deferred MCP tool BEFORE an active extra tool in reg.tools table order
+    reg.tools["mcp__alpha__deferred_op"] = AgentTool(
+      name: "mcp__alpha__deferred_op",
+      description: "Deferred alpha operation",
+      exposure: teDeferred,
+      namespace: "mcp__alpha",
+      parameters: %*{"type": "object", "properties": {}},
+      execute: proc(args: JsonNode, ctx: ToolContext): ToolOutput = ToolOutput(content: @[textBlock("ok")])
+    )
+    reg.discoverableNames.incl("mcp__alpha__deferred_op")
+    reg.tools["mcp__beta__direct_op"] = AgentTool(
+      name: "mcp__beta__direct_op",
+      description: "Direct beta operation",
+      exposure: teDirect,
+      namespace: "mcp__beta",
+      parameters: %*{"type": "object", "properties": {}},
+      execute: proc(args: JsonNode, ctx: ToolContext): ToolOutput = ToolOutput(content: @[textBlock("ok")])
+    )
+    reg.activeNames.incl("mcp__beta__direct_op")
+    reg.syncInitialToolOrder()
+
+    let beforeSchemas = reg.declaredToolSchemas()
+    var beforeNames: seq[string] = @[]
+    for s in beforeSchemas: beforeNames.add(s.name)
+    # Built-ins appear in fixed BuiltInToolOrder (read, grep, ls, tool_search), followed by startup direct tool
+    check beforeNames == @["read", "grep", "ls", "tool_search", "mcp__beta__direct_op"]
+
+    let ctx = ToolContext(cwd: getTempDir(), settings: defaultSettings(), abort: newAbortFlag())
+    let searchOut = reg.invokeTool("tool_search", %*{"query": "alpha deferred"}, ctx)
+    check not searchOut.isError
+    check "<system-reminder>" in collectText(searchOut.content)
+    check "mcp__alpha__deferred_op" in collectText(searchOut.content)
+
+    let afterSchemas = reg.declaredToolSchemas()
+    var afterNames: seq[string] = @[]
+    for s in afterSchemas: afterNames.add(s.name)
+    # Prefix must remain 100% identical; newly activated MCP tool is appended at the tail!
+    check afterNames == @["read", "grep", "ls", "tool_search", "mcp__beta__direct_op", "mcp__alpha__deferred_op"]
+    check "mcp__alpha__deferred_op" notin reg.basePromptTools

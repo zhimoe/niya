@@ -108,6 +108,7 @@ type
   ToolOutput* = object
     content*: seq[ContentBlock]
     isError*: bool
+    selectorMissed*: bool
     diff*: string
     fullOutputPath*: string
     activatedTools*: seq[string]

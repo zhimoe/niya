@@ -61,12 +61,17 @@ class Provider(http.server.BaseHTTPRequestHandler):
                 return
             prompt = raw_prompt
             if prompt in {"permission", "permission-continue", "permission-deny"}:
+                path, content = {
+                    "permission": ("../outside-http.txt", "allowed\n"),
+                    "permission-continue": ("../outside-http.txt", "continued\n"),
+                    "permission-deny": ("../denied-http.txt", "denied\n"),
+                }[prompt]
                 if not results:
-                    path, content = {
-                        "permission": ("../outside-http.txt", "allowed\n"),
-                        "permission-continue": ("../outside-http.txt", "continued\n"),
-                        "permission-deny": ("../denied-http.txt", "denied\n"),
-                    }[prompt]
+                    call = {"index": 0, "id": "read_1", "type": "function",
+                            "function": {"name": "read",
+                                         "arguments": json.dumps({"path": path})}}
+                    self.send_delta({"tool_calls": [call]}, "tool_calls")
+                elif len(results) == 1:
                     call = {"index": 0, "id": "call_1", "type": "function",
                             "function": {"name": "write",
                                          "arguments": json.dumps({"path": path, "content": content})}}
@@ -75,13 +80,18 @@ class Provider(http.server.BaseHTTPRequestHandler):
                     self.send_stream("permission ok")
                 return
             if prompt == "edit-file":
-                if results:
-                    self.send_stream("edited")
-                else:
+                if not results:
+                    call = {"index": 0, "id": "read_s1", "type": "function",
+                            "function": {"name": "read",
+                                         "arguments": json.dumps({"path": "sample.txt"})}}
+                    self.send_delta({"tool_calls": [call]}, "tool_calls")
+                elif len(results) == 1:
                     args = {"path": "sample.txt", "oldText": "alpha", "newText": "beta"}
                     call = {"index": 0, "id": "edit1", "type": "function",
                             "function": {"name": "edit", "arguments": json.dumps(args)}}
                     self.send_delta({"tool_calls": [call]}, "tool_calls")
+                else:
+                    self.send_stream("edited")
                 return
             if prompt == "question":
                 if results:
@@ -195,11 +205,11 @@ def read_replay(port, token, session_id, last_event_id, timeout=5):
     return events
 
 
-def wait_for_event(events, kind, start=0, timeout=10):
+def wait_for_event(events, kind, start=0, timeout=10, predicate=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         for event in events[start:]:
-            if event.get("type") == kind:
+            if event.get("type") == kind and (predicate is None or predicate(event)):
                 return event
         time.sleep(0.05)
     raise AssertionError(f"Timed out waiting for {kind}: {events[-10:]}")
@@ -380,7 +390,8 @@ def main():
             (workspace / "sample.txt").write_text("alpha")
             start = len(events)
             api(base + "prompt", {"text": "edit-file"}, 202)
-            edit = wait_for_event(events, "tool_execution_end", start)
+            edit = wait_for_event(events, "tool_execution_end", start,
+                                  predicate=lambda e: e.get("toolName") == "edit")
             assert "beta" in edit["diff"], edit
             wait_for_event(events, "agent_end", start)
             assert "beta" in json.dumps(api(base + "diff?scope=session")["changes"])

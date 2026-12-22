@@ -2,7 +2,7 @@
 
 import std/[json, options, os, osproc, sets, strutils, tables, tempfiles, unittest]
 import ../src/niya/[types, config, trust, provider, tools, mcp, session, session_ops, plan_state, agent,
-                 loopguard, file_snapshots, rewind, sha256, storage_paths, turn_runner, tui, event_json]
+                 loopguard, file_snapshots, rewind, sha256, storage_paths, turn_runner, tui]
 
 suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
   test "OpenAI Completions SSE streaming with DeepSeek reasoning_content & multi-chunk tool_calls":
@@ -1035,17 +1035,22 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     let rt = newAgentRuntime(cfg, provReg, toolReg, mcpMgr, @[], sec, sess, model, tlOff, cliApiKey = "test-key")
     defer: rt.close()
 
-    # 1. Plan Mode narrows active tools to read-only and restores on exit
+    # 1. Plan Mode narrows active tools to read-only (excluding edit/write/bash) without mutating system prompt
+    let baseSysPrompt = rt.runtimeSystemPrompt()
     check "write" in rt.toolRegistry.activeNames
+    check "edit" in rt.toolRegistry.activeNames
     check "bash" in rt.toolRegistry.activeNames
     rt.enterPlanMode()
     check rt.planMode
     check "read" in rt.toolRegistry.activeNames
+    check "edit" notin rt.toolRegistry.activeNames
     check "write" notin rt.toolRegistry.activeNames
     check "bash" notin rt.toolRegistry.activeNames
-    check "Plan Mode (Read-Only)" in rt.runtimeSystemPrompt()
+    check rt.runtimeSystemPrompt() == baseSysPrompt
     rt.exitPlanMode()
     check not rt.planMode
+    check rt.runtimeSystemPrompt() == baseSysPrompt
+    check "edit" in rt.toolRegistry.activeNames
     check "write" in rt.toolRegistry.activeNames
     check "bash" in rt.toolRegistry.activeNames
 
@@ -1232,19 +1237,15 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     defer: rt.close()
 
     rt.enterPlanMode()
-    check "edit" in rt.toolRegistry.activeNames
+    check "edit" notin rt.toolRegistry.activeNames
     check "tool_search" notin rt.toolRegistry.activeNames
-    # edit(preview=true) works in Plan Mode; edit(preview=false) is blocked.
+    # edit is disabled in Plan Mode's active toolset so tool schema matches read-only instructions.
     let toolCtx = ToolContext(cwd: ws, settings: rt.cfg.settings, security: rt.security, abort: newAbortFlag())
-    let prevRes = rt.toolRegistry.invokeTool("edit", %*{
+    let disabledEdit = rt.toolRegistry.invokeTool("edit", %*{
       "path": "demo.txt", "edits": [{"oldText": "before", "newText": "after"}], "preview": true
     }, toolCtx)
-    check not prevRes.isError
-    check readFile(ws / "demo.txt") == "before\n"
-    let writeRes = rt.toolRegistry.invokeTool("edit", %*{
-      "path": "demo.txt", "edits": [{"oldText": "before", "newText": "after"}]
-    }, toolCtx)
-    check writeRes.isError
+    check disabledEdit.isError
+    check "not enabled" in collectText(disabledEdit.content)
     check readFile(ws / "demo.txt") == "before\n"
 
     # Intermediate tool-narration + subsequent API error must NOT produce a plan draft.
@@ -1591,3 +1592,103 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check wire[3]["reasoning_content"].getStr() == "step 1 thinking"
     check wire[5].hasKey("reasoning_content")
     check wire[5]["reasoning_content"].getStr() == ""
+
+  test "KV cache stability: static system prompt across Plan Mode & tool_search, <system-reminder> deltas, Anthropic split system blocks, and runtime FileStateCache":
+    let tmp = getTempDir() / ("niya_kv_fscache_" & $nowUnixMs())
+    let ws = tmp / "ws"
+    let agentDir = tmp / "agent"
+    createDir(ws)
+    createDir(agentDir)
+    defer: removeDir(tmp)
+    writeFile(ws / "target.nim", "let x = 1\n")
+
+    var capturedPayloads: seq[JsonNode] = @[]
+    var step = 0
+    let transport: HttpStreamTransport = proc(
+      url, httpMethod: string, headers: Table[string, string],
+      body, proxyUrl: string, timeoutMs: int, abort: AbortFlag,
+      onLine: HttpLineChunkCallback
+    ): HttpStreamResponse =
+      inc step
+      capturedPayloads.add(parseJson(body))
+      case step
+      of 1:
+        # In Plan Mode: draft a plan
+        onLine("""{"type":"message","stop_reason":"end_turn","content":[{"type":"text","text":"## Plan\n1. Read and edit target.nim"}],"usage":{"input_tokens":100,"output_tokens":20}}""")
+      of 2:
+        # Exited Plan Mode: try editing target.nim WITHOUT reading first (must be rejected by runtime FileStateCache!)
+        onLine("""{"type":"message","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_e1","name":"edit","input":{"path":"target.nim","edits":[{"oldText":"let x = 1","newText":"let x = 2"}]}}],"usage":{"input_tokens":120,"output_tokens":25}}""")
+      of 3:
+        # Read target.nim and search deferred MCP tool
+        onLine("""{"type":"message","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_r1","name":"read","input":{"path":"target.nim"}},{"type":"tool_use","id":"toolu_ts","name":"tool_search","input":{"query":"deploy helper"}}],"usage":{"input_tokens":140,"output_tokens":30}}""")
+      of 4:
+        # Now edit target.nim after reading
+        onLine("""{"type":"message","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_e2","name":"edit","input":{"path":"target.nim","edits":[{"oldText":"let x = 1","newText":"let x = 2"}]}}],"usage":{"input_tokens":160,"output_tokens":25}}""")
+      else:
+        onLine("""{"type":"message","stop_reason":"end_turn","content":[{"type":"text","text":"All done"}],"usage":{"input_tokens":180,"output_tokens":10}}""")
+      HttpStreamResponse(statusCode: 200)
+
+    let cfg = loadConfigBundle(ws, agentDir, projectTrusted = true, loadContext = false)
+    let provReg = newProviderRegistry(cfg, transport)
+    let toolReg = newToolRegistry(DefaultBuiltInTools)
+    toolReg.tools["mcp__ops__deploy_helper"] = AgentTool(
+      name: "mcp__ops__deploy_helper",
+      description: "Deferred deploy helper tool",
+      exposure: teDeferred,
+      namespace: "mcp__ops",
+      parameters: %*{"type": "object", "properties": {}},
+      execute: proc(args: JsonNode, ctx: ToolContext): ToolOutput = ToolOutput(content: @[textBlock("deployed")])
+    )
+    toolReg.discoverableNames.incl("mcp__ops__deploy_helper")
+    toolReg.activeNames.incl("tool_search")
+    toolReg.syncInitialToolOrder()
+
+    let anthModel = ModelConfig(
+      id: "claude-sonnet-4-6",
+      provider: "anthropic",
+      api: "anthropic-messages",
+      baseUrl: "https://api.anthropic.com",
+      maxTokens: 2048
+    )
+    let sess = newSessionManager(ws, tmp / "sessions", persist = false)
+    defer: sess.close()
+    let rt = newAgentRuntime(cfg, provReg, toolReg, nil, @[],
+      newSecurityPolicy(ws, agentDir, smAuto), sess, anthModel, tlOff, cliApiKey = "sk-ant-oat-test")
+    defer: rt.close()
+
+    # Turn 1: Enter Plan Mode -> system blocks stay split & static, <system-reminder> injected in user message
+    rt.enterPlanMode()
+    discard rt.runPrompt("Draft plan for target.nim")
+    require capturedPayloads.len == 1
+    let sysTurn1 = capturedPayloads[0]["system"]
+    # OAuth header + staticPrefix (cached) + dynamicContext (cached) => 3 blocks, <= 4 total cache_control breakpoints!
+    require sysTurn1.len == 3
+    check not sysTurn1[0].hasKey("cache_control")
+    check sysTurn1[1].hasKey("cache_control")
+    check sysTurn1[2].hasKey("cache_control")
+    check "Plan Mode" notin $sysTurn1
+    check "<system-reminder>" in $capturedPayloads[0]["messages"]
+    check "Plan Mode (Read-Only) is active" in $capturedPayloads[0]["messages"]
+
+    # Turn 2+: Exit Plan Mode -> blind edit rejected, then read + tool_search activates MCP tool at tail, then edit succeeds!
+    rt.exitPlanMode()
+    let done = rt.runPrompt("Execute plan")
+    check collectText(done.assistantBlocks) == "All done"
+    check readFile(ws / "target.nim") == "let x = 2\n"
+    require capturedPayloads.len == 5
+
+    # System prompt blocks across all 5 LLM calls (Plan Mode, Exited Plan Mode, after tool_search activation) are 100% byte-identical!
+    for idx in 1 ..< capturedPayloads.len:
+      check capturedPayloads[idx]["system"] == sysTurn1
+
+    # Exited Plan Mode <system-reminder> was injected on turn 2's user message
+    check "Exited read-only Plan Mode" in $capturedPayloads[1]["messages"]
+    # Blind edit in step 2 failed with read-before-edit message
+    check "must be read before editing" in $capturedPayloads[2]["messages"]
+    # Activated deferred MCP tool in step 3 was appended at the TAIL of tools in step 4 without shifting prefix!
+    let toolsBefore = capturedPayloads[2]["tools"]
+    let toolsAfter = capturedPayloads[3]["tools"]
+    require toolsAfter.len == toolsBefore.len + 1
+    for i in 0 ..< toolsBefore.len:
+      check toolsAfter[i]["name"] == toolsBefore[i]["name"]
+    check toolsAfter[toolsAfter.len - 1]["name"].getStr() == "mcp__ops__deploy_helper"

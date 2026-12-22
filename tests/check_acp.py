@@ -62,6 +62,11 @@ class Provider(http.server.BaseHTTPRequestHandler):
             return
         if prompt in {"permission", "permission-continue"}:
             if not results:
+                call = {"index": 0, "id": "read_1", "type": "function",
+                        "function": {"name": "read",
+                                     "arguments": json.dumps({"path": "../outside.txt"})}}
+                self.send_stream({"tool_calls": [call]}, "tool_calls")
+            elif len(results) == 1:
                 content = "allowed\n" if prompt == "permission" else "continued\n"
                 call = {"index": 0, "id": "call_1", "type": "function",
                         "function": {"name": "write",

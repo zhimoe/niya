@@ -1,10 +1,9 @@
 # Built-in coding agent tools (read, write, edit, bash, powershell, grep, find, ls, ask_question, tool_search).
 
-import std/[algorithm, base64, httpclient, json, options, os, sets, strtabs, strutils, tables, tempfiles, times, uri]
+import std/[algorithm, atomics, base64, httpclient, json, locks, options, os, sets, strtabs, strutils, tables, tempfiles, times, uri]
 when not defined(windows):
   import std/monotimes
-  from std/posix import getuid
-import ./[types, config, trust, provider, utf8, redaction, taint, process_io, shell_tasks, browser]
+import ./[types, config, trust, provider, utf8, redaction, taint, process_io, shell_tasks, browser, sha256]
 export process_io
 
 const
@@ -15,12 +14,32 @@ const
   DefaultSpillHeadBytes* = 12 * 1024
   DefaultSpillTailBytes* = 4 * 1024
   GrepMaxLineChars* = 500
+  MaxSafeHttpRedirects* = 5
+  BuiltInToolOrder* = [
+    "read", "bash", "powershell", "edit", "write",
+    "grep", "find", "ls", "web_fetch", "web_search",
+    "ask_question", "tool_search"
+  ]
 
 type
+  FileStateEntry* = object
+    mtime*: Time
+    size*: BiggestInt
+    contentHash*: string
+    isPartial*: bool
+
+  FileStateCacheObj = object
+    lock: Lock
+    lockInit: bool
+    entries: Table[string, FileStateEntry]
+
+  FileStateCache* = ref FileStateCacheObj
+
   ToolContext* = ref object
     cwd*: string
     settings*: NiyaSettings
     security*: SecurityPolicy
+    fileStateCache*: FileStateCache
     askQuestion*: AskQuestionCallback
     abort*: AbortFlag
     sessionId*: string
@@ -49,6 +68,8 @@ type
     tools*: OrderedTable[string, AgentTool]
     activeNames*: HashSet[string]
     discoverableNames*: HashSet[string]
+    toolOrder*: seq[string]
+    basePromptTools*: seq[string]
 
   EditBlock = object
     oldText: string
@@ -413,13 +434,108 @@ proc discardShellSpill*(cap: ShellSpillCapture) =
     except OSError:
       discard
 
-proc saveFullOutputTemp*(prefix, content: string, redact = true): string =
+proc `=destroy`(x: FileStateCacheObj) =
+  if x.lockInit:
+    deinitLock(x.lock)
+
+proc `=copy`(dest: var FileStateCacheObj, src: FileStateCacheObj) {.error.}
+
+proc newFileStateCache*(): FileStateCache =
+  result = FileStateCache(entries: initTable[string, FileStateEntry]())
+  initLock(result.lock)
+  result.lockInit = true
+
+proc canonicalCacheKey(rawPath: string): string =
+  try:
+    safeCanonicalPath(rawPath)
+  except CatchableError:
+    normalizedPath(rawPath)
+
+proc clear*(cache: FileStateCache) =
+  if cache.isNil:
+    return
+  withLock cache.lock:
+    cache.entries.clear()
+
+proc lookup*(cache: FileStateCache, rawPath: string): Option[FileStateEntry] =
+  if cache.isNil:
+    return none(FileStateEntry)
+  let key = canonicalCacheKey(rawPath)
+  withLock cache.lock:
+    if cache.entries.hasKey(key):
+      return some(cache.entries[key])
+  none(FileStateEntry)
+
+proc currentFileMtime(path: string): Time =
+  try:
+    getLastModificationTime(path)
+  except CatchableError:
+    fromUnix(0)
+
+proc recordRead*(cache: FileStateCache, rawPath, content: string, isPartial: bool) =
+  if cache.isNil:
+    return
+  let key = canonicalCacheKey(rawPath)
+  let digest = sha256Hex(content)
+  let mtime = currentFileMtime(key)
+  withLock cache.lock:
+    var effectivePartial = isPartial
+    if isPartial and cache.entries.hasKey(key):
+      let prev = cache.entries[key]
+      if not prev.isPartial and prev.contentHash == digest:
+        effectivePartial = false
+    cache.entries[key] = FileStateEntry(
+      mtime: mtime,
+      size: BiggestInt(content.len),
+      contentHash: digest,
+      isPartial: effectivePartial
+    )
+
+proc recordWrite*(cache: FileStateCache, rawPath, content: string, preservePartial = false) =
+  if cache.isNil:
+    return
+  let key = canonicalCacheKey(rawPath)
+  let digest = sha256Hex(content)
+  let mtime = currentFileMtime(key)
+  withLock cache.lock:
+    var partial = false
+    if preservePartial and cache.entries.hasKey(key):
+      partial = cache.entries[key].isPartial
+    cache.entries[key] = FileStateEntry(
+      mtime: mtime,
+      size: BiggestInt(content.len),
+      contentHash: digest,
+      isPartial: partial
+    )
+
+proc validateBeforeMutate*(cache: FileStateCache, fullPath, displayPath,
+                           currentContent: string, isEdit: bool): string =
+  if cache.isNil:
+    return ""
+  let key = canonicalCacheKey(fullPath)
+  var found = none(FileStateEntry)
+  withLock cache.lock:
+    if cache.entries.hasKey(key):
+      found = some(cache.entries[key])
+  if found.isNone:
+    if isEdit:
+      return "File must be read before editing: " & displayPath &
+        ". Call read on the file first so edits match its current contents."
+    return "Existing file must be read before overwriting with write: " & displayPath &
+      ". Call read on the file first (or use edit for targeted changes)."
+  let currentHash = sha256Hex(currentContent)
+  if currentHash != found.get.contentHash:
+    return "File was modified externally on disk since it was last read: " & displayPath &
+      ". Call read on the updated file first before modifying it."
+  ""
+
+proc saveFullOutputTemp*(prefix, content: string, redact = true, tempDir = ""): string =
   ## Save large command/MCP output to a private temporary file and return its path.
   try:
-    let dir = when defined(posix):
-      getTempDir() / ("niya-output-" & $getuid())
+    let dir = if tempDir.len > 0 and dirExists(tempDir):
+      tempDir / "niya-output"
     else:
-      getTempDir() / "niya-output"
+      niyaOutputTempDir()
     createDir(dir)
     when defined(posix):
       try: setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec})
@@ -511,6 +627,8 @@ proc execReadTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   if mime.len > 0:
     try:
       let rawBytes = readFile(fullPath)
+      if not ctx.fileStateCache.isNil:
+        ctx.fileStateCache.recordRead(fullPath, rawBytes, isPartial = false)
       let encoded = base64.encode(rawBytes)
       return ToolOutput(
         content: @[
@@ -540,11 +658,16 @@ proc execReadTool(args: JsonNode, ctx: ToolContext): ToolOutput =
         let structStr = $describeJsonStructure(parsedRoot)
         var msg = "JSON selector '" & selector & "' did not match. Structure: " & structStr
         if clean.len <= 1024:
+          if not ctx.fileStateCache.isNil:
+            ctx.fileStateCache.recordRead(fullPath, rawContent, isPartial = false)
           msg.add(". Content: " & $parsedRoot)
         return errorOutput(msg)
       let encoded = $selected.get()
       if encoded.len > DefaultMaxBytes:
-        return errorOutput("JSON result too large. Select a narrower field or slice.")
+        return errorOutput("JSON result too large (" & $encoded.len & " bytes). Structure: " &
+          $describeJsonStructure(selected.get()) & ". Select a narrower field or slice.")
+      if not ctx.fileStateCache.isNil:
+        ctx.fileStateCache.recordRead(fullPath, rawContent, isPartial = true)
       return okTextOutput(encoded)
     except ValueError:
       return errorOutput("Invalid JSON in " & rawPath)
@@ -565,15 +688,23 @@ proc execReadTool(args: JsonNode, ctx: ToolContext): ToolOutput =
 
   let sliceText = allLines[startIdx ..< endIdx].join("\n")
   let jsonFile = rawPath.toLowerAscii().endsWith(".json")
-  let trunc = truncateHead(sliceText, maxBytes = if jsonFile: 8192 else: DefaultMaxBytes)
-  if jsonFile and trunc.truncated:
-    return okTextOutput(trunc.content & "\n[JSON preview truncated. Use select for fields or slices, e.g. [4].title or data[0:5].]")
+  let trunc = truncateHead(sliceText)
   var outText = trunc.content
   let lastShownLine = startIdx + trunc.shownLines
+  let isPartial = (offset1 > 1) or trunc.truncated or (lastShownLine < totalFileLines)
+  if not ctx.fileStateCache.isNil:
+    ctx.fileStateCache.recordRead(fullPath, rawContent, isPartial = isPartial)
   if trunc.truncated or lastShownLine < totalFileLines:
     let nextOffset = lastShownLine + 1
     outText.add("\n\n[Showing lines " & $offset1 & "-" & $lastShownLine & " of " & $totalFileLines &
                 ". Use offset=" & $nextOffset & " to read more.]")
+    if jsonFile and clean.len <= 10 * 1024 * 1024:
+      try:
+        let parsedRoot = parseJson(clean)
+        outText.add("\n[JSON structure: " & $describeJsonStructure(parsedRoot) &
+                    ". Use select (e.g. key, data[0:5].[a,b]) for targeted extraction.]")
+      except CatchableError:
+        discard
   okTextOutput(outText)
 
 # 2. `write` tool
@@ -604,13 +735,26 @@ proc execWriteTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   var before: Option[string] = none(string)
   var skipped = ""
   if fileExists(fullPath):
+    var diskBytes = ""
+    var diskReadOk = false
     try:
       if getFileSize(fullPath) > MaxFileSnapshotBytes:
         skipped = "file exceeds the snapshot size limit"
+        if not ctx.fileStateCache.isNil:
+          diskBytes = readFile(fullPath)
+          diskReadOk = true
       else:
-        before = some(readFile(fullPath))
+        diskBytes = readFile(fullPath)
+        diskReadOk = true
+        before = some(diskBytes)
     except CatchableError:
       skipped = "could not read the previous file contents"
+    if not ctx.fileStateCache.isNil:
+      if not diskReadOk:
+        return errorOutput("Could not read existing file to verify state before overwrite: " & rawPath)
+      let stateErr = ctx.fileStateCache.validateBeforeMutate(fullPath, rawPath, diskBytes, isEdit = false)
+      if stateErr.len > 0:
+        return errorOutput(stateErr)
   if skipped.len == 0 and content.len > MaxFileSnapshotBytes:
     skipped = "new contents exceed the snapshot size limit"
 
@@ -626,6 +770,8 @@ proc execWriteTool(args: JsonNode, ctx: ToolContext): ToolOutput =
     if dir.len > 0 and not dirExists(dir):
       createDir(dir)
     ctx.security.commitFileMutation(permit, content, expectedContent = before)
+    if not ctx.fileStateCache.isNil:
+      ctx.fileStateCache.recordWrite(fullPath, content, preservePartial = false)
     var outp = okTextOutput("Successfully wrote " & $content.len & " bytes to " & rawPath)
     outp.mutations = @[FileMutation(
       path: fullPath,
@@ -880,6 +1026,12 @@ proc prepareEditFilePlan(req: EditFileRequest, ctx: ToolContext, previewOnly: bo
   except CatchableError as e:
     return (result.plan, "Failed to read " & req.displayPath & ": " & e.msg)
 
+  if not previewOnly and not ctx.fileStateCache.isNil:
+    let stateErr = ctx.fileStateCache.validateBeforeMutate(
+      result.plan.fullPath, req.displayPath, result.plan.rawFile, isEdit = true)
+    if stateErr.len > 0:
+      return (result.plan, stateErr)
+
   let rawFile = result.plan.rawFile
   let hasBom = rawFile.startsWith("\xEF\xBB\xBF")
   let withoutBom = if hasBom: rawFile[3 .. ^1] else: rawFile
@@ -930,6 +1082,107 @@ proc prepareEditFilePlan(req: EditFileRequest, ctx: ToolContext, previewOnly: bo
   result.plan.diffText = buildSimpleUnifiedDiff(req.displayPath, normContent,
     updated.replace("\r\n", "\n"))
   (result.plan, "")
+
+proc formatEditDiffSummary(diffText: string): string =
+  if diffText.len == 0:
+    return ""
+  var added = 0
+  var removed = 0
+  let lines = diffText.split('\n')
+  for line in lines:
+    if line.startsWith("+") and not line.startsWith("+++"):
+      inc added
+    elif line.startsWith("-") and not line.startsWith("---"):
+      inc removed
+  const maxLines = 24
+  const maxChars = 1200
+  var shownLines: seq[string] = @[]
+  var used = 0
+  var clipped = false
+  for line in lines:
+    if shownLines.len >= maxLines or used + line.len > maxChars:
+      clipped = true
+      break
+    shownLines.add(line)
+    used += line.len + 1
+  result = "\nDiff summary (+" & $added & " -" & $removed & " lines):\n" & shownLines.join("\n")
+  if clipped:
+    result.add("\n... [diff preview truncated]")
+
+proc commitAndSummarizeEditPlans(plans: seq[EditFilePlan], changedCount: int,
+                                 combinedDiff: string, ctx: ToolContext): ToolOutput =
+  var committed: seq[int] = @[]
+  for i in 0 ..< plans.len:
+    if not plans[i].changed:
+      continue
+    try:
+      ctx.security.commitFileMutation(plans[i].permit, plans[i].finalText,
+        expectedContent = some(plans[i].rawFile))
+      committed.add(i)
+    except CatchableError as e:
+      var rollbackFailures: seq[string] = @[]
+      var dirtyMutations: seq[FileMutation] = @[]
+      for j in committed:
+        try:
+          ctx.security.commitFileMutation(plans[j].permit, plans[j].rawFile,
+            expectedContent = some(plans[j].finalText))
+        except CatchableError as rollbackError:
+          if not ctx.fileStateCache.isNil:
+            ctx.fileStateCache.recordWrite(plans[j].fullPath, plans[j].finalText, preservePartial = true)
+          rollbackFailures.add(plans[j].displayPath & ": " & rollbackError.msg)
+          let skipped = if plans[j].rawFile.len > MaxFileSnapshotBytes or
+              plans[j].finalText.len > MaxFileSnapshotBytes:
+              "file exceeds the snapshot size limit"
+            else:
+              ""
+          dirtyMutations.add(FileMutation(
+            path: plans[j].fullPath,
+            displayPath: plans[j].displayPath,
+            before: (if skipped.len == 0: some(plans[j].rawFile) else: none(string)),
+            after: (if skipped.len == 0: some(plans[j].finalText) else: none(string)),
+            skippedReason: skipped
+          ))
+      let rolledBack = committed.len - rollbackFailures.len
+      var message = "Failed to write " & plans[i].displayPath & ": " & e.msg
+      if rolledBack > 0:
+        message.add("\nRolled back " & $rolledBack &
+          " file(s) written earlier in this call.")
+      if rollbackFailures.len > 0:
+        message.add("\nRollback failed for " & rollbackFailures.join("; ") &
+          ". Inspect these files before retrying.")
+      return ToolOutput(content: @[textBlock(message)], isError: true, mutations: dirtyMutations)
+
+  var mutations: seq[FileMutation] = @[]
+  var totalBlocks = 0
+  for plan in plans:
+    if not plan.changed:
+      continue
+    if not ctx.fileStateCache.isNil:
+      ctx.fileStateCache.recordWrite(plan.fullPath, plan.finalText, preservePartial = true)
+    inc totalBlocks, plan.editCount
+    let skipped = if plan.rawFile.len > MaxFileSnapshotBytes or
+        plan.finalText.len > MaxFileSnapshotBytes:
+        "file exceeds the snapshot size limit"
+      else:
+        ""
+    mutations.add(FileMutation(
+      path: plan.fullPath,
+      displayPath: plan.displayPath,
+      before: (if skipped.len == 0: some(plan.rawFile) else: none(string)),
+      after: (if skipped.len == 0: some(plan.finalText) else: none(string)),
+      skippedReason: skipped
+    ))
+
+  var message = if plans.len == 1:
+      "Successfully replaced " & $plans[0].editCount & " block(s) in " &
+        plans[0].displayPath & "."
+    else:
+      "Successfully applied " & $totalBlocks & " block(s) across " &
+        $changedCount & " file(s)."
+  message.add(formatEditDiffSummary(combinedDiff))
+  var outp = okTextOutput(message, diff = combinedDiff)
+  outp.mutations = mutations
+  outp
 
 proc execEditTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   let (requests, argError) = normalizeEditRequests(args)
@@ -1003,73 +1256,7 @@ proc execEditTool(args: JsonNode, ctx: ToolContext): ToolOutput =
       return errorOutput(denial)
     plans[i].permit = permit
 
-  var committed: seq[int] = @[]
-  for i in 0 ..< plans.len:
-    if not plans[i].changed:
-      continue
-    try:
-      ctx.security.commitFileMutation(plans[i].permit, plans[i].finalText,
-        expectedContent = some(plans[i].rawFile))
-      committed.add(i)
-    except CatchableError as e:
-      var rollbackFailures: seq[string] = @[]
-      var dirtyMutations: seq[FileMutation] = @[]
-      for j in committed:
-        try:
-          ctx.security.commitFileMutation(plans[j].permit, plans[j].rawFile,
-            expectedContent = some(plans[j].finalText))
-        except CatchableError as rollbackError:
-          rollbackFailures.add(plans[j].displayPath & ": " & rollbackError.msg)
-          let skipped = if plans[j].rawFile.len > MaxFileSnapshotBytes or
-              plans[j].finalText.len > MaxFileSnapshotBytes:
-              "file exceeds the snapshot size limit"
-            else:
-              ""
-          dirtyMutations.add(FileMutation(
-            path: plans[j].fullPath,
-            displayPath: plans[j].displayPath,
-            before: (if skipped.len == 0: some(plans[j].rawFile) else: none(string)),
-            after: (if skipped.len == 0: some(plans[j].finalText) else: none(string)),
-            skippedReason: skipped
-          ))
-      let rolledBack = committed.len - rollbackFailures.len
-      var message = "Failed to write " & plans[i].displayPath & ": " & e.msg
-      if rolledBack > 0:
-        message.add("\nRolled back " & $rolledBack &
-          " file(s) written earlier in this call.")
-      if rollbackFailures.len > 0:
-        message.add("\nRollback failed for " & rollbackFailures.join("; ") &
-          ". Inspect these files before retrying.")
-      return ToolOutput(content: @[textBlock(message)], isError: true, mutations: dirtyMutations)
-
-  var mutations: seq[FileMutation] = @[]
-  var totalBlocks = 0
-  for plan in plans:
-    if not plan.changed:
-      continue
-    inc totalBlocks, plan.editCount
-    let skipped = if plan.rawFile.len > MaxFileSnapshotBytes or
-        plan.finalText.len > MaxFileSnapshotBytes:
-        "file exceeds the snapshot size limit"
-      else:
-        ""
-    mutations.add(FileMutation(
-      path: plan.fullPath,
-      displayPath: plan.displayPath,
-      before: (if skipped.len == 0: some(plan.rawFile) else: none(string)),
-      after: (if skipped.len == 0: some(plan.finalText) else: none(string)),
-      skippedReason: skipped
-    ))
-
-  let message = if plans.len == 1:
-      "Successfully replaced " & $plans[0].editCount & " block(s) in " &
-        plans[0].displayPath & "."
-    else:
-      "Successfully applied " & $totalBlocks & " block(s) across " &
-        $changedCount & " file(s)."
-  var outp = okTextOutput(message, diff = combinedDiff)
-  outp.mutations = mutations
-  outp
+  commitAndSummarizeEditPlans(plans, changedCount, combinedDiff, ctx)
 
 # 4. `bash` & `powershell` tools (cross-platform POSIX + native Windows Git Bash & PowerShell)
 
@@ -1145,7 +1332,7 @@ proc shellTaskResponse(task: ShellTaskInfo): JsonNode =
 
 proc manageShellTask(manager: ShellTaskManager, action: string, args: JsonNode): ToolOutput =
   if manager.isNil:
-    return errorOutput("Background shell tasks are available in interactive sessions.")
+    return errorOutput("Background shell tasks are unavailable in this run.")
   if action == "list":
     var tasks = newJArray()
     for task in manager.list():
@@ -1185,7 +1372,7 @@ proc execShellCommon(shellKind: string, exe: string, baseArgs: seq[string], args
   let usePty = args{"pty"}.getBool()
   let stdinInput = args{"input"}.getStr("")
   if background and ctx.shellTasks.isNil:
-    return errorOutput("Background shell tasks are available in interactive sessions.")
+    return errorOutput("Background shell tasks are unavailable in this run.")
   if background and usePty:
     return errorOutput("Cannot combine background=true with pty=true.")
   let rawCmd = args{"command"}.getStr("").strip()
@@ -1715,6 +1902,13 @@ proc scoreToolMatch(queryTerms: seq[string], tool: AgentTool): float =
     if term in descLow:
       result += 2.5
 
+proc activateDeferredTool*(reg: ToolRegistry, name: string) =
+  ## Activate a discovered/lazy tool and append it to the tail of `toolOrder`
+  ## so existing active tool schema indices never shift.
+  reg.activeNames.incl(name)
+  if name notin reg.toolOrder:
+    reg.toolOrder.add(name)
+
 proc makeToolSearchTool*(reg: ToolRegistry): AgentTool =
   AgentTool(
     name: "tool_search",
@@ -1780,9 +1974,11 @@ proc makeToolSearchTool*(reg: ToolRegistry): AgentTool =
       var lines: seq[string] = @["Loaded " & $count & " tool(s) for direct invocation:"]
       for i in 0 ..< count:
         let t = scored[i].tool
-        reg.activeNames.incl(t.name)
+        reg.activateDeferredTool(t.name)
         activated.add(t.name)
         lines.add("- " & t.name & ": " & t.description)
+      lines.add("\n<system-reminder>\nActivated deferred tool(s) for direct tool_call invocation in subsequent turns: " &
+        activated.join(", ") & ".\n</system-reminder>")
 
       ToolOutput(
         content: @[textBlock(lines.join("\n"))],
@@ -1794,10 +1990,24 @@ proc makeToolSearchTool*(reg: ToolRegistry): AgentTool =
 # ToolRegistry construction and loadout preparation
 
 proc isPrivateHost*(host: string): bool =
-  let h = host.strip(chars = {'[', ']'}).toLowerAscii()
+  var h = host.strip(chars = {'[', ']'}).toLowerAscii()
+  if h.startsWith("::ffff:"):
+    let mapped = h[7 .. ^1]
+    if '.' in mapped:
+      h = mapped
+    else:
+      let colon = mapped.find(':')
+      if colon > 0:
+        try:
+          let hi = parseHexInt(mapped[0 ..< colon])
+          let lo = parseHexInt(mapped[colon + 1 .. ^1])
+          if hi >= 0 and hi <= 0xFFFF and lo >= 0 and lo <= 0xFFFF:
+            h = $(hi shr 8) & "." & $(hi and 0xFF) & "." & $(lo shr 8) & "." & $(lo and 0xFF)
+        except ValueError:
+          return true
   if h.len == 0 or h == "localhost" or h.endsWith(".localhost") or h.endsWith(".local") or h.endsWith(".internal"):
     return true
-  if h == "::1" or h == "::" or h.startsWith("127.") or h == "0.0.0.0" or
+  if h == "::1" or h == "::" or h.startsWith("127.") or h == "0.0.0.0" or h.startsWith("0.") or
       h.startsWith("10.") or h.startsWith("192.168.") or h.startsWith("169.254.") or
       h.startsWith("fc") or h.startsWith("fd") or h.startsWith("fe80:"):
     return true
@@ -2063,14 +2273,98 @@ proc collectCandidateUrls*(args: JsonNode): seq[string] =
         seen.incl(u)
         result.add(u)
 
+type
+  RawHttpFetchResult* = object
+    status*: int
+    headers*: HttpHeaders
+    body*: string
+
+  RawHttpFetchProc* = proc(url: string, headers: HttpHeaders, timeoutMs: int): RawHttpFetchResult {.gcsafe.}
+
 proc newProxiedHttpClient(url: string, timeoutMs: int): HttpClient =
   let proxyUrl = resolveEffectiveProxy(url, "")
   let proxy = if proxyUrl.len > 0: newProxy(proxyUrl) else: nil
   newHttpClient(
     userAgent = "Mozilla/5.0 (compatible; niya-agent/1.0)",
+    maxRedirects = 0,
     timeout = timeoutMs,
     proxy = proxy
   )
+
+proc resolveRedirectTarget*(baseUrl, location: string): string =
+  let loc = location.strip()
+  if loc.len == 0:
+    return ""
+  if loc.startsWith("//"):
+    let baseScheme = parseUri(baseUrl).scheme
+    return (if baseScheme.len > 0: baseScheme else: "https") & ":" & loc
+  let locUri = parseUri(loc)
+  if locUri.scheme.len > 0:
+    return loc
+  $combine(parseUri(baseUrl), locUri)
+
+proc validatePublicHttpUrl*(rawUrl: string): string =
+  let parsed = parseUri(rawUrl)
+  if parsed.scheme.toLowerAscii() notin ["http", "https"]:
+    return "only http:// and https:// URLs are supported"
+  if parsed.hostname.len == 0:
+    return "URL has no host"
+  if isPrivateHost(parsed.hostname):
+    return "refusing to fetch private/loopback host: " & parsed.hostname
+  ""
+
+proc httpGetWithSafeRedirects*(
+  initialUrl: string,
+  reqHeaders: HttpHeaders,
+  timeoutMs: int,
+  toolKind: string,
+  security: SecurityPolicy = nil,
+  abort: AbortFlag = nil,
+  cancelFlag: ptr Atomic[bool] = nil,
+  transport: RawHttpFetchProc = nil,
+  maxHops = MaxSafeHttpRedirects
+): tuple[ok: bool, finalUrl: string, status: int, headers: HttpHeaders, body, errMsg: string] =
+  var curUrl = initialUrl
+  for hop in 0 .. maxHops:
+    if (not abort.isNil and abort.pollAbort()) or
+        (not cancelFlag.isNil and cancelFlag[].load(moAcquire)):
+      return (false, curUrl, 0, nil, "", "cancelled")
+    let urlErr = validatePublicHttpUrl(curUrl)
+    if urlErr.len > 0:
+      return (false, curUrl, 0, nil, "", urlErr)
+    if not security.isNil:
+      let netDeny = security.checkNetworkAccess(toolKind, curUrl)
+      if netDeny.len > 0:
+        return (false, curUrl, 0, nil, "", netDeny)
+    var fetched: RawHttpFetchResult
+    try:
+      if not transport.isNil:
+        fetched = transport(curUrl, reqHeaders, timeoutMs)
+      else:
+        let client = newProxiedHttpClient(curUrl, timeoutMs)
+        defer: client.close()
+        client.headers = reqHeaders
+        let resp = client.get(curUrl)
+        fetched = RawHttpFetchResult(
+          status: resp.code.int,
+          headers: resp.headers,
+          body: resp.body
+        )
+    except CatchableError as e:
+      return (false, curUrl, 0, nil, "", e.msg)
+
+    if fetched.status in [301, 302, 303, 307, 308]:
+      let loc = if fetched.headers.isNil: "" else: fetched.headers.getOrDefault("location").strip()
+      if loc.len == 0:
+        return (true, curUrl, fetched.status, fetched.headers, fetched.body, "")
+      if hop >= maxHops:
+        return (false, curUrl, fetched.status, fetched.headers, "",
+          "too many redirects (exceeded " & $maxHops & " hops)")
+      curUrl = resolveRedirectTarget(curUrl, loc)
+      continue
+
+    return (true, curUrl, fetched.status, fetched.headers, fetched.body, "")
+  (false, curUrl, 0, nil, "", "too many redirects")
 
 proc jsonKindLabel(node: JsonNode): string =
   if node.isNil: return "null"
@@ -2124,6 +2418,12 @@ proc describeJsonStructure*(node: JsonNode, maxKeys = 20): JsonNode =
     return obj
   %describeJsonValue(node)
 
+proc isGitHubReleasesApiUrl(rawUrl: string): bool =
+  let u = try: parseUri(rawUrl) except CatchableError: Uri()
+  let pathLow = u.path.toLowerAscii()
+  u.hostname.toLowerAscii() == "api.github.com" and
+    pathLow.startsWith("/repos/") and "/releases" in pathLow
+
 proc formatWebFetchResponse*(rawUrl: string, status: int, contentTypeIn, lastMod, rawBody,
                              responseTypeIn, selectExpr: string, maxChars: int,
                              fetchedAtIn = ""): tuple[ok: bool, output: ToolOutput, errMsg: string] =
@@ -2135,8 +2435,9 @@ proc formatWebFetchResponse*(rawUrl: string, status: int, contentTypeIn, lastMod
       "\n[hint] Source returned HTTP " & $status & " (unauthorized/forbidden). Try another legitimate public source instead of retrying unchanged."
     return (false, errorOutput(msg), "HTTP " & $status)
   if status == 404:
-    let msg = "HTTP 404 fetching " & rawUrl &
-      "\n[hint] Endpoint not found; a missing API path does not prove absence. Verify via an alternative official page, feed, or web_search before asserting non-existence."
+    var msg = "HTTP 404 fetching " & rawUrl
+    if isGitHubReleasesApiUrl(rawUrl):
+      msg.add("\n[hint] GitHub Releases endpoint returned 404; check /tags or releases.atom in case releases are published via Git tags.")
     return (false, errorOutput(msg), "HTTP 404")
   if status < 200 or status >= 300:
     let msg = "HTTP " & $status & " fetching " & rawUrl
@@ -2187,7 +2488,9 @@ proc formatWebFetchResponse*(rawUrl: string, status: int, contentTypeIn, lastMod
           }
           if lastMod.len > 0:
             envelope["last_modified"] = %lastMod
-          return (true, okTextOutput($envelope), "")
+          var missOut = okTextOutput($envelope)
+          missOut.selectorMissed = true
+          return (true, missOut, "")
         selected = selOpt.get()
       let encoded = $selected
       let truncated = encoded.len > maxChars
@@ -2201,8 +2504,9 @@ proc formatWebFetchResponse*(rawUrl: string, status: int, contentTypeIn, lastMod
         }
         if lastMod.len > 0:
           envelope["last_modified"] = %lastMod
-        if selected.kind == JArray and selected.len == 0:
-          envelope["hint"] = %"Endpoint returned an empty list []. Do not treat an empty API response alone as proof of absence; verify against an alternative official page, feed, or web_search before asserting non-existence."
+        if selectExpr.len == 0 and selected.kind == JArray and selected.len == 0 and
+            isGitHubReleasesApiUrl(rawUrl):
+          envelope["hint"] = %"No GitHub Releases entries returned; check /tags or releases.atom in case releases are published via Git tags."
         return (true, okTextOutput($envelope), "")
       let cut = encoded[0 ..< utf8BoundaryBefore(encoded, maxChars)]
       return (true, okTextOutput("URL: " & rawUrl & "\nStatus: " & $status & "\nFetched-At: " & fetchedAt &
@@ -2235,20 +2539,19 @@ proc formatWebFetchResponse*(rawUrl: string, status: int, contentTypeIn, lastMod
   header.add("\n\n" & shown)
   if truncated:
     header.add("\n[truncated; increase max_chars if more content is needed]")
-  (true, okTextOutput(header), "")
+  var outp = okTextOutput(header)
+  if selectExpr.len > 0 and fallbackNote.len > 0:
+    outp.selectorMissed = true
+  (true, outp, "")
 
-proc fetchSingleUrl(rawUrl, responseType, selectExpr: string, timeoutMs, maxChars: int): tuple[ok: bool, output: ToolOutput, errMsg: string] =
-  let parsed = parseUri(rawUrl)
-  if parsed.scheme.toLowerAscii() notin ["http", "https"]:
-    return (false, errorOutput("only http:// and https:// URLs are supported"), "unsupported scheme")
-  if parsed.hostname.len == 0:
-    return (false, errorOutput("URL has no host"), "URL has no host")
-  if isPrivateHost(parsed.hostname):
-    let msg = "refusing to fetch private/loopback host: " & parsed.hostname
-    return (false, errorOutput(msg), msg)
-
-  let client = newProxiedHttpClient(rawUrl, timeoutMs)
-  defer: client.close()
+proc fetchSingleUrl(
+  rawUrl, responseType, selectExpr: string,
+  timeoutMs, maxChars: int,
+  security: SecurityPolicy = nil,
+  abort: AbortFlag = nil,
+  cancelFlag: ptr Atomic[bool] = nil,
+  transport: RawHttpFetchProc = nil
+): tuple[ok: bool, output: ToolOutput, errMsg: string] =
   let acceptHeader =
     if responseType == "json":
       "application/json,text/plain;q=0.8,*/*;q=0.5"
@@ -2256,25 +2559,41 @@ proc fetchSingleUrl(rawUrl, responseType, selectExpr: string, timeoutMs, maxChar
       "application/json,text/html;q=0.8,application/xml;q=0.8,text/plain;q=0.8,*/*;q=0.5"
     else:
       "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5"
-  client.headers = newHttpHeaders({
+  let reqHeaders = newHttpHeaders({
     "Accept": acceptHeader,
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"
   })
-  try:
-    let resp = client.get(rawUrl)
-    formatWebFetchResponse(
-      rawUrl = rawUrl,
-      status = resp.code.int,
-      contentTypeIn = resp.headers.getOrDefault("content-type"),
-      lastMod = resp.headers.getOrDefault("last-modified"),
-      rawBody = resp.body,
-      responseTypeIn = responseType,
-      selectExpr = selectExpr,
-      maxChars = maxChars
-    )
-  except CatchableError as e:
-    let msg = "web_fetch failed for " & rawUrl & ": " & e.msg
-    (false, errorOutput(msg), e.msg)
+  let fetched = httpGetWithSafeRedirects(
+    initialUrl = rawUrl,
+    reqHeaders = reqHeaders,
+    timeoutMs = timeoutMs,
+    toolKind = "web_fetch",
+    security = security,
+    abort = abort,
+    cancelFlag = cancelFlag,
+    transport = transport
+  )
+  if not fetched.ok:
+    let msg =
+      if fetched.errMsg.startsWith("only http://") or fetched.errMsg == "URL has no host" or
+          fetched.errMsg.startsWith("refusing to fetch") or
+          fetched.errMsg.startsWith("Blocked by") or fetched.errMsg.startsWith("Network access"):
+        fetched.errMsg
+      else:
+        "web_fetch failed for " & rawUrl & ": " & fetched.errMsg
+    return (false, errorOutput(msg), fetched.errMsg)
+  let ct = if fetched.headers.isNil: "" else: fetched.headers.getOrDefault("content-type")
+  let lm = if fetched.headers.isNil: "" else: fetched.headers.getOrDefault("last-modified")
+  formatWebFetchResponse(
+    rawUrl = fetched.finalUrl,
+    status = fetched.status,
+    contentTypeIn = ct,
+    lastMod = lm,
+    rawBody = fetched.body,
+    responseTypeIn = responseType,
+    selectExpr = selectExpr,
+    maxChars = maxChars
+  )
 
 type
   FetchWorkerSlot = object
@@ -2288,21 +2607,38 @@ type
     selectExpr: string
     timeoutMs: int
     maxChars: int
+    winnerFound: ptr Atomic[bool]
+    transport: RawHttpFetchProc
     slot: ptr FetchWorkerSlot
 
 proc runFetchWorker(job: FetchWorkerJob) {.thread, gcsafe.} =
   {.cast(gcsafe).}:
+    if not job.winnerFound.isNil and job.winnerFound[].load(moAcquire):
+      job.slot[] = FetchWorkerSlot(ok: false, errMsg: "cancelled after earlier candidate matched")
+      return
     try:
-      let res = fetchSingleUrl(job.url, job.responseType, job.selectExpr, job.timeoutMs, job.maxChars)
+      let res = fetchSingleUrl(job.url, job.responseType, job.selectExpr,
+        job.timeoutMs, job.maxChars, cancelFlag = job.winnerFound, transport = job.transport)
+      if res.ok and not res.output.selectorMissed and not job.winnerFound.isNil:
+        job.winnerFound[].store(true, moRelease)
       job.slot[] = FetchWorkerSlot(ok: res.ok, output: res.output, errMsg: res.errMsg)
     except CatchableError as e:
       # Client/proxy setup can fail before any HTTP response is available.
       job.slot[] = FetchWorkerSlot(ok: false, errMsg: e.msg)
 
-proc execWebFetchTool*(args: JsonNode, ctx: ToolContext): ToolOutput =
+proc execWebFetchWithTransport*(args: JsonNode, ctx: ToolContext,
+                                transport: RawHttpFetchProc = nil): ToolOutput =
   let candidates = collectCandidateUrls(args)
   if candidates.len == 0:
     return errorOutput("url or urls is required")
+
+  let security = if ctx.isNil: nil else: ctx.security
+  let abort = if ctx.isNil: nil else: ctx.abort
+  if not security.isNil:
+    for u in candidates:
+      let netDeny = security.checkNetworkAccess("web_fetch", u)
+      if netDeny.len > 0:
+        return errorOutput(netDeny)
 
   let responseType = args{"response_type"}.getStr("auto").toLowerAscii().strip()
   let selectExpr = args{"select"}.getStr("").strip()
@@ -2310,12 +2646,15 @@ proc execWebFetchTool*(args: JsonNode, ctx: ToolContext): ToolOutput =
   let maxChars = clamp(args{"max_chars"}.getInt(20000), 500, 200000)
 
   if candidates.len == 1:
-    return fetchSingleUrl(candidates[0], responseType, selectExpr, timeoutMs, maxChars).output
+    return fetchSingleUrl(candidates[0], responseType, selectExpr, timeoutMs, maxChars,
+      security = security, abort = abort, transport = transport).output
 
   let raceTimeout = min(timeoutMs, 4000)
+  var winnerFound: Atomic[bool]
+  winnerFound.store(false, moRelaxed)
   var slots = newSeq[FetchWorkerSlot](candidates.len)
   var threads = newSeq[Thread[FetchWorkerJob]](candidates.len)
-  # Slot storage must outlive every started worker, even on partial creation.
+  # Slot and atomic flag storage must outlive every started worker, even on partial creation.
   var started = 0
   try:
     for i, u in candidates.pairs:
@@ -2325,12 +2664,19 @@ proc execWebFetchTool*(args: JsonNode, ctx: ToolContext): ToolOutput =
         selectExpr: selectExpr,
         timeoutMs: raceTimeout,
         maxChars: maxChars,
+        winnerFound: addr winnerFound,
+        transport: transport,
         slot: addr slots[i]
       ))
       inc started
   finally:
     for i in 0 ..< started:
       joinThread(threads[i])
+  # Prefer the first candidate that succeeded AND matched `select` (when provided).
+  for i in 0 ..< slots.len:
+    if slots[i].ok and not slots[i].output.selectorMissed:
+      return slots[i].output
+  # Fall back to the first 2xx structure/text response only if no candidate matched `select`.
   for i in 0 ..< slots.len:
     if slots[i].ok:
       return slots[i].output
@@ -2339,6 +2685,9 @@ proc execWebFetchTool*(args: JsonNode, ctx: ToolContext): ToolOutput =
     summary.add("- " & u & ": " & slots[i].errMsg)
   errorOutput("All " & $candidates.len & " candidate URLs failed:\n" & summary.join("\n") &
     "\n[hint] Prefer a distinct public API or feed maintained by the publisher. Avoid guessing mirrors, shell retry loops or probing site scripts. If no credible source remains, report the limitation.")
+
+proc execWebFetchTool*(args: JsonNode, ctx: ToolContext): ToolOutput =
+  execWebFetchWithTransport(args, ctx, transport = nil)
 
 proc extractDdgResults*(html: string, maxResults: int): seq[tuple[title, url: string]] =
   var i = 0
@@ -2384,53 +2733,63 @@ proc execWebSearchTool*(args: JsonNode, ctx: ToolContext): ToolOutput =
   let searchUrl =
     if customBase.len > 0: customBase & encodeUrl(query)
     else: "https://html.duckduckgo.com/html/?q=" & encodeUrl(query)
-  let parsed = parseUri(searchUrl)
-  if parsed.scheme.toLowerAscii() notin ["http", "https"] or isPrivateHost(parsed.hostname):
+  if validatePublicHttpUrl(searchUrl).len > 0:
     return errorOutput("invalid or private search endpoint")
 
-  let client = newProxiedHttpClient(searchUrl, 3000)
-  defer: client.close()
-  client.headers = newHttpHeaders({"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"})
-  try:
-    let resp = client.get(searchUrl)
-    let status = resp.code.int
-    if status < 200 or status >= 300:
-      return errorOutput("web_search HTTP " & $status & " from search endpoint\n[hint] Search endpoint failed; use web_fetch(urls=[...]) with candidate public URLs directly instead.")
-    let body = resp.body
-    let ct = resp.headers.getOrDefault("content-type").toLowerAscii()
-    if "json" in ct:
-      try:
-        let doc = parseJson(body)
-        if doc.kind == JObject and doc.hasKey("results") and doc["results"].kind == JArray:
-          var lines: seq[string] = @[]
-          for item in doc["results"].items:
-            if lines.len >= maxResults: break
-            let t = item{"title"}.getStr("").strip()
-            let u = item{"url"}.getStr("").strip()
-            let s = item{"content"}.getStr(item{"snippet"}.getStr("")).strip()
-            if u.len > 0:
-              lines.add($(lines.len + 1) & ". " & t & "\n   " & u & (if s.len > 0: "\n   " & s else: ""))
-          if lines.len > 0:
-            return okTextOutput(lines.join("\n\n"))
-      except CatchableError:
-        discard
-    let items = extractDdgResults(body, maxResults)
-    if items.len == 0:
-      return okTextOutput("No search results found for: " & query)
-    var lines: seq[string] = @[]
-    for idx, it in items.pairs:
-      lines.add($(idx + 1) & ". " & it.title & "\n   " & it.url)
-    okTextOutput(lines.join("\n\n"))
-  except CatchableError as e:
-    errorOutput("web_search failed: " & e.msg & "\n[hint] Search transport failed. Changing the query will not repair this endpoint. Use a known public first-party source if available, otherwise report the limitation (check NIYA_SEARCH_URL or HTTPS_PROXY).")
+  let security = if ctx.isNil: nil else: ctx.security
+  let abort = if ctx.isNil: nil else: ctx.abort
+  let reqHeaders = newHttpHeaders({"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"})
+  let fetched = httpGetWithSafeRedirects(
+    initialUrl = searchUrl,
+    reqHeaders = reqHeaders,
+    timeoutMs = 3000,
+    toolKind = "web_search",
+    security = security,
+    abort = abort
+  )
+  if not fetched.ok:
+    if fetched.errMsg.startsWith("Blocked by") or fetched.errMsg.startsWith("Network access") or
+        fetched.errMsg.startsWith("refusing to fetch"):
+      return errorOutput(fetched.errMsg)
+    return errorOutput("web_search failed: " & fetched.errMsg &
+      "\n[hint] Search transport failed. Changing the query will not repair this endpoint. Use a known public first-party source if available, otherwise report the limitation (check NIYA_SEARCH_URL or HTTPS_PROXY).")
+
+  let status = fetched.status
+  if status < 200 or status >= 300:
+    return errorOutput("web_search HTTP " & $status & " from search endpoint\n[hint] Search endpoint failed; use web_fetch(urls=[...]) with candidate public URLs directly instead.")
+  let body = fetched.body
+  let ct = if fetched.headers.isNil: "" else: fetched.headers.getOrDefault("content-type").toLowerAscii()
+  if "json" in ct:
+    try:
+      let doc = parseJson(body)
+      if doc.kind == JObject and doc.hasKey("results") and doc["results"].kind == JArray:
+        var lines: seq[string] = @[]
+        for item in doc["results"].items:
+          if lines.len >= maxResults: break
+          let t = item{"title"}.getStr("").strip()
+          let u = item{"url"}.getStr("").strip()
+          let s = item{"content"}.getStr(item{"snippet"}.getStr("")).strip()
+          if u.len > 0:
+            lines.add($(lines.len + 1) & ". " & t & "\n   " & u & (if s.len > 0: "\n   " & s else: ""))
+        if lines.len > 0:
+          return okTextOutput(lines.join("\n\n"))
+    except CatchableError:
+      discard
+  let items = extractDdgResults(body, maxResults)
+  if items.len == 0:
+    return okTextOutput("No search results found for: " & query)
+  var lines: seq[string] = @[]
+  for idx, it in items.pairs:
+    lines.add($(idx + 1) & ". " & it.title & "\n   " & it.url)
+  okTextOutput(lines.join("\n\n"))
 
 proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(windows)) =
   ## Register all built-in coding agent tools into reg.
   reg.tools["read"] = AgentTool(
     name: "read",
-    description: "Read the contents of a file (text or PNG/JPG/GIF/WebP image). Text output is capped at 2000 lines or 50KB; use offset (1-indexed) and limit for large files. Attempt reading a named primary file directly rather than listing the directory first.",
+    description: "Read the contents of a file (text or PNG/JPG/GIF/WebP image). Text output is capped at 2000 lines or 50KB; use offset (1-indexed) and limit for large files, or select for JSON extraction. Do not re-read a file immediately after editing or writing it just to verify — edit/write errors on failure and tracks file state.",
     snippet: "Read file contents",
-    guidelines: @["Use read to examine files instead of shell commands like cat, head, tail, or sed; for JSON use select to extract only requested fields (preview limited to 8 KiB). When a primary file path is given (even with a fallback if missing), call read on it directly rather than ls first; stop after confirming the relevant file instead of reading unrelated files."],
+    guidelines: @["Use read to examine files instead of shell commands like cat, head, tail, or sed; for JSON use select to extract only requested fields or slices."],
     exposure: teDirect,
     namespace: "builtin",
     parameters: %*{
@@ -2448,9 +2807,9 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
 
   reg.tools["write"] = AgentTool(
     name: "write",
-    description: "Write content to a file. Creates parent directories automatically and overwrites existing files.",
+    description: "Write content to a file. Creates parent directories automatically. Existing files must be read in this session before overwriting; new files can be created directly.",
     snippet: "Create or overwrite files",
-    guidelines: @["Use write only for new files or complete rewrites."],
+    guidelines: @["Use write only for new files or complete rewrites; read existing files before overwriting."],
     exposure: teDirect,
     namespace: "builtin",
     parameters: %*{
@@ -2469,13 +2828,12 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
     description: "Edit one file with path+edits, or several files atomically with files. " &
       "Every replacement is matched against the original content before any write. Set preview=true to return " &
       "the combined diff without writing. If a write fails, files written earlier in the same call are rolled back. " &
-      "Preserves UTF-8 BOM and untouched line endings, including mixed LF/CRLF files.",
+      "Preserves UTF-8 BOM and untouched line endings, including mixed LF/CRLF files. " &
+      "Do not re-read a file immediately after editing or writing it just to verify — edit/write errors on failure and tracks file state.",
     snippet: "Make precise single- or multi-file edits with exact text replacement",
     guidelines: @[
-      "Read the target section before editing. Copy a short, unique oldText from the current file without using placeholders or line numbers.",
-      "Batch disjoint changes to one file. Every oldText matches the original file in that call. Merge nearby changes if their matches would overlap.",
-      "Use files for related changes across several files (for example interface, implementation, and test). All files are prechecked before the first write.",
-      "Use preview=true for a dry run of a multi-file patch; it reports the combined diff and writes nothing.",
+      "Read the target file before editing. Copy a short, unique oldText from the current file without using placeholders or line numbers.",
+      "Batch disjoint changes to one file (merging nearby overlapping edits), or use files for related atomic changes across multiple files.",
       "To insert after an existing line, use oldText=\"anchor\\n\" and newText=\"anchor\\nadded\\n\", with the actual line in place of anchor. To delete oldText, use an empty newText."
     ],
     exposure: teDirect,
@@ -2580,9 +2938,9 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
 
   reg.tools["grep"] = AgentTool(
     name: "grep",
-    description: "Search file contents for a regex or literal string pattern. Uses ripgrep when installed with a built-in pure-Nim fallback. When a match already surfaces the exact answer in a relevant file, stop after confirming that single file.",
+    description: "Search file contents for a regex or literal string pattern. Uses ripgrep when installed with a built-in pure-Nim fallback.",
     snippet: "Search file contents for patterns",
-    guidelines: @["Use grep instead of shell grep/rg to search file contents. Once grep surfaces the exact answer in a relevant file, stop after confirming that file instead of speculatively reading unrelated config or doc files."],
+    guidelines: @["Use grep instead of shell grep/rg to search file contents."],
     exposure: teDirect,
     namespace: "builtin",
     parameters: %*{
@@ -2603,9 +2961,9 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
 
   reg.tools["find"] = AgentTool(
     name: "find",
-    description: "Find files in the workspace matching a glob pattern (`*`, `?`, `**`). Skip find when an explicit or primary file path is already known.",
+    description: "Find files in the workspace matching a glob pattern (`*`, `?`, `**`).",
     snippet: "Find files by glob pattern",
-    guidelines: @["Use find instead of shell find to locate files by glob pattern; skip it when an explicit or primary file path is already known."],
+    guidelines: @["Use find instead of shell find to locate files by glob pattern."],
     exposure: teDirect,
     namespace: "builtin",
     parameters: %*{
@@ -2622,9 +2980,9 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
 
   reg.tools["ls"] = AgentTool(
     name: "ls",
-    description: "List directory entries sorted alphabetically with '/' appended to directories. Skip ls when you already have an explicit or primary file path to read directly.",
+    description: "List directory entries sorted alphabetically with '/' appended to directories.",
     snippet: "List directory contents",
-    guidelines: @["Use ls instead of shell ls to inspect directory contents, and skip it when an explicit or primary file path can be read directly."],
+    guidelines: @["Use ls instead of shell ls to inspect directory contents."],
     exposure: teDirect,
     namespace: "builtin",
     parameters: %*{
@@ -2682,10 +3040,10 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
 
   reg.tools["web_fetch"] = AgentTool(
     name: "web_fetch",
-    description: "Fetch one public HTTP(S) URL or race multiple candidate URLs concurrently via urls (returning the first valid 2xx response in a single call). Auto-detects Content-Type (JSON, HTML, XML, or plain text) when response_type is omitted; supports JSON select expressions (a.b, a,b, [a,b], items[0:5].[a,b], items[0:5].{alias:path}) with structure/preview fallback on miss, plus fetched_at/last_modified freshness metadata.",
-    snippet: "Fetch one or more public HTTP(S) URLs concurrently with JSON selection and freshness metadata",
+    description: "Fetch one public HTTP(S) URL or race fallback candidate/mirror URLs for a single query via urls (returning the first matching 2xx response). To fetch multiple independent URLs, issue multiple parallel web_fetch calls in the same turn instead of passing urls. Auto-detects Content-Type (JSON, HTML, XML, or plain text) when response_type is omitted; supports JSON select expressions (a.b, a,b, [a,b], items[0:5].[a,b], items[0:5].{alias:path}) with structure/preview fallback on miss, plus fetched_at/last_modified freshness metadata.",
+    snippet: "Fetch public HTTP(S) URLs with JSON selection and freshness metadata",
     guidelines: @[
-      "Use web_fetch for public URLs. Batch candidate/fallback URLs in a single `urls` call (2-4 URLs) instead of sequential probes, and batch independent single-URL web_fetch calls in parallel in one turn.",
+      "Use web_fetch for public URLs: pass `urls` only for fallback mirrors/candidates of a single query; to fetch multiple independent URLs, issue multiple parallel single-URL web_fetch calls in one turn.",
       "Use `select` for focused JSON extraction (`a.b`, `a,b`, `[a,b]`, `items[0:5].[a,b]`, `items[0:5].{alias:path}`). Avoid redundant full-document re-fetches when a focused request already returned the needed answer."
     ],
     exposure: teDirect,
@@ -2695,7 +3053,7 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
       "type": "object",
       "properties": {
         "url": { "type": "string", "description": "Absolute http:// or https:// URL" },
-        "urls": { "type": "array", "items": { "type": "string" }, "description": "Optional list of candidate public URLs to race concurrently in one call (prefer batching 2-4 candidates instead of sequential calls); returns the first HTTP 2xx response" },
+        "urls": { "type": "array", "items": { "type": "string" }, "description": "Fallback mirrors/candidates for a single query raced concurrently (returns one best 2xx response, preferring selector matches). For multiple independent URLs, emit separate parallel web_fetch calls instead." },
         "response_type": { "type": "string", "enum": ["auto", "json", "text", "html"], "description": "Expected response handling (default auto; detects JSON/HTML/XML/text from Content-Type without forcing JSON on non-JSON responses)" },
         "select": { "type": "string", "description": "Optional JSON selector: path (a.b), slice (items[0:5]), comma paths (a,b), bracket list ([a,b] or items[0:5].[a,b]), or object projection (items[0:5].{alias:path}). Ignored for non-JSON in auto mode; returns structure/preview fallback on miss." },
         "timeout_ms": { "type": "integer", "description": "Request timeout in milliseconds (1000-60000, default 8000, capped at 4000 per candidate for multiple URLs)" },
@@ -2741,6 +3099,23 @@ proc enableShellTaskParameters*(reg: ToolRegistry) =
     props["id"] = %*{"type": "integer", "description": "Shell task id for log or stop."}
     reg.tools[name] = tool
 
+proc syncInitialToolOrder*(reg: ToolRegistry) =
+  ## Snapshot deterministic fixed prefix order for base active tools and static prompt `<tools>`/`<rules>`.
+  if reg.isNil:
+    return
+  var ordered: seq[string] = @[]
+  var seen = initHashSet[string]()
+  for name in BuiltInToolOrder:
+    if reg.tools.hasKey(name) and name in reg.activeNames and reg.tools[name].exposure != teHidden:
+      ordered.add(name)
+      seen.incl(name)
+  for name, tool in reg.tools.pairs:
+    if name notin seen and name in reg.activeNames and tool.exposure != teHidden:
+      ordered.add(name)
+      seen.incl(name)
+  reg.toolOrder = ordered
+  reg.basePromptTools = ordered
+
 proc newToolRegistry*(enabledList: openArray[string], includePowerShell = defined(windows)): ToolRegistry =
   ## Create a ToolRegistry and activate the requested startup tool names.
   result = ToolRegistry(
@@ -2752,6 +3127,7 @@ proc newToolRegistry*(enabledList: openArray[string], includePowerShell = define
   for name in enabledList:
     if result.tools.hasKey(name):
       result.activeNames.incl(name)
+  result.syncInitialToolOrder()
 
 proc applyToolOverrides*(reg: ToolRegistry, entries: openArray[string]) =
   ## Apply both execution and discovery restrictions to a loadout.
@@ -2766,11 +3142,44 @@ proc applyToolOverrides*(reg: ToolRegistry, entries: openArray[string]) =
   for name in applyToolListSpec(discoverable, entries):
     if reg.tools.hasKey(name) and reg.tools[name].exposure in {teDeferred, teCodemode}:
       reg.discoverableNames.incl(name)
+  for i in countdown(reg.basePromptTools.high, 0):
+    let bname = reg.basePromptTools[i]
+    if bname notin reg.activeNames or not reg.tools.hasKey(bname) or
+        reg.tools[bname].exposure == teHidden:
+      reg.basePromptTools.delete(i)
+  for name in reg.activeNames:
+    if name notin reg.toolOrder and reg.tools.hasKey(name) and reg.tools[name].exposure != teHidden:
+      reg.toolOrder.add(name)
 
 proc declaredToolSchemas*(reg: ToolRegistry): seq[ToolSchemaDef] =
   ## Build the list of tool JSON schemas exposed directly to the LLM on the next turn.
+  ## Preserves fixed prefix ordering for initial tools and appends newly activated tools at the tail.
+  var emitted = initHashSet[string]()
+  for name in reg.toolOrder:
+    if reg.tools.hasKey(name) and name in reg.activeNames:
+      let tool = reg.tools[name]
+      if tool.exposure != teHidden:
+        emitted.incl(name)
+        result.add(ToolSchemaDef(
+          name: tool.name,
+          description: tool.description,
+          parameters: tool.parameters
+        ))
+  for name in BuiltInToolOrder:
+    if name notin emitted and reg.tools.hasKey(name) and name in reg.activeNames:
+      let tool = reg.tools[name]
+      if tool.exposure != teHidden:
+        emitted.incl(name)
+        reg.toolOrder.add(name)
+        result.add(ToolSchemaDef(
+          name: tool.name,
+          description: tool.description,
+          parameters: tool.parameters
+        ))
   for name, tool in reg.tools.pairs:
-    if name in reg.activeNames and tool.exposure != teHidden:
+    if name notin emitted and name in reg.activeNames and tool.exposure != teHidden:
+      emitted.incl(name)
+      reg.toolOrder.add(name)
       result.add(ToolSchemaDef(
         name: tool.name,
         description: tool.description,

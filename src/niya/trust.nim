@@ -59,6 +59,7 @@ type
     sandboxTempDir*: string
     sandboxWrap*: CommandSandboxProc
     workspaceReadsOnly*: bool
+    noNetwork*: bool
     rules*: PermissionRules
     sessionOutputDirs: Table[string, tuple[device: DeviceId, file: FileId]]
 
@@ -313,6 +314,29 @@ proc addWorkspaceDir*(policy: SecurityPolicy, rawDir: string): tuple[ok: bool, p
   policy.additionalWorkspaces.add(resolved)
   (true, resolved, "")
 
+proc niyaOutputTempDir*(): string =
+  ## Default host spill directory for oversized MCP / command outputs.
+  when defined(posix):
+    getTempDir() / ("niya-output-" & $getuid())
+  else:
+    getTempDir() / "niya-output"
+
+proc niyaOutputTempDirs*(): seq[string] =
+  ## Candidate read-only spill directories (covering both TMPDIR and /tmp on POSIX).
+  let primary = niyaOutputTempDir()
+  if primary.len > 0:
+    result.add(primary)
+  when defined(posix):
+    let slashTmp = "/tmp/niya-output-" & $getuid()
+    if slashTmp != primary:
+      result.add(slashTmp)
+
+proc isSpillReadablePath*(path: string): bool =
+  for dir in niyaOutputTempDirs():
+    if dir.len > 0 and isPathWithinDir(dir, path):
+      return true
+  false
+
 proc isSkillReadablePath(policy: SecurityPolicy, path: string): bool =
   ## User and project skill files are intentionally readable inside the sandbox
   ## while the rest of the agent configuration directory remains protected.
@@ -333,8 +357,9 @@ proc checkFileRead*(policy: SecurityPolicy, path: string,
     let inWorkspace = policy.isWithinWorkspace(path)
     let inSandboxTemp = policy.sandboxTempDir.len > 0 and
       isPathWithinDir(policy.sandboxTempDir, path)
+    let inSpillTemp = isSpillReadablePath(path)
     let inSkillDir = policy.isSkillReadablePath(path)
-    if (not inWorkspace and not inSandboxTemp and not inSkillDir) or
+    if (not inWorkspace and not inSandboxTemp and not inSpillTemp and not inSkillDir) or
         (policy.agentDir.len > 0 and isPathWithinDir(policy.agentDir, path) and not inSkillDir):
       return "Sandbox only allows file tools to access the workspace: " & path
     if policy.workspaceReadsOnly and policy.isSensitivePath(path).sensitive:
@@ -345,6 +370,22 @@ proc checkFileRead*(policy: SecurityPolicy, path: string,
     return "Blocked by permission deny rule (" & matchedRule & "): " & path
   of prdAsk:
     return policy.askOrDeny(paSensitiveFile, path, "Matched permission ask rule: " & matchedRule, promptOverride)
+  else:
+    discard
+  ""
+
+proc checkNetworkAccess*(policy: SecurityPolicy, toolKind, target: string,
+                         promptOverride: PermissionPromptCallback = nil): string =
+  if policy.isNil:
+    return ""
+  if policy.noNetwork:
+    return "Network access is disabled for this subagent profile."
+  let (ruleDec, matchedRule) = policy.evaluatePermissionRules(toolKind, target)
+  case ruleDec
+  of prdDeny:
+    return "Blocked by permission deny rule (" & matchedRule & "): " & target
+  of prdAsk:
+    return policy.askOrDeny(paMcpTool, target, "Matched permission ask rule: " & matchedRule, promptOverride)
   else:
     discard
   ""
@@ -394,7 +435,8 @@ proc wrapProcess*(policy: SecurityPolicy, exe: string, args: seq[string], cwd: s
 # Project trust (~/.pi/agent/trust.json)
 
 proc hasProtectedProjectResources*(cwd: string): bool =
-  ## Return true when cwd contains trust-gated .pi/* resources or ancestor .agents/skills.
+  ## Return true when cwd contains trust-gated .pi/* resources, ancestor .agents/skills,
+  ## or project instruction files (AGENTS.override.md / AGENTS.md / CLAUDE.md).
   let absCwd = normalizedPath(if cwd.isAbsolute: cwd else: getCurrentDir() / cwd)
   let piDir = absCwd / ProjectConfigDirName
   for entry in ProtectedProjectEntries:
@@ -402,9 +444,17 @@ proc hasProtectedProjectResources*(cwd: string): bool =
     if fileExists(candidate) or dirExists(candidate):
       return true
 
+  let homeCanon = safeCanonicalPath(getHomeDir())
   let userAgentsSkills = safeCanonicalPath(getHomeDir() / ".agents" / "skills")
   var cur = absCwd
   while cur.len > 0:
+    let curCanon = safeCanonicalPath(cur)
+    if curCanon == homeCanon:
+      break
+    for group in ContextCandidateGroups:
+      for name in group:
+        if fileExists(cur / name):
+          return true
     let projAgentsSkills = cur / ".agents" / "skills"
     if dirExists(projAgentsSkills) and safeCanonicalPath(projAgentsSkills) != userAgentsSkills:
       return true

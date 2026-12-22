@@ -2278,6 +2278,18 @@ proc validateAndWriteHeadlessOutput(
 proc runPrintMode*(rt: AgentRuntime, prompt: string, explicitFiles: seq[string],
                    headless = HeadlessOptions()): int =
   ## Run one prompt to completion, printing the final assistant text (Markdown-rendered when TTY, raw when piped).
+  let createdShellTasks = rt.shellTasks.isNil
+  if createdShellTasks:
+    let storeDir = if not rt.session.isNil and rt.session.persist:
+        shellTaskStoreDir(rt.cfg.agentDir, rt.cfg.cwd)
+      else: ""
+    rt.shellTasks = newShellTaskManager(storeDir)
+  if not rt.noTools and not rt.toolRegistry.isNil:
+    rt.toolRegistry.enableShellTaskParameters()
+  defer:
+    if createdShellTasks and not rt.shellTasks.isNil:
+      rt.shellTasks.close()
+      rt.shellTasks = nil
   let prep = prepareHeadlessRun(rt, headless)
   defer:
     rt.maxCostUsd = prep.prevCost
@@ -2298,6 +2310,18 @@ proc runPrintMode*(rt: AgentRuntime, prompt: string, explicitFiles: seq[string],
 proc runJsonMode*(rt: AgentRuntime, prompt: string, explicitFiles: seq[string],
                   headless = HeadlessOptions()): int =
   ## Run one prompt to completion, emitting structured JSONL agent events on stdout.
+  let createdShellTasks = rt.shellTasks.isNil
+  if createdShellTasks:
+    let storeDir = if not rt.session.isNil and rt.session.persist:
+        shellTaskStoreDir(rt.cfg.agentDir, rt.cfg.cwd)
+      else: ""
+    rt.shellTasks = newShellTaskManager(storeDir)
+  if not rt.noTools and not rt.toolRegistry.isNil:
+    rt.toolRegistry.enableShellTaskParameters()
+  defer:
+    if createdShellTasks and not rt.shellTasks.isNil:
+      rt.shellTasks.close()
+      rt.shellTasks = nil
   let prep = prepareHeadlessRun(rt, headless)
   defer:
     rt.maxCostUsd = prep.prevCost
@@ -2848,6 +2872,7 @@ proc reloadRuntimeResources(rt: AgentRuntime, vp: DockViewport) =
   let (newToolReg, newMcp) = configureRuntimeTools(newCfg, rt.toolOverrides, rt.noTools, rt.noMcp, rt.security, extraTools)
   let (newSkills, newTpls, resourceDiags) = discoverRuntimeResources(newCfg, rt.configOverrides)
   if not rt.shellTasks.isNil: newToolReg.enableShellTaskParameters()
+  newToolReg.syncInitialToolOrder()
   rt.toolRegistry = newToolReg
   rt.reapplyPlanMode()
   rt.mcpManager = newMcp
@@ -3178,11 +3203,15 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
                          noAltScreen = false): int =
   ## Run the interactive editor in a fixed viewport or the terminal's regular scrollback.
   installCtrlCHandler()
-  rt.shellTasks = newShellTaskManager(shellTaskStoreDir(rt.cfg.agentDir, rt.cfg.cwd))
-  rt.toolRegistry.enableShellTaskParameters()
+  let createdShellTasks = rt.shellTasks.isNil
+  if createdShellTasks:
+    rt.shellTasks = newShellTaskManager(shellTaskStoreDir(rt.cfg.agentDir, rt.cfg.cwd))
+  if not rt.noTools and not rt.toolRegistry.isNil:
+    rt.toolRegistry.enableShellTaskParameters()
   defer:
-    rt.shellTasks.close()
-    rt.shellTasks = nil
+    if createdShellTasks and not rt.shellTasks.isNil:
+      rt.shellTasks.close()
+      rt.shellTasks = nil
   let reporter = newHerdrReporter()
   let programStatus = newProgramStatusReporter()
   let ask = rt.askQuestion

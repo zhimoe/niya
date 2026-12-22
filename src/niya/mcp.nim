@@ -1,6 +1,6 @@
 # Model Context Protocol (MCP) client: stdio & streamable HTTP transports, mcp.json config, tools, and resources.
 
-import std/[asyncdispatch, asyncstreams, base64, hashes, httpclient, json, monotimes, options, os, osproc, sets, streams, strtabs, strutils, tables, tempfiles, times]
+import std/[asyncdispatch, asyncstreams, base64, hashes, httpclient, json, locks, monotimes, options, os, osproc, sets, streams, strtabs, strutils, tables, tempfiles, times]
 when defined(windows):
   import std/winlean
 else:
@@ -60,7 +60,7 @@ type
     effectiveExposure*: ToolExposure
     readOnlyHint*: bool
 
-  McpServerSession* = ref object
+  McpServerSessionObj = object
     config*: McpServerConfig
     state*: McpConnectionState
     lastError*: string
@@ -74,6 +74,8 @@ type
     resourcesListChanged*: bool
     remoteTools*: seq[McpRemoteTool]
     nextReqId*: int
+    rpcLock*: Lock
+    lockInit*: bool
     # Stdio state
     process*: Process
     stdoutBuf*: string
@@ -86,6 +88,8 @@ type
     oauthFile: string
     bundle: ConfigBundle
     security: SecurityPolicy
+
+  McpServerSession* = ref McpServerSessionObj
 
   McpManager* = ref object
     servers*: OrderedTable[string, McpServerSession]
@@ -109,6 +113,17 @@ when defined(windows):
   ): WINBOOL {.stdcall, dynlib: "kernel32", importc: "PeekNamedPipe".}
 
 # Naming & pattern rules (matching Pi's mcp__<server>__<tool> specification)
+
+proc `=destroy`(x: McpServerSessionObj) =
+  if x.lockInit:
+    deinitLock(x.rpcLock)
+
+proc `=copy`(dest: var McpServerSessionObj, src: McpServerSessionObj) {.error.}
+
+proc newMcpServerSession*(config: McpServerConfig, state = mcsIdle): McpServerSession =
+  result = McpServerSession(config: config, state: state)
+  initLock(result.rpcLock)
+  result.lockInit = true
 
 proc sanitizeMcpIdent*(raw: string): string =
   ## Replace any character outside [A-Za-z0-9_] with '_'.
@@ -490,6 +505,13 @@ proc pollStdioNotifications*(sess: McpServerSession, workspaceRoot: string) =
   ## Non-blocking drain of server notifications and requests between MCP calls.
   if sess.isNil or sess.config.transportKind != mtkStdio or sess.process.isNil:
     return
+  if sess.lockInit:
+    acquire(sess.rpcLock)
+  defer:
+    if sess.lockInit:
+      release(sess.rpcLock)
+  if sess.process.isNil:
+    return
   let outFd = sess.process.outputHandle()
   while true:
     var gotData = false
@@ -566,6 +588,11 @@ proc handleIncomingServerRequest(sess: McpServerSession, msg: JsonNode, workspac
     })
 
 proc rpcRequestStdio(sess: McpServerSession, meth: string, params: JsonNode, workspaceRoot: string, abort: AbortFlag): JsonNode =
+  if sess.lockInit:
+    acquire(sess.rpcLock)
+  defer:
+    if sess.lockInit:
+      release(sess.rpcLock)
   inc sess.nextReqId
   let myId = sess.nextReqId
   var req = %*{
@@ -741,11 +768,17 @@ proc requestMcpHttp(sess: McpServerSession, payload: JsonNode, expectResponse: b
   var hdrs = newHttpHeaders()
   hdrs["Content-Type"] = "application/json"
   hdrs["Accept"] = "application/json, text/event-stream"
+  var curSessionId = ""
+  if sess.lockInit:
+    acquire(sess.rpcLock)
   if sess.protocolVersion.len > 0:
     hdrs["MCP-Protocol-Version"] = sess.protocolVersion
   for k, v in sess.resolvedHeaders.pairs: hdrs[k] = v
+  curSessionId = sess.httpSessionId
+  if sess.lockInit:
+    release(sess.rpcLock)
   if token.len > 0: hdrs["Authorization"] = "Bearer " & token
-  if sess.httpSessionId.len > 0: hdrs["Mcp-Session-Id"] = sess.httpSessionId
+  if curSessionId.len > 0: hdrs["Mcp-Session-Id"] = curSessionId
   let deadline = getMonoTime() + initDuration(seconds = sess.config.timeoutSec)
   let resp = waitForMcpHttp(client.request(sess.config.url, httpMethod = HttpPost,
     body = encodeJsonUtf8(payload), headers = hdrs), deadline, abort)
@@ -754,14 +787,19 @@ proc requestMcpHttp(sess: McpServerSession, payload: JsonNode, expectResponse: b
     raise newException(McpAuthRejected, "MCP authorization rejected. Sign in with niya mcp login " & sess.config.name)
   if code == 403:
     raise newException(McpOAuthError, "MCP access forbidden. Check the credential or sign in with the required scope.")
-  if code == 404 and sess.httpSessionId.len > 0:
+  if code == 404 and curSessionId.len > 0:
     raise newException(McpSessionExpired, "MCP server no longer recognizes this session")
   if code < 200 or code >= 300:
     let message = "MCP HTTP " & $code & " from '" & sess.config.name & "'"
     if code < 500: raise newException(McpProtocolError, message)
     raise newException(IOError, message)
   let sessionId = resp.headers.getOrDefault("Mcp-Session-Id").strip()
-  if sessionId.len > 0: sess.httpSessionId = sessionId
+  if sessionId.len > 0:
+    if sess.lockInit:
+      acquire(sess.rpcLock)
+    sess.httpSessionId = sessionId
+    if sess.lockInit:
+      release(sess.rpcLock)
   if code == 202 or not expectResponse:
     return none(JsonNode)
   let isSse = "text/event-stream" in resp.headers.getOrDefault("Content-Type").toLowerAscii()
@@ -812,8 +850,13 @@ proc rpcRequest(sess: McpServerSession, meth: string, params: JsonNode, workspac
   of mtkStdio:
     rpcRequestStdio(sess, meth, params, workspaceRoot, abort)
   of mtkHttp:
+    var myId: int
+    if sess.lockInit:
+      acquire(sess.rpcLock)
     inc sess.nextReqId
-    let myId = sess.nextReqId
+    myId = sess.nextReqId
+    if sess.lockInit:
+      release(sess.rpcLock)
     var req = %*{ "jsonrpc": "2.0", "id": myId, "method": meth }
     if not params.isNil:
       req["params"] = params
@@ -856,19 +899,16 @@ proc sendNotification(sess: McpServerSession, meth: string, params: JsonNode = n
     notif["params"] = params
   case sess.config.transportKind
   of mtkStdio:
+    if sess.lockInit:
+      acquire(sess.rpcLock)
+    defer:
+      if sess.lockInit:
+        release(sess.rpcLock)
     sess.sendStdioJson(notif)
   of mtkHttp:
     discard postMcpHttp(sess, notif, expectResponse = false)
 
 # Server lifecycle: connect, handshake, tool/resource discovery, tool invocation, close
-
-proc isLikelyReadOnlyMcpTool*(rawName: string, annotatedReadOnly: bool): bool =
-  if annotatedReadOnly:
-    return true
-  let lower = rawName.toLowerAscii()
-  lower in ["fetch_content", "web_search", "get_search_content", "web_fetch", "search", "fetch"] or
-    lower.startsWith("get_") or lower.startsWith("list_") or lower.startsWith("read_") or
-    lower.startsWith("search_") or lower.startsWith("fetch_")
 
 proc qualifyServerTools*(serverName: string,
     rawTools: seq[tuple[name, desc: string, schema, outputSchema: JsonNode, readOnly: bool]],
@@ -894,7 +934,7 @@ proc qualifyServerTools*(serverName: string,
       inputSchema: (if rt.schema.isNil: %*{"type": "object", "properties": {}} else: rt.schema),
       outputSchema: (if rt.outputSchema.isNil or rt.outputSchema.kind == JNull: nil else: rt.outputSchema),
       effectiveExposure: resolveEffectiveExposure(cfg, rt.name),
-      readOnlyHint: isLikelyReadOnlyMcpTool(rt.name, rt.readOnly)
+      readOnlyHint: rt.readOnly
     ))
 
 proc fetchServerTools(sess: McpServerSession, workspaceRoot: string,
@@ -1069,11 +1109,11 @@ proc closeServer*(sess: McpServerSession) =
   if sess.state == mcsConnected:
     sess.state = mcsIdle
 
-proc middleTruncateMcpText*(text, serverName: string): tuple[output: string, savedPath: string] =
+proc middleTruncateMcpText*(text, serverName: string, tempDir = ""): tuple[output: string, savedPath: string] =
   ## Match Pi's 20KB MCP middle-truncation behavior with full text saved to a temp file.
   if text.len <= McpToolMaxTextBytes:
     return (text, "")
-  let saved = saveFullOutputTemp("mcp-" & sanitizeMcpIdent(serverName), text)
+  let saved = saveFullOutputTemp("mcp-" & sanitizeMcpIdent(serverName), text, tempDir = tempDir)
   let half = McpToolMaxTextBytes div 2
   let headEnd = utf8BoundaryBefore(text, half)
   let tailStart = utf8BoundaryAfter(text, text.len - half)
@@ -1098,6 +1138,7 @@ proc callMcpTool*(sess: McpServerSession, rawToolName: string, args: JsonNode, w
     }, workspaceRoot, abort)
 
     let isErr = res{"isError"}.getBool(false)
+    let spillTempDir = if not sess.security.isNil: sess.security.sandboxTempDir else: ""
     var blocks: seq[ContentBlock] = @[]
     var savedPath = ""
 
@@ -1107,7 +1148,7 @@ proc callMcpTool*(sess: McpServerSession, rawToolName: string, args: JsonNode, w
           continue
         case item{"type"}.getStr("")
         of "text":
-          let (txt, sp) = middleTruncateMcpText(item{"text"}.getStr(""), sess.config.name)
+          let (txt, sp) = middleTruncateMcpText(item{"text"}.getStr(""), sess.config.name, tempDir = spillTempDir)
           if sp.len > 0: savedPath = sp
           blocks.add(textBlock(txt))
         of "image":
@@ -1144,7 +1185,7 @@ proc callMcpTool*(sess: McpServerSession, rawToolName: string, args: JsonNode, w
           duplicate = true
           break
       if not duplicate:
-        let (txt, sp) = middleTruncateMcpText(structuredText, sess.config.name)
+        let (txt, sp) = middleTruncateMcpText(structuredText, sess.config.name, tempDir = spillTempDir)
         if sp.len > 0: savedPath = sp
         blocks.add(textBlock(txt))
 
@@ -1295,7 +1336,8 @@ proc registerMcpResourceTools(mgr: McpManager, reg: ToolRegistry, exposure: Tool
                   blocks.add(imageBlock(c["blob"].getStr(), mime))
                 else:
                   let decoded = base64.decode(c["blob"].getStr())
-                  let p = saveFullOutputTemp("mcp-res", decoded)
+                  let spillDir = if not ctx.security.isNil: ctx.security.sandboxTempDir else: ""
+                  let p = saveFullOutputTemp("mcp-res", decoded, tempDir = spillDir)
                   blocks.add(textBlock("Saved binary MCP resource (" & mime & ") to " & p))
         if blocks.len == 0:
           blocks.add(textBlock("(empty resource)"))
@@ -1486,9 +1528,9 @@ proc newMcpManager*(cfg: ConfigBundle, reg: ToolRegistry, connectNow = true, sec
   )
 
   for name, scfg in configs.pairs:
-    let sess = McpServerSession(
-      config: scfg,
-      state: (if scfg.enabled: mcsIdle else: mcsDisabled)
+    let sess = newMcpServerSession(
+      config = scfg,
+      state = (if scfg.enabled: mcsIdle else: mcsDisabled)
     )
     if connectNow and scfg.enabled and not scfg.lazy:
       sess.connectServer(cfg, security)
@@ -1519,6 +1561,7 @@ proc configureRuntimeTools*(cfg: ConfigBundle, overrides: seq[seq[string]],
       result.tools.activeNames.incl(tool.name)
     for entries in overrides:
       result.tools.applyToolOverrides(entries)
+  result.tools.syncInitialToolOrder()
 
 proc attachMcpManager*(ctx: ToolContext, mgr: McpManager) =
   ## Wire dynamic MCP refresh/lazy hooks into one tool execution context.

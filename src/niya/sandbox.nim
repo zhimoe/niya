@@ -56,6 +56,12 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
           except OSError: sensitiveReadDirs.add(p)
     let agentSkillsDir = if agentDir.len > 0: agentDir / "skills" else: ""
     let hasAgentSkills = agentSkillsDir.len > 0 and dirExists(agentSkillsDir)
+    var spillReadDirs: seq[string] = @[]
+    for rawSpill in niyaOutputTempDirs():
+      if rawSpill.len > 0 and dirExists(rawSpill):
+        let canonSpill = try: expandFilename(rawSpill) except OSError: rawSpill
+        if canonSpill notin spillReadDirs:
+          spillReadDirs.add(canonSpill)
     when defined(macosx):
       policy.sandboxKind = sbSeatbelt
       # Seatbelt uses last-match-wins: deny $HOME reads broadly first, then selectively
@@ -84,12 +90,16 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
           addHomeAncestors(tdir)
         if hasAgentSkills:
           addHomeAncestors(agentSkillsDir)
+        for sdir in spillReadDirs:
+          addHomeAncestors(sdir)
         for adir in ancestorDirs:
           profile.add("(allow file-read-metadata (literal " & escapeJson(adir) & ")) ")
         for tdir in allowedHomeToolDirs:
           profile.add("(allow file-read* (subpath " & escapeJson(tdir) & ")) ")
       for wsRoot in allWorkspaces:
         profile.add("(allow file-read* (subpath " & escapeJson(wsRoot) & ")) ")
+      for sdir in spillReadDirs:
+        profile.add("(allow file-read* (subpath " & escapeJson(sdir) & ")) ")
       profile.add("(allow file-read* (subpath " & escapeJson(scratch) & ")) ")
       profile.add("(allow file-write-data (literal \"/dev/null\")) ")
       profile.add("(allow file-write* (subpath " & escapeJson(scratch) & ")) ")
@@ -137,6 +147,9 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
             if fileExists(wsGitConfig):
               wrap.add(["--ro-bind", wsGitConfig, wsGitConfig])
         wrap.add(["--bind", scratch, scratch])
+        for sdir in spillReadDirs:
+          if dirExists(sdir) and not isPathWithinDir(scratch, sdir):
+            wrap.add(["--ro-bind", sdir, sdir])
         if agentDir.len > 0 and dirExists(agentDir) and (not maskHome or not isPathWithinDir(homeDir, agentDir) or isPathWithinDir(workspace, agentDir)):
           wrap.add(["--tmpfs", agentDir, "--remount-ro", agentDir])
           if hasAgentSkills:

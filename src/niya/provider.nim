@@ -16,6 +16,7 @@ type
     apiKey*: string
     headers*: Table[string, string]
     systemPrompt*: string
+    systemParts*: seq[string]
     messages*: seq[AgentMessage]
     tools*: seq[ToolSchemaDef]
     thinkingLevel*: ThinkingLevel
@@ -602,7 +603,8 @@ proc buildCompletionsMessages*(req: ProviderRequest): JsonNode =
         amsg["content"] = %""
 
       # Tool-enabled DeepSeek Chat requests include earlier DeepSeek turns.
-      # Do not import other providers' history or untagged archived turns.
+      # Do not import other providers' thinking text or untagged archived turns,
+      # while ensuring historical tool_calls turns satisfy DeepSeek's reasoning_content field requirement.
       let current = idx > lastUserIdx
       let deepSeek = req.model.provider == "deepseek"
       let replay = if deepSeek:
@@ -614,6 +616,8 @@ proc buildCompletionsMessages*(req: ProviderRequest): JsonNode =
           amsg["reasoning_content"] = %thinkTxt
         elif needReasoningField and (not deepSeek or tcs.len > 0):
           amsg["reasoning_content"] = %""
+      elif deepSeek and needReasoningField and req.tools.len > 0 and tcs.len > 0 and req.thinkingLevel != tlOff:
+        amsg["reasoning_content"] = %""
 
       if tcs.len > 0:
         var tcArr = newJArray()
@@ -1459,13 +1463,30 @@ proc anthropicMessagesAdapter*(
 
   var sysArr = newJArray()
   if isOAuth:
-    var ccIdent = %*{ "type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude." }
-    if enableCache: ccIdent["cache_control"] = %*{ "type": "ephemeral" }
-    sysArr.add(ccIdent)
-  if req.systemPrompt.strip().len > 0:
-    var sysBlock = %*{ "type": "text", "text": req.systemPrompt }
-    if enableCache: sysBlock["cache_control"] = %*{ "type": "ephemeral" }
+    sysArr.add(%*{ "type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude." })
+  var cleanParts: seq[string] = @[]
+  for part in req.systemParts:
+    if part.strip().len > 0:
+      cleanParts.add(part)
+  if cleanParts.len == 0 and req.systemPrompt.strip().len > 0:
+    const splitMarker = "</untrusted_data_policy>\n\n"
+    let splitPos = req.systemPrompt.find(splitMarker)
+    if splitPos >= 0:
+      let cutAt = splitPos + "</untrusted_data_policy>".len
+      let prefix = req.systemPrompt[0 ..< cutAt]
+      let rest = req.systemPrompt[splitPos + splitMarker.len .. ^1]
+      cleanParts.add(prefix)
+      if rest.strip().len > 0:
+        cleanParts.add(rest)
+    else:
+      cleanParts.add(req.systemPrompt)
+  for part in cleanParts:
+    var sysBlock = %*{ "type": "text", "text": part }
+    if enableCache:
+      sysBlock["cache_control"] = %*{ "type": "ephemeral" }
     sysArr.add(sysBlock)
+  if cleanParts.len == 0 and isOAuth and enableCache and sysArr.len > 0:
+    sysArr[0]["cache_control"] = %*{ "type": "ephemeral" }
   if sysArr.len > 0:
     bodyJson["system"] = sysArr
 
@@ -2757,7 +2778,8 @@ proc streamCompletion*(
   thinkingLevel: ThinkingLevel,
   cliApiKey = "",
   onEvent: StreamCallback = nil,
-  abort: AbortFlag = nil
+  abort: AbortFlag = nil,
+  systemParts: seq[string] = @[]
 ): AgentMessage =
   ## Dispatch a streaming model turn with automatic transient-error retries.
   let access = reg.prepareProviderAccess(cfg, model, cliApiKey)
@@ -2783,6 +2805,7 @@ proc streamCompletion*(
     apiKey: access.apiKey,
     headers: access.headers,
     systemPrompt: systemPrompt,
+    systemParts: systemParts,
     messages: messages,
     tools: tools,
     thinkingLevel: thinkingLevel,

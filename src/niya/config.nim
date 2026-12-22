@@ -962,7 +962,7 @@ proc loadModelsJson*(path: string, diagnostics: var seq[string]): Table[string, 
 
 # Context file discovery (AGENTS.override.md / AGENTS.md / CLAUDE.md)
 
-const ContextCandidateGroups = [
+const ContextCandidateGroups* = [
   @["AGENTS.override.md"],
   @["AGENTS.md", "AGENTS.MD"],
   @["CLAUDE.md", "CLAUDE.MD"]
@@ -981,14 +981,18 @@ proc findContextFileInDir(dir: string): Option[ContextFile] =
           discard
   none(ContextFile)
 
-proc discoverContextFiles*(cwd, agentDir: string): seq[ContextFile] =
-  ## Load context files from agentDir and ancestor chain down to cwd (matching Pi).
+proc discoverContextFiles*(cwd, agentDir: string, projectTrusted = false): seq[ContextFile] =
+  ## Load context files from user agentDir and, when projectTrusted is true,
+  ## the ancestor chain down to cwd.
   var seenPaths = initHashSet[string]()
 
   let userCtx = findContextFileInDir(agentDir)
   if userCtx.isSome:
     seenPaths.incl(normalizedPath(userCtx.get.path))
     result.add(userCtx.get)
+
+  if not projectTrusted:
+    return
 
   var dirs: seq[string] = @[]
   var cur = normalizedPath(cwd)
@@ -1105,7 +1109,10 @@ proc loadConfigBundle*(
           models: cached,
           modelOverrides: initTable[string, JsonNode]()
         )
-  let ctxFiles = if loadContext: discoverContextFiles(resolvedCwd, agentDir) else: @[]
+  let ctxFiles = if loadContext:
+      discoverContextFiles(resolvedCwd, agentDir, projectTrusted = projectTrusted)
+    else:
+      @[]
   let customSystem = readPromptOverrideFile(projPiDir, agentDir, "SYSTEM.md", projectTrusted)
   let appendSystem = readPromptOverrideFile(projPiDir, agentDir, "APPEND_SYSTEM.md", projectTrusted)
 
