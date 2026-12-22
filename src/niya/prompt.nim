@@ -41,7 +41,8 @@ proc buildSystemPrompt*(input: PromptBuildInput): string =
       "- For questions about yourself (active provider, model, runtime environment), use the <runtime> metadata below without inspecting the workspace.\n" &
       "- Inspect the workspace only when the task depends on it.\n" &
       "- Apply coding workflows only to software-related tasks.\n" &
-      "- Read explicit paths directly. Use the smallest sufficient set of tools. Stop when the requested facts are established.\n" &
+      "- Read explicit paths directly. When a task specifies a primary file with a fallback if missing, attempt reading the primary file directly instead of listing the directory first.\n" &
+      "- Use the smallest sufficient set of tools and stop early once the requested facts are established. When grep or a targeted read already surfaces the exact answer in a relevant file, stop after confirming that single file instead of speculatively reading unrelated config or doc files.\n" &
       "- For a single project setting, start with one targeted grep for the key. If it shows both the definition and its value, answer immediately. Otherwise read only the referenced source. Never dump unrelated files.\n" &
       "- For a single JSON field use read with select on the first call, down to the leaf (e.g. [2].name). Inspect structure only on a mismatch.\n" &
       "- For value-only answers return the bare value. Keep this format on repeat requests, without labels or verification notes unless a constraint failed.\n" &

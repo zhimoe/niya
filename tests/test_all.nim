@@ -13,3 +13,4 @@ include ./test_subagents
 include ./test_sdk
 include ./test_properties
 include ./test_browser
+include ./test_harness_web_fetch

@@ -489,6 +489,7 @@ proc looksBinary(sample: string): bool =
   false
 
 proc selectJsonPath*(root: JsonNode, exprIn: string): Option[JsonNode]
+proc describeJsonStructure*(node: JsonNode, maxKeys = 20): JsonNode
 
 proc execReadTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   let rawPath = args{"path"}.getStr("").strip()
@@ -533,9 +534,14 @@ proc execReadTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   let clean = stripUtf8Bom(rawContent).replace("\r\n", "\n")
   if selector.len > 0:
     try:
-      let selected = selectJsonPath(parseJson(clean), selector)
+      let parsedRoot = parseJson(clean)
+      let selected = selectJsonPath(parsedRoot, selector)
       if selected.isNone:
-        return errorOutput("JSON selector did not match. Try [4].title or data[0:5]")
+        let structStr = $describeJsonStructure(parsedRoot)
+        var msg = "JSON selector '" & selector & "' did not match. Structure: " & structStr
+        if clean.len <= 1024:
+          msg.add(". Content: " & $parsedRoot)
+        return errorOutput(msg)
       let encoded = $selected.get()
       if encoded.len > DefaultMaxBytes:
         return errorOutput("JSON result too large. Select a narrower field or slice.")
@@ -1806,53 +1812,190 @@ proc isPrivateHost*(host: string): bool =
         discard
   false
 
+proc splitTopLevel(s: string, delim: char): seq[string] =
+  var bracketDepth = 0
+  var braceDepth = 0
+  var start = 0
+  for i, ch in s:
+    case ch
+    of '[': inc bracketDepth
+    of ']':
+      if bracketDepth > 0: dec bracketDepth
+    of '{': inc braceDepth
+    of '}':
+      if braceDepth > 0: dec braceDepth
+    else:
+      if ch == delim and bracketDepth == 0 and braceDepth == 0:
+        result.add(s[start ..< i])
+        start = i + 1
+  result.add(s[start .. ^1])
+
+proc findMatchingDelim(s: string, openPos: int, openCh, closeCh: char): int =
+  var depth = 0
+  for i in openPos ..< s.len:
+    if s[i] == openCh:
+      inc depth
+    elif s[i] == closeCh:
+      dec depth
+      if depth == 0:
+        return i
+  -1
+
+proc findTopLevelChar(s: string, target: char): int =
+  var bracketDepth = 0
+  var braceDepth = 0
+  for i, ch in s:
+    case ch
+    of '[': inc bracketDepth
+    of ']':
+      if bracketDepth > 0: dec bracketDepth
+    of '{': inc braceDepth
+    of '}':
+      if braceDepth > 0: dec braceDepth
+    else:
+      if ch == target and bracketDepth == 0 and braceDepth == 0:
+        return i
+  -1
+
+proc parseNonNegIntOpt(s: string, defaultVal: int): tuple[ok: bool, val: int] =
+  let trimmed = s.strip()
+  if trimmed.len == 0:
+    return (true, defaultVal)
+  try:
+    let v = parseInt(trimmed)
+    if v < 0:
+      return (false, 0)
+    (true, v)
+  except ValueError:
+    (false, 0)
+
+proc isIntLiteral(s: string): bool =
+  let trimmed = s.strip()
+  if trimmed.len == 0:
+    return false
+  try:
+    discard parseInt(trimmed)
+    true
+  except ValueError:
+    false
+
+proc projectFieldsOnNode(node: JsonNode, specs: seq[tuple[alias, path: string]]): Option[JsonNode] =
+  if node.isNil or specs.len == 0:
+    return none(JsonNode)
+  var obj = newJObject()
+  for spec in specs:
+    let sel = selectJsonPath(node, spec.path)
+    if sel.isSome:
+      obj[spec.alias] = sel.get()
+  if obj.len == 0:
+    return none(JsonNode)
+  some(obj)
+
+proc projectFields(cur: JsonNode, specs: seq[tuple[alias, path: string]]): Option[JsonNode] =
+  if cur.isNil or specs.len == 0:
+    return none(JsonNode)
+  if cur.kind == JObject:
+    return projectFieldsOnNode(cur, specs)
+  if cur.kind == JArray:
+    var arr = newJArray()
+    for elem in cur.items:
+      let projected = projectFieldsOnNode(elem, specs)
+      if projected.isSome:
+        arr.add(projected.get())
+    if cur.len > 0 and arr.len == 0:
+      return none(JsonNode)
+    return some(arr)
+  none(JsonNode)
+
 proc selectJsonPath*(root: JsonNode, exprIn: string): Option[JsonNode] =
   let expr = exprIn.strip()
   if expr.len == 0:
     return some(root)
+  let topParts = splitTopLevel(expr, ',')
+  if topParts.len > 1:
+    var specs: seq[tuple[alias, path: string]] = @[]
+    for rawPart in topParts:
+      let p = rawPart.strip()
+      if p.len > 0:
+        specs.add((alias: p, path: p))
+    return projectFieldsOnNode(root, specs)
+
   var cur = root
   var i = 0
   while i < expr.len:
     if expr[i] == '.':
       inc i
       continue
-    if expr[i] == '[':
-      let closeIdx = expr.find(']', start = i + 1)
-      if closeIdx < 0 or cur.isNil or cur.kind != JArray:
+    if expr[i] == '{':
+      let closeIdx = findMatchingDelim(expr, i, '{', '}')
+      if closeIdx < 0 or cur.isNil:
         return none(JsonNode)
       let inner = expr[i + 1 ..< closeIdx].strip()
-      let colon = inner.find(':')
-      if colon >= 0:
-        let left = inner[0 ..< colon].strip()
-        let right = inner[colon + 1 .. ^1].strip()
-        var startIdx = 0
-        var endIdx = cur.len
-        try:
-          if left.len > 0: startIdx = parseInt(left)
-          if right.len > 0: endIdx = parseInt(right)
-        except ValueError:
+      if inner.len == 0:
+        return none(JsonNode)
+      var specs: seq[tuple[alias, path: string]] = @[]
+      for rawPart in splitTopLevel(inner, ','):
+        let part = rawPart.strip()
+        if part.len == 0:
+          continue
+        let colon = findTopLevelChar(part, ':')
+        if colon >= 0:
+          let alias = part[0 ..< colon].strip()
+          let subPath = part[colon + 1 .. ^1].strip()
+          if alias.len == 0 or subPath.len == 0:
+            return none(JsonNode)
+          specs.add((alias: alias, path: subPath))
+        else:
+          specs.add((alias: part, path: part))
+      let projected = projectFields(cur, specs)
+      if projected.isNone:
+        return none(JsonNode)
+      cur = projected.get()
+      i = closeIdx + 1
+      continue
+    if expr[i] == '[':
+      let closeIdx = findMatchingDelim(expr, i, '[', ']')
+      if closeIdx < 0 or cur.isNil:
+        return none(JsonNode)
+      let inner = expr[i + 1 ..< closeIdx].strip()
+      if inner.len == 0:
+        return none(JsonNode)
+      let listParts = splitTopLevel(inner, ',')
+      let colon = if listParts.len == 1: findTopLevelChar(inner, ':') else: -1
+      if listParts.len == 1 and colon >= 0:
+        if cur.kind != JArray:
           return none(JsonNode)
-        if startIdx < 0 or endIdx < 0:
+        let leftParsed = parseNonNegIntOpt(inner[0 ..< colon], 0)
+        let rightParsed = parseNonNegIntOpt(inner[colon + 1 .. ^1], cur.len)
+        if not leftParsed.ok or not rightParsed.ok:
           return none(JsonNode)
-        let lo = min(startIdx, cur.len)
-        let hi = min(endIdx, cur.len)
+        let lo = min(leftParsed.val, cur.len)
+        let hi = min(rightParsed.val, cur.len)
         var sliced = newJArray()
         for k in lo ..< hi:
           sliced.add(cur[k])
         cur = sliced
-      else:
-        var idx = 0
-        try:
-          idx = parseInt(inner)
-        except ValueError:
+      elif listParts.len == 1 and isIntLiteral(inner):
+        if cur.kind != JArray:
           return none(JsonNode)
+        let idx = parseInt(inner)
         if idx < 0 or idx >= cur.len:
           return none(JsonNode)
         cur = cur[idx]
+      else:
+        var specs: seq[tuple[alias, path: string]] = @[]
+        for rawPart in listParts:
+          let p = rawPart.strip()
+          if p.len > 0:
+            specs.add((alias: p, path: p))
+        let projected = projectFields(cur, specs)
+        if projected.isNone:
+          return none(JsonNode)
+        cur = projected.get()
       i = closeIdx + 1
       continue
     var endPos = i
-    while endPos < expr.len and expr[endPos] notin {'.', '['}:
+    while endPos < expr.len and expr[endPos] notin {'.', '[', '{'}:
       inc endPos
     let key = expr[i ..< endPos]
     if key.len == 0 or cur.isNil:
@@ -1929,6 +2072,171 @@ proc newProxiedHttpClient(url: string, timeoutMs: int): HttpClient =
     proxy = proxy
   )
 
+proc jsonKindLabel(node: JsonNode): string =
+  if node.isNil: return "null"
+  case node.kind
+  of JNull: "null"
+  of JBool: "bool"
+  of JInt: "int"
+  of JFloat: "float"
+  of JString: "string"
+  of JObject: "object"
+  of JArray: "array"
+
+proc summarizeObjectKeys(node: JsonNode, maxKeys = 8): string =
+  var keys: seq[string] = @[]
+  var total = 0
+  for k, _ in node.pairs:
+    inc total
+    if keys.len < maxKeys:
+      keys.add(k)
+  if total > maxKeys:
+    keys.add("...")
+  "{" & keys.join(", ") & "}"
+
+proc describeJsonValue(node: JsonNode): string =
+  if node.isNil: return "null"
+  case node.kind
+  of JObject:
+    "object" & summarizeObjectKeys(node)
+  of JArray:
+    if node.len == 0:
+      "array[0]"
+    elif node[0].kind == JObject:
+      "array[" & $node.len & "] of " & summarizeObjectKeys(node[0])
+    else:
+      "array[" & $node.len & "] of " & jsonKindLabel(node[0])
+  else:
+    jsonKindLabel(node)
+
+proc describeJsonStructure*(node: JsonNode, maxKeys = 20): JsonNode =
+  if node.isNil:
+    return %"null"
+  if node.kind == JObject:
+    var obj = newJObject()
+    var count = 0
+    for k, v in node.pairs:
+      if count >= maxKeys:
+        obj["..."] = %("+" & $(node.len - maxKeys) & " more keys")
+        break
+      obj[k] = %describeJsonValue(v)
+      inc count
+    return obj
+  %describeJsonValue(node)
+
+proc formatWebFetchResponse*(rawUrl: string, status: int, contentTypeIn, lastMod, rawBody,
+                             responseTypeIn, selectExpr: string, maxChars: int,
+                             fetchedAtIn = ""): tuple[ok: bool, output: ToolOutput, errMsg: string] =
+  let contentType = contentTypeIn.toLowerAscii().strip()
+  let responseType = if responseTypeIn.strip().len > 0: responseTypeIn.toLowerAscii().strip() else: "auto"
+  let fetchedAt = if fetchedAtIn.len > 0: fetchedAtIn else: now().utc().format("yyyy-MM-dd'T'HH:mm:ss'Z'")
+  if status == 401 or status == 403:
+    let msg = "HTTP " & $status & " fetching " & rawUrl &
+      "\n[hint] Source returned HTTP " & $status & " (unauthorized/forbidden). Try another legitimate public source instead of retrying unchanged."
+    return (false, errorOutput(msg), "HTTP " & $status)
+  if status == 404:
+    let msg = "HTTP 404 fetching " & rawUrl &
+      "\n[hint] Endpoint not found; a missing API path does not prove absence. Verify via an alternative official page, feed, or web_search before asserting non-existence."
+    return (false, errorOutput(msg), "HTTP 404")
+  if status < 200 or status >= 300:
+    let msg = "HTTP " & $status & " fetching " & rawUrl
+    return (false, errorOutput(msg), "HTTP " & $status)
+
+  let trimmedBody = rawBody.strip()
+  let isJsonCt = "json" in contentType
+  let isHtmlCt = "html" in contentType
+  let isXmlCt = ("xml" in contentType) and not isHtmlCt
+  let looksJsonBody = trimmedBody.len > 0 and trimmedBody[0] in {'{', '['}
+  let shouldTryJson =
+    if responseType == "json":
+      true
+    elif responseType in ["html", "text"]:
+      false
+    else:
+      if isJsonCt:
+        true
+      elif isHtmlCt or isXmlCt:
+        false
+      else:
+        looksJsonBody
+
+  var fallbackNote = ""
+  if shouldTryJson:
+    try:
+      let parsedJson = parseJson(rawBody)
+      var selected = parsedJson
+      if selectExpr.len > 0:
+        let selOpt = selectJsonPath(parsedJson, selectExpr)
+        if selOpt.isNone:
+          let rawEncoded = $parsedJson
+          let previewLimit = min(maxChars, 2000)
+          let previewNode =
+            if rawEncoded.len <= previewLimit:
+              parsedJson
+            else:
+              %(rawEncoded[0 ..< utf8BoundaryBefore(rawEncoded, previewLimit)] & "... [truncated]")
+          let envelope = %*{
+            "status": status,
+            "source": rawUrl,
+            "fetched_at": fetchedAt,
+            "selector_matched": false,
+            "selector": selectExpr,
+            "structure": describeJsonStructure(parsedJson),
+            "preview": previewNode,
+            "hint": "Selector '" & selectExpr & "' did not match. Supported syntax: a.b, arr[0:5], a,b, [a,b], arr[0:5].[a,b], arr[0:5].{alias:path}."
+          }
+          if lastMod.len > 0:
+            envelope["last_modified"] = %lastMod
+          return (true, okTextOutput($envelope), "")
+        selected = selOpt.get()
+      let encoded = $selected
+      let truncated = encoded.len > maxChars
+      if not truncated:
+        let envelope = %*{
+          "status": status,
+          "truncated": false,
+          "source": rawUrl,
+          "fetched_at": fetchedAt,
+          "data": selected
+        }
+        if lastMod.len > 0:
+          envelope["last_modified"] = %lastMod
+        if selected.kind == JArray and selected.len == 0:
+          envelope["hint"] = %"Endpoint returned an empty list []. Do not treat an empty API response alone as proof of absence; verify against an alternative official page, feed, or web_search before asserting non-existence."
+        return (true, okTextOutput($envelope), "")
+      let cut = encoded[0 ..< utf8BoundaryBefore(encoded, maxChars)]
+      return (true, okTextOutput("URL: " & rawUrl & "\nStatus: " & $status & "\nFetched-At: " & fetchedAt &
+        "\nTruncated: true\n\n" & cut &
+        "\n[truncated; pass a narrower `select` (e.g. \"data[0:5].[a,b]\") or larger `max_chars` to read complete data]"), "")
+    except CatchableError as e:
+      if responseType == "json":
+        let msg = "response from " & rawUrl & " is not valid JSON: " & e.msg
+        return (false, errorOutput(msg), msg)
+      if selectExpr.len > 0:
+        fallbackNote = "Ignored JSON select '" & selectExpr & "' because response is not valid JSON; returned text instead."
+  elif selectExpr.len > 0 and responseType == "auto":
+    let ctLabel = if contentType.len > 0: contentType else: "non-JSON"
+    fallbackNote = "Ignored JSON select '" & selectExpr & "' because Content-Type is " & ctLabel & "; returned extracted text instead."
+
+  let lowerTrimmed = trimmedBody.toLowerAscii()
+  let isHtml = responseType == "html" or
+    (responseType == "auto" and (isHtmlCt or lowerTrimmed.startsWith("<!doctype html") or lowerTrimmed.startsWith("<html")))
+  let text = if isHtml: stripHtmlToText(rawBody) else: trimmedBody
+  let truncated = text.len > maxChars
+  let shown = if truncated: text[0 ..< utf8BoundaryBefore(text, maxChars)] else: text
+  var header = "URL: " & rawUrl & "\nStatus: " & $status & "\nFetched-At: " & fetchedAt &
+    "\nTruncated: " & $truncated
+  if contentType.len > 0:
+    header.add("\nContent-Type: " & contentType)
+  if lastMod.len > 0:
+    header.add("\nLast-Modified: " & lastMod)
+  if fallbackNote.len > 0:
+    header.add("\nNote: " & fallbackNote)
+  header.add("\n\n" & shown)
+  if truncated:
+    header.add("\n[truncated; increase max_chars if more content is needed]")
+  (true, okTextOutput(header), "")
+
 proc fetchSingleUrl(rawUrl, responseType, selectExpr: string, timeoutMs, maxChars: int): tuple[ok: bool, output: ToolOutput, errMsg: string] =
   let parsed = parseUri(rawUrl)
   if parsed.scheme.toLowerAscii() notin ["http", "https"]:
@@ -1941,71 +2249,29 @@ proc fetchSingleUrl(rawUrl, responseType, selectExpr: string, timeoutMs, maxChar
 
   let client = newProxiedHttpClient(rawUrl, timeoutMs)
   defer: client.close()
-  client.headers = newHttpHeaders({
-    "Accept": if responseType == "json" or selectExpr.len > 0:
+  let acceptHeader =
+    if responseType == "json":
       "application/json,text/plain;q=0.8,*/*;q=0.5"
+    elif responseType == "auto" and selectExpr.len > 0:
+      "application/json,text/html;q=0.8,application/xml;q=0.8,text/plain;q=0.8,*/*;q=0.5"
     else:
-      "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5",
+      "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5"
+  client.headers = newHttpHeaders({
+    "Accept": acceptHeader,
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"
   })
   try:
     let resp = client.get(rawUrl)
-    let status = resp.code.int
-    let contentType = resp.headers.getOrDefault("content-type").toLowerAscii()
-    let lastMod = resp.headers.getOrDefault("last-modified")
-    let fetchedAt = now().utc().format("yyyy-MM-dd'T'HH:mm:ss'Z'")
-    if status == 401 or status == 403:
-      let msg = "HTTP " & $status & " fetching " & rawUrl &
-        "\n[hint] Source returned HTTP " & $status & " (unauthorized/forbidden). Try another legitimate public source instead of retrying unchanged."
-      return (false, errorOutput(msg), "HTTP " & $status)
-    if status < 200 or status >= 300:
-      let msg = "HTTP " & $status & " fetching " & rawUrl
-      return (false, errorOutput(msg), "HTTP " & $status)
-    let rawBody = resp.body
-    let looksJson = responseType == "json" or selectExpr.len > 0 or ("json" in contentType)
-    if looksJson and responseType notin ["html", "text"]:
-      try:
-        let parsedJson = parseJson(rawBody)
-        var selected = parsedJson
-        if selectExpr.len > 0:
-          let selOpt = selectJsonPath(parsedJson, selectExpr)
-          if selOpt.isNone:
-            let msg = "JSON selector '" & selectExpr & "' did not match response from " & rawUrl
-            return (false, errorOutput(msg), msg)
-          selected = selOpt.get()
-        let encoded = $selected
-        let truncated = encoded.len > maxChars
-        if not truncated:
-          let envelope = %*{
-            "status": status,
-            "truncated": false,
-            "source": rawUrl,
-            "fetched_at": fetchedAt,
-            "data": selected
-          }
-          if lastMod.len > 0:
-            envelope["last_modified"] = %lastMod
-          return (true, okTextOutput($envelope), "")
-        let cut = encoded[0 ..< utf8BoundaryBefore(encoded, maxChars)]
-        return (true, okTextOutput("URL: " & rawUrl & "\nStatus: " & $status & "\nFetched-At: " & fetchedAt &
-          "\nTruncated: true\n\n" & cut &
-          "\n[truncated; pass a narrower `select` (e.g. \"data[0:5]\") or larger `max_chars` to read complete data]"), "")
-      except CatchableError as e:
-        if responseType == "json" or selectExpr.len > 0:
-          let msg = "response from " & rawUrl & " is not valid JSON: " & e.msg
-          return (false, errorOutput(msg), msg)
-    let isHtml = responseType == "html" or (responseType == "auto" and ("html" in contentType or rawBody.strip().toLowerAscii().startsWith("<!doctype html") or rawBody.strip().toLowerAscii().startsWith("<html")))
-    let text = if isHtml: stripHtmlToText(rawBody) else: rawBody.strip()
-    let truncated = text.len > maxChars
-    let shown = if truncated: text[0 ..< utf8BoundaryBefore(text, maxChars)] else: text
-    var header = "URL: " & rawUrl & "\nStatus: " & $status & "\nFetched-At: " & fetchedAt &
-      "\nTruncated: " & $truncated
-    if lastMod.len > 0:
-      header.add("\nLast-Modified: " & lastMod)
-    header.add("\n\n" & shown)
-    if truncated:
-      header.add("\n[truncated; increase max_chars if more content is needed]")
-    (true, okTextOutput(header), "")
+    formatWebFetchResponse(
+      rawUrl = rawUrl,
+      status = resp.code.int,
+      contentTypeIn = resp.headers.getOrDefault("content-type"),
+      lastMod = resp.headers.getOrDefault("last-modified"),
+      rawBody = resp.body,
+      responseTypeIn = responseType,
+      selectExpr = selectExpr,
+      maxChars = maxChars
+    )
   except CatchableError as e:
     let msg = "web_fetch failed for " & rawUrl & ": " & e.msg
     (false, errorOutput(msg), e.msg)
@@ -2162,16 +2428,16 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
   ## Register all built-in coding agent tools into reg.
   reg.tools["read"] = AgentTool(
     name: "read",
-    description: "Read the contents of a file (text or PNG/JPG/GIF/WebP image). Text output is capped at 2000 lines or 50KB; use offset (1-indexed) and limit for large files.",
+    description: "Read the contents of a file (text or PNG/JPG/GIF/WebP image). Text output is capped at 2000 lines or 50KB; use offset (1-indexed) and limit for large files. Attempt reading a named primary file directly rather than listing the directory first.",
     snippet: "Read file contents",
-    guidelines: @["Use read to examine files instead of shell commands like cat, head, tail, or sed; for JSON use select to extract only requested fields (preview limited to 8 KiB)."],
+    guidelines: @["Use read to examine files instead of shell commands like cat, head, tail, or sed; for JSON use select to extract only requested fields (preview limited to 8 KiB). When a primary file path is given (even with a fallback if missing), call read on it directly rather than ls first; stop after confirming the relevant file instead of reading unrelated files."],
     exposure: teDirect,
     namespace: "builtin",
     parameters: %*{
       "type": "object",
       "properties": {
         "path": { "type": "string", "description": "Path to the file to read (relative or absolute)" },
-        "select": { "type": "string", "description": "JSON index, field or slice such as [4].title or data[0:5].title instead of line ranges" },
+        "select": { "type": "string", "description": "JSON selector supporting paths, slices, and multi-field projections: [4].title, a,b, [a,b], data[0:5].[a,b], or data[0:5].{alias:path}" },
         "offset": { "type": "integer", "description": "1-indexed line number to start reading from" },
         "limit": { "type": "integer", "description": "Maximum number of lines to read" }
       },
@@ -2314,9 +2580,9 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
 
   reg.tools["grep"] = AgentTool(
     name: "grep",
-    description: "Search file contents for a regex or literal string pattern. Uses ripgrep when installed with a built-in pure-Nim fallback.",
+    description: "Search file contents for a regex or literal string pattern. Uses ripgrep when installed with a built-in pure-Nim fallback. When a match already surfaces the exact answer in a relevant file, stop after confirming that single file.",
     snippet: "Search file contents for patterns",
-    guidelines: @["Use grep instead of shell grep/rg to search file contents."],
+    guidelines: @["Use grep instead of shell grep/rg to search file contents. Once grep surfaces the exact answer in a relevant file, stop after confirming that file instead of speculatively reading unrelated config or doc files."],
     exposure: teDirect,
     namespace: "builtin",
     parameters: %*{
@@ -2337,9 +2603,9 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
 
   reg.tools["find"] = AgentTool(
     name: "find",
-    description: "Find files in the workspace matching a glob pattern (`*`, `?`, `**`).",
+    description: "Find files in the workspace matching a glob pattern (`*`, `?`, `**`). Skip find when an explicit or primary file path is already known.",
     snippet: "Find files by glob pattern",
-    guidelines: @["Use find instead of shell find to locate files by glob pattern."],
+    guidelines: @["Use find instead of shell find to locate files by glob pattern; skip it when an explicit or primary file path is already known."],
     exposure: teDirect,
     namespace: "builtin",
     parameters: %*{
@@ -2356,9 +2622,9 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
 
   reg.tools["ls"] = AgentTool(
     name: "ls",
-    description: "List directory entries sorted alphabetically with '/' appended to directories.",
+    description: "List directory entries sorted alphabetically with '/' appended to directories. Skip ls when you already have an explicit or primary file path to read directly.",
     snippet: "List directory contents",
-    guidelines: @["Use ls instead of shell ls to inspect directory contents."],
+    guidelines: @["Use ls instead of shell ls to inspect directory contents, and skip it when an explicit or primary file path can be read directly."],
     exposure: teDirect,
     namespace: "builtin",
     parameters: %*{
@@ -2416,9 +2682,12 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
 
   reg.tools["web_fetch"] = AgentTool(
     name: "web_fetch",
-    description: "Fetch one public HTTP(S) URL or race multiple candidate URLs concurrently (returning the first valid 2xx response in a single call). Returns structured JSON (with optional path/slice selection) or readable text from HTML, plus fetched_at/last_modified freshness metadata.",
+    description: "Fetch one public HTTP(S) URL or race multiple candidate URLs concurrently via urls (returning the first valid 2xx response in a single call). Auto-detects Content-Type (JSON, HTML, XML, or plain text) when response_type is omitted; supports JSON select expressions (a.b, a,b, [a,b], items[0:5].[a,b], items[0:5].{alias:path}) with structure/preview fallback on miss, plus fetched_at/last_modified freshness metadata.",
     snippet: "Fetch one or more public HTTP(S) URLs concurrently with JSON selection and freshness metadata",
-    guidelines: @["Use web_fetch for public URLs; when an endpoint might return 401/403 or fail, pass 2-4 candidate URLs in `urls` to race them in one call instead of probing sequentially. Use `select` (e.g. data[0:5]) to extract JSON fields cleanly."],
+    guidelines: @[
+      "Use web_fetch for public URLs. Batch candidate/fallback URLs in a single `urls` call (2-4 URLs) instead of sequential probes, and batch independent single-URL web_fetch calls in parallel in one turn.",
+      "Use `select` for focused JSON extraction (`a.b`, `a,b`, `[a,b]`, `items[0:5].[a,b]`, `items[0:5].{alias:path}`). Avoid redundant full-document re-fetches when a focused request already returned the needed answer."
+    ],
     exposure: teDirect,
     readOnly: true,
     namespace: "builtin",
@@ -2426,9 +2695,9 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
       "type": "object",
       "properties": {
         "url": { "type": "string", "description": "Absolute http:// or https:// URL" },
-        "urls": { "type": "array", "items": { "type": "string" }, "description": "Optional list of candidate public URLs to fetch concurrently; returns the first HTTP 2xx response" },
-        "response_type": { "type": "string", "enum": ["auto", "json", "text", "html"], "description": "Expected response handling (default auto)" },
-        "select": { "type": "string", "description": "Optional JSON path/slice selector such as 'data[0:5]' or 'data[0:5].title'" },
+        "urls": { "type": "array", "items": { "type": "string" }, "description": "Optional list of candidate public URLs to race concurrently in one call (prefer batching 2-4 candidates instead of sequential calls); returns the first HTTP 2xx response" },
+        "response_type": { "type": "string", "enum": ["auto", "json", "text", "html"], "description": "Expected response handling (default auto; detects JSON/HTML/XML/text from Content-Type without forcing JSON on non-JSON responses)" },
+        "select": { "type": "string", "description": "Optional JSON selector: path (a.b), slice (items[0:5]), comma paths (a,b), bracket list ([a,b] or items[0:5].[a,b]), or object projection (items[0:5].{alias:path}). Ignored for non-JSON in auto mode; returns structure/preview fallback on miss." },
         "timeout_ms": { "type": "integer", "description": "Request timeout in milliseconds (1000-60000, default 8000, capped at 4000 per candidate for multiple URLs)" },
         "max_chars": { "type": "integer", "description": "Max characters to return (default 20000)" }
       }
