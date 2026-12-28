@@ -314,8 +314,22 @@ proc opGetRewindPlan*(rt: AgentRuntime, entryId: string): SessionOpResult[Rewind
   except CatchableError as e:
     opErr[RewindPlan](soekInternal, e.msg)
 
+proc opPreviewRewind*(rt: AgentRuntime, entryId: string): SessionOpResult[RewindPreview] =
+  if entryId.len == 0:
+    return opErr[RewindPreview](soekInvalidArgs, "entryId is required")
+  if not rt.session.indexById.hasKey(entryId):
+    return opErr[RewindPreview](soekNotFound, "Unknown session entry: " & entryId)
+  let storeOpt = openFileSnapshotStore(rt.session)
+  if storeOpt.isNone:
+    return opOk(RewindPreview(targetEntryId: entryId, canRewind: true))
+  try:
+    opOk(previewRewind(rt.session, storeOpt.get, entryId))
+  except CatchableError as e:
+    opErr[RewindPreview](soekInternal, e.msg)
+
 proc opRewindSession*(rt: AgentRuntime, entryId: string,
-                      moveFiles = true, force = false, dryRun = false):
+                      moveFiles = true, force = false, dryRun = false,
+                      moveBranch = true):
     SessionOpResult[RewindResult] =
   if entryId.len == 0:
     return opErr[RewindResult](soekInvalidArgs, "entryId is required")
@@ -325,7 +339,7 @@ proc opRewindSession*(rt: AgentRuntime, entryId: string,
     return opErr[RewindResult](soekUnavailable, "Cannot rewind workspace files in read-only sandbox mode")
   try:
     let outcome = executeRewind(rt.session, entryId,
-      moveFiles = moveFiles, force = force, dryRun = dryRun)
+      moveFiles = moveFiles, force = force, dryRun = dryRun, moveBranch = moveBranch)
     if outcome.result.branchMoved:
       rt.restoreSessionState()
     opOk(outcome.result)

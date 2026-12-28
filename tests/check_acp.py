@@ -198,10 +198,32 @@ def main():
                          "params": {"protocolVersion": 1, "_meta": {"niya": {"questions": True}}}})
             response, _ = wait_response(client, 1)
             assert response["result"]["protocolVersion"] == 1, response
+            assert response["result"]["agentCapabilities"]["loadSession"] is True, response
+            assert response["result"]["agentCapabilities"]["promptCapabilities"]["embeddedContext"] is True, response
+            client.send({"jsonrpc": "2.0", "id": 10, "method": "authenticate",
+                         "params": {"methodId": "none"}})
+            auth_resp, _ = wait_response(client, 10)
+            assert "result" in auth_resp, auth_resp
             client.send({"jsonrpc": "2.0", "id": 2, "method": "session/new",
                          "params": {"cwd": str(workspace), "mcpServers": []}})
             response, _ = wait_response(client, 2)
             session_id = response["result"]["sessionId"]
+            assert "modes" in response["result"] and "configOptions" in response["result"], response
+            client.send({"jsonrpc": "2.0", "id": 11, "method": "session/list",
+                         "params": {"cwd": str(workspace)}})
+            list_resp, _ = wait_response(client, 11)
+            assert any(s["sessionId"] == session_id for s in list_resp["result"]["sessions"]), list_resp
+            client.send({"jsonrpc": "2.0", "id": 12, "method": "session/set_mode",
+                         "params": {"modeId": "auto"}})
+            mode_resp, _ = wait_response(client, 12)
+            assert mode_resp["result"]["modeId"] == "auto", mode_resp
+            client.send({"jsonrpc": "2.0", "id": 13, "method": "session/set_config_option",
+                         "params": {"configId": "thought_level", "value": "off"}})
+            cfg_resp, _ = wait_response(client, 13)
+            assert "configOptions" in cfg_resp["result"], cfg_resp
+            client.send({"jsonrpc": "2.0", "id": 14, "method": "_niya/doctor", "params": {}})
+            doc_resp, _ = wait_response(client, 14)
+            assert len(doc_resp["result"]["checks"]) >= 1, doc_resp
             client.send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
                          "params": {"sessionId": session_id,
                                     "prompt": [{"type": "text", "text": "hello"}]}})
@@ -234,8 +256,12 @@ def main():
 
             client.send({"jsonrpc": "2.0", "id": 5, "method": "session/load",
                          "params": {"sessionId": session_id, "cwd": str(workspace)}})
-            response, _ = wait_response(client, 5)
+            response, load_notifs = wait_response(client, 5)
             assert "result" in response, response
+            assert any(f.get("params", {}).get("update", {}).get("sessionUpdate") == "user_message_chunk"
+                       for f in load_notifs), load_notifs
+            assert any(f.get("params", {}).get("update", {}).get("sessionUpdate") == "agent_message_chunk"
+                       for f in load_notifs), load_notifs
 
             client.send({"jsonrpc": "2.0", "id": 6, "method": "nope", "params": {}})
             response, _ = wait_response(client, 6)

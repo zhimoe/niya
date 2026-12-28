@@ -7,7 +7,11 @@ import ./types
 
 const
   ProjectConfigDirName* = ".pi"
-  DefaultBuiltInTools* = @["read", "bash", "edit", "write", "grep", "find", "ls", "web_fetch", "web_search", "ask_question"]
+  DefaultBuiltInTools* = @[
+    "read", "bash", "edit", "write", "apply_patch", "delete_file", "move_file",
+    "grep", "find", "ls", "git_status", "git_diff", "git_log",
+    "web_fetch", "web_search", "memory", "search_sessions", "ask_question"
+  ]
   BrowserModes* = ["auto-connect", "profile", "cdp", "isolated"]
 
 type
@@ -20,6 +24,8 @@ type
     enabled*: bool
     reserveTokens*: int
     keepRecentTokens*: int
+    compactMaxTokens*: int
+    maxOutputTokensBoost*: int
 
   RetrySettings* = object
     enabled*: bool
@@ -119,6 +125,7 @@ type
     prompts*: seq[string]
     additionalDirs*: seq[string]
     enableSkillCommands*: bool
+    shellSnapshots*: bool
     securityMode*: SecurityMode
 
   CredentialKind* = enum
@@ -386,7 +393,8 @@ proc defaultSettings*(): NiyaSettings =
     lsp: LspSettings(enabled: false, timeoutMs: 2500, servers: initOrderedTable[string, LspServerConfig]()),
     browser: BrowserSettings(mode: "auto-connect", headed: false, cdp: "", profileDir: "", executablePath: ""),
     sessionDir: "",
-    compaction: CompactionSettings(enabled: true, reserveTokens: 16384, keepRecentTokens: 20000),
+    compaction: CompactionSettings(enabled: true, reserveTokens: 16384, keepRecentTokens: 20000,
+      compactMaxTokens: 8192, maxOutputTokensBoost: 8192),
     httpProxy: "",
     httpIdleTimeoutMs: 300_000,
     retry: RetrySettings(enabled: true, maxRetries: 3, baseDelayMs: 2000, maxDelayMs: 60_000,
@@ -398,6 +406,7 @@ proc defaultSettings*(): NiyaSettings =
     skills: @[],
     prompts: @[],
     enableSkillCommands: true,
+    shellSnapshots: false,
     securityMode: smAuto
   )
 
@@ -593,6 +602,11 @@ proc mergeSettingsNode*(s: var NiyaSettings, node: JsonNode, baseDir: string, is
     assignBool(comp, "enabled", s.compaction.enabled)
     assignInt(comp, "reserveTokens", s.compaction.reserveTokens, 0)
     assignInt(comp, "keepRecentTokens", s.compaction.keepRecentTokens, 0)
+    assignInt(comp, "compactMaxTokens", s.compaction.compactMaxTokens, 512, 32768)
+    assignInt(comp, "maxOutputTokensBoost", s.compaction.maxOutputTokensBoost, 0, 32768)
+
+  if isUserScope:
+    assignBool(node, "shellSnapshots", s.shellSnapshots)
 
   if node.hasKey("httpIdleTimeoutMs"):
     let t = node["httpIdleTimeoutMs"]

@@ -1,13 +1,16 @@
 # Content-addressed before/after snapshots stored beside a Pi JSONL session.
 # The JSONL stays Pi-compatible; snapshots live under <session>.jsonl.files/.
 
-import std/[json, options, os, strutils, tempfiles]
+import std/[json, options, os, strutils, tables, tempfiles]
 import ./[types, session, trust, sha256, utf8, storage_paths]
 
 const
   FileSnapshotFormatVersion* = 1
   SnapshotBlobDir = "blobs"
   SnapshotIndexName = "index.jsonl"
+  ShellSnapshotMaxFiles* = 10_000
+  ShellSnapshotMaxFileBytes* = 4 * 1024 * 1024
+  ShellSnapshotMaxTotalBytes* = 32 * 1024 * 1024
 
 type
   FileChangeRecord* = object
@@ -344,3 +347,109 @@ proc clearRewindJournal*(store: FileSnapshotStore) =
       removeFile(storagePath(store.journalPath))
   except CatchableError:
     discard
+
+type
+  ShellSnapshotEntry* = object
+    path*: string
+    rel*: string
+    content*: string
+    mode*: int
+
+  ShellWorkspaceSnapshot* = object
+    cwd*: string
+    files*: Table[string, ShellSnapshotEntry]
+    truncated*: bool
+    reason*: string
+
+const ShellSnapshotSkipDirs = [
+  ".git", ".pi", "node_modules", "target", ".venv", "venv",
+  "dist", "build", ".cache", "vendor", "__pycache__", "zig-out", ".zig-cache"
+]
+
+proc isLikelyReadOnlyShellCommand*(cmd: string): bool =
+  let trimmed = cmd.strip().toLowerAscii()
+  if trimmed.len == 0:
+    return true
+  if ">" in trimmed or "tee " in trimmed or "rm " in trimmed or "mv " in trimmed or "cp " in trimmed:
+    return false
+  let first = trimmed.splitWhitespace()[0]
+  first in ["ls", "cat", "head", "tail", "pwd", "echo", "printf", "wc", "stat", "file", "which", "type", "env", "uname"]
+
+proc captureShellSnapshotBefore*(cwd: string, security: SecurityPolicy = nil): ShellWorkspaceSnapshot =
+  ## Scan workspace files within bounded limits before running a mutating shell command.
+  result.cwd = cwd
+  result.files = initTable[string, ShellSnapshotEntry]()
+  if cwd.len == 0 or not dirExists(cwd):
+    return
+  let rootCanon = safeCanonicalPath(cwd)
+  var fileCount = 0
+  var totalBytes = 0
+  var dirStack: seq[string] = @[rootCanon]
+
+  while dirStack.len > 0 and not result.truncated:
+    let dir = dirStack.pop()
+    for kind, path in walkDir(dir):
+      if result.truncated: break
+      let name = extractFilename(path)
+      let nameLow = name.toLowerAscii()
+      if kind in {pcLinkToFile, pcLinkToDir}:
+        continue
+      if kind == pcDir:
+        if nameLow in ShellSnapshotSkipDirs:
+          continue
+        dirStack.add(path)
+      elif kind == pcFile:
+        if nameLow == ".env" or nameLow.startsWith(".env."):
+          continue
+        if not security.isNil and security.isSensitivePath(path).sensitive:
+          continue
+        inc fileCount
+        if fileCount > ShellSnapshotMaxFiles:
+          result.truncated = true
+          result.reason = "workspace exceeds " & $ShellSnapshotMaxFiles & " files"
+          break
+        try:
+          let sz = getFileSize(path)
+          if sz > ShellSnapshotMaxFileBytes:
+            continue
+          if totalBytes + int(sz) > ShellSnapshotMaxTotalBytes:
+            result.truncated = true
+            result.reason = "workspace exceeds 32 MiB snapshot budget"
+            break
+          let data = readFile(path)
+          totalBytes += data.len
+          let canon = safeCanonicalPath(path)
+          let rel = relToCwd(rootCanon, canon)
+          if rel.len > 0:
+            result.files[rel] = ShellSnapshotEntry(
+              path: canon, rel: rel, content: data, mode: fileModeBits(canon)
+            )
+        except CatchableError:
+          discard
+
+proc diffShellSnapshotAfter*(before: ShellWorkspaceSnapshot, security: SecurityPolicy = nil):
+    tuple[mutations: seq[FileMutation], unavailableReason: string] =
+  if before.truncated:
+    return (@[], before.reason)
+  let after = captureShellSnapshotBefore(before.cwd, security)
+  if after.truncated:
+    return (@[], after.reason)
+  for rel, bEntry in before.files.pairs:
+    if not after.files.hasKey(rel):
+      result.mutations.add(FileMutation(
+        path: bEntry.path, displayPath: rel,
+        before: some(bEntry.content), after: none(string), mode: bEntry.mode
+      ))
+    else:
+      let aEntry = after.files[rel]
+      if aEntry.content != bEntry.content:
+        result.mutations.add(FileMutation(
+          path: aEntry.path, displayPath: rel,
+          before: some(bEntry.content), after: some(aEntry.content), mode: aEntry.mode
+        ))
+  for rel, aEntry in after.files.pairs:
+    if not before.files.hasKey(rel):
+      result.mutations.add(FileMutation(
+        path: aEntry.path, displayPath: rel,
+        before: none(string), after: some(aEntry.content), mode: aEntry.mode
+      ))

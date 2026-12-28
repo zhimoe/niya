@@ -1,15 +1,18 @@
 # Model Context Protocol (MCP) client: stdio & streamable HTTP transports, mcp.json config, tools, and resources.
 
-import std/[asyncdispatch, asyncstreams, base64, hashes, httpclient, json, locks, monotimes, options, os, osproc, sets, streams, strtabs, strutils, tables, tempfiles, times]
+import std/[algorithm, asyncdispatch, asyncstreams, atomics, base64, hashes, httpclient, json, locks, monotimes, options, os, osproc, sets, streams, strtabs, strutils, tables, tempfiles, times, uri]
 when defined(windows):
   import std/winlean
 else:
   import std/posix
-import ./[types, config, provider, tools, trust, utf8, mcp_oauth, release_info]
+import ./[types, config, provider, tools, trust, taint, utf8, mcp_oauth, release_info]
 
 const
-  McpProtocolVersion* = "2025-03-26"
+  McpProtocolVersion* = "2025-06-18"
   McpToolMaxTextBytes* = 20 * 1024
+  MaxMcpServerInstructChars* = 4096
+  MaxMcpTotalInstructChars* = 12288
+  MaxMcpImagesBase64Bytes* = 11_184_810 # ~8 MiB raw image budget
 
 type
   McpAbortError = object of IOError
@@ -26,6 +29,7 @@ type
   McpTransportKind* = enum
     mtkStdio = "stdio"
     mtkHttp = "streamable-http"
+    mtkSse = "sse"
 
   McpServerConfig* = object
     name*: string
@@ -47,6 +51,7 @@ type
 
   McpConnectionState* = enum
     mcsIdle = "idle"
+    mcsConnecting = "connecting"
     mcsConnected = "connected"
     mcsFailed = "failed"
     mcsDisabled = "disabled"
@@ -69,9 +74,11 @@ type
     serverVersion*: string
     instructions*: string
     hasResources*: bool
+    hasPrompts*: bool
     supportsToolsListChanged*: bool
     toolsListChanged*: bool
     resourcesListChanged*: bool
+    promptsListChanged*: bool
     remoteTools*: seq[McpRemoteTool]
     nextReqId*: int
     rpcLock*: Lock
@@ -80,8 +87,9 @@ type
     process*: Process
     stdoutBuf*: string
     stderrTail*: string
-    # Streamable HTTP state
+    # Streamable HTTP / Legacy SSE state
     httpSessionId*: string
+    ssePostUrl*: string
     protocolVersion: string
     resolvedHeaders*: Table[string, string]
     proxyUrl*: string
@@ -100,7 +108,17 @@ type
     security*: SecurityPolicy
     toolOverrides*: seq[seq[string]]
     resourcesRegistered*: bool
+    promptsRegistered*: bool
     lazyDirectTools*: HashSet[string]
+    bgPending*: Atomic[int]
+    bgThreads*: seq[Thread[McpBgConnectJob]]
+    bgStarted*: bool
+
+  McpBgConnectJob = object
+    sess: McpServerSession
+    cfg: ConfigBundle
+    security: SecurityPolicy
+    pendingCounter: ptr Atomic[int]
 
 when defined(windows):
   proc peekPipeMcp(
@@ -188,8 +206,8 @@ proc mergeMcpFile(
     let hasUrl = entry.hasKey("url") and entry["url"].kind == JString
     let rawType = entry{"type"}.getStr("").toLowerAscii()
 
-    if rawType == "sse":
-      diagnostics.add("MCP server '" & rawName & "': legacy SSE transport is unsupported; use streamable HTTP (`url`) instead.")
+    if rawType == "sse" and not hasUrl:
+      diagnostics.add("MCP server '" & rawName & "' with type 'sse' requires a `url`.")
       continue
 
     # Project override without command/url/type patches enabled / exposure / toolExposure on existing user server
@@ -211,7 +229,7 @@ proc mergeMcpFile(
       diagnostics.add("MCP server '" & rawName & "' in " & path & " requires either `command` (stdio) or `url` (streamable HTTP).")
       continue
 
-    let tkind = if hasCmd: mtkStdio else: mtkHttp
+    let tkind = if hasCmd: mtkStdio elif rawType == "sse": mtkSse else: mtkHttp
     var args: seq[string] = @[]
     if entry.hasKey("args") and entry["args"].kind == JArray:
       for a in entry["args"].items:
@@ -363,8 +381,10 @@ proc saveMcpServerEntry*(mcpFilePath: string, srv: McpServerConfig) =
       var e = newJObject()
       for k, v in srv.envRaw.pairs: e[k] = %v
       entry["env"] = e
-  of mtkHttp:
+  of mtkHttp, mtkSse:
     entry["url"] = %srv.url
+    if srv.transportKind == mtkSse:
+      entry["type"] = %"sse"
     if srv.headersRaw.len > 0:
       var h = newJObject()
       for k, v in srv.headersRaw.pairs: h[k] = %v
@@ -426,7 +446,7 @@ proc drainStderr(sess: McpServerSession) =
     sess.stderrTail = sess.stderrTail[sess.stderrTail.len - 8192 .. ^1]
 
 proc handleServerNotification(sess: McpServerSession, msg: JsonNode) =
-  ## Track server-initiated notifications so the manager can refresh dynamic tools.
+  ## Track server-initiated notifications so the manager can refresh dynamic tools/resources/prompts.
   if msg.isNil or msg.kind != JObject:
     return
   case msg{"method"}.getStr("")
@@ -434,6 +454,8 @@ proc handleServerNotification(sess: McpServerSession, msg: JsonNode) =
     sess.toolsListChanged = true
   of "notifications/resources/list_changed":
     sess.resourcesListChanged = true
+  of "notifications/prompts/list_changed":
+    sess.promptsListChanged = true
   else:
     discard
 
@@ -750,8 +772,65 @@ proc waitForMcpHttp[T](future: Future[T], deadline: MonoTime, abort: AbortFlag):
     discard waitFor withTimeout(future, min(50, remaining))
   future.read()
 
+proc sameMcpOrigin*(baseUrl, targetUrl: string): bool =
+  ## Enforce strict same-origin matching for legacy SSE endpoint discovery to block cross-origin hijacking.
+  let b = webFetchOrigin(baseUrl)
+  let t = webFetchOrigin(targetUrl)
+  b.len > 0 and t.len > 0 and b == t
+
+proc discoverLegacySseEndpoint(sess: McpServerSession, abort: AbortFlag): string =
+  ## Open GET SSE stream on legacy SSE server, read `event: endpoint`, resolve relative URL, and verify same-origin.
+  var proxy: Proxy = nil
+  if sess.proxyUrl.len > 0:
+    proxy = newProxy(sess.proxyUrl)
+  markThreadUsedAsyncDispatcher()
+  let client = when defined(ssl):
+    newAsyncHttpClient(maxRedirects = 0, userAgent = "niya-mcp-client/" & NiyaVersion,
+      sslContext = acquireThreadSslContext(sess.config.url, sess.proxyUrl), proxy = proxy)
+  else:
+    newAsyncHttpClient(maxRedirects = 0, userAgent = "niya-mcp-client/" & NiyaVersion, proxy = proxy)
+  defer: client.close()
+  var hdrs = newHttpHeaders()
+  hdrs["Accept"] = "text/event-stream"
+  for k, v in sess.resolvedHeaders.pairs: hdrs[k] = v
+  let token = loadOAuthToken(sess.oauthFile).accessToken
+  if token.len > 0: hdrs["Authorization"] = "Bearer " & token
+  let deadline = getMonoTime() + initDuration(seconds = min(15, sess.config.timeoutSec))
+  let resp = waitForMcpHttp(client.request(sess.config.url, httpMethod = HttpGet, headers = hdrs), deadline, abort)
+  let code = resp.code.int
+  if code < 200 or code >= 300:
+    raise newException(IOError, "Legacy SSE endpoint discovery returned HTTP " & $code)
+  var rawBody = ""
+  var curEvent = ""
+  while true:
+    let (more, chunk) = waitForMcpHttp(resp.bodyStream.read(), deadline, abort)
+    if chunk.len > 0:
+      rawBody.add(chunk)
+      for rawLine in rawBody.replace("\r\n", "\n").split('\n'):
+        if rawLine.startsWith("event:"):
+          curEvent = rawLine[6 .. ^1].strip().toLowerAscii()
+        elif rawLine.startsWith("data:") and (curEvent == "endpoint" or curEvent.len == 0):
+          let ep = rawLine[5 .. ^1].strip()
+          if ep.len > 0:
+            let resolved =
+              if ep.startsWith("http://") or ep.startsWith("https://"): ep
+              else:
+                let baseUri = parseUri(sess.config.url)
+                $(combine(baseUri, parseUri(ep)))
+            if not sameMcpOrigin(sess.config.url, resolved):
+              raise newException(McpProtocolError,
+                "Legacy SSE server returned cross-origin endpoint: " & resolved)
+            return resolved
+    if not more or rawBody.len > 64 * 1024:
+      break
+  raise newException(McpProtocolError, "Legacy SSE stream did not advertise an endpoint URL")
+
 proc requestMcpHttp(sess: McpServerSession, payload: JsonNode, expectResponse: bool,
                     token: string, abort: AbortFlag): Option[JsonNode] =
+  let postUrl = if sess.config.transportKind == mtkSse and sess.ssePostUrl.len > 0:
+    sess.ssePostUrl else: sess.config.url
+  if sess.config.transportKind == mtkSse and not sameMcpOrigin(sess.config.url, postUrl):
+    raise newException(McpProtocolError, "Refusing cross-origin MCP SSE POST target: " & postUrl)
   var proxy: Proxy = nil
   if sess.proxyUrl.len > 0:
     proxy = newProxy(sess.proxyUrl)
@@ -761,7 +840,7 @@ proc requestMcpHttp(sess: McpServerSession, payload: JsonNode, expectResponse: b
   markThreadUsedAsyncDispatcher()
   let client = when defined(ssl):
     newAsyncHttpClient(maxRedirects = 0, userAgent = "niya-mcp-client/" & NiyaVersion,
-      sslContext = acquireThreadSslContext(sess.config.url, sess.proxyUrl), proxy = proxy)
+      sslContext = acquireThreadSslContext(postUrl, sess.proxyUrl), proxy = proxy)
   else:
     newAsyncHttpClient(maxRedirects = 0, userAgent = "niya-mcp-client/" & NiyaVersion, proxy = proxy)
   defer: client.close()
@@ -780,7 +859,7 @@ proc requestMcpHttp(sess: McpServerSession, payload: JsonNode, expectResponse: b
   if token.len > 0: hdrs["Authorization"] = "Bearer " & token
   if curSessionId.len > 0: hdrs["Mcp-Session-Id"] = curSessionId
   let deadline = getMonoTime() + initDuration(seconds = sess.config.timeoutSec)
-  let resp = waitForMcpHttp(client.request(sess.config.url, httpMethod = HttpPost,
+  let resp = waitForMcpHttp(client.request(postUrl, httpMethod = HttpPost,
     body = encodeJsonUtf8(payload), headers = hdrs), deadline, abort)
   let code = resp.code.int
   if code == 401:
@@ -849,7 +928,7 @@ proc rpcRequest(sess: McpServerSession, meth: string, params: JsonNode, workspac
   case sess.config.transportKind
   of mtkStdio:
     rpcRequestStdio(sess, meth, params, workspaceRoot, abort)
-  of mtkHttp:
+  of mtkHttp, mtkSse:
     var myId: int
     if sess.lockInit:
       acquire(sess.rpcLock)
@@ -905,7 +984,7 @@ proc sendNotification(sess: McpServerSession, meth: string, params: JsonNode = n
       if sess.lockInit:
         release(sess.rpcLock)
     sess.sendStdioJson(notif)
-  of mtkHttp:
+  of mtkHttp, mtkSse:
     discard postMcpHttp(sess, notif, expectResponse = false)
 
 # Server lifecycle: connect, handshake, tool/resource discovery, tool invocation, close
@@ -941,6 +1020,7 @@ proc fetchServerTools(sess: McpServerSession, workspaceRoot: string,
                       abort: AbortFlag = nil): seq[McpRemoteTool] =
   var rawTools: seq[tuple[name, desc: string, schema, outputSchema: JsonNode, readOnly: bool]] = @[]
   var cursor = ""
+  var seenCursors = initHashSet[string]()
   var pages = 0
   while pages < 50:
     inc pages
@@ -959,8 +1039,9 @@ proc fetchServerTools(sess: McpServerSession, workspaceRoot: string,
             readOnly: ro
           ))
     cursor = listRes{"nextCursor"}.getStr("")
-    if cursor.len == 0:
+    if cursor.len == 0 or cursor in seenCursors:
       break
+    seenCursors.incl(cursor)
   qualifyServerTools(sess.config.name, rawTools, sess.config)
 
 proc connectServer*(sess: McpServerSession, cfgBundle: ConfigBundle, security: SecurityPolicy = nil,
@@ -1013,11 +1094,12 @@ proc connectServer*(sess: McpServerSession, cfgBundle: ConfigBundle, security: S
         raise newException(IOError, denial)
       let (exe, args) = security.wrapProcess(sess.config.command, sess.config.args, runCwd)
       sess.process = startProcess(exe, workingDir = runCwd, args = args, env = envTable, options = opts)
-    of mtkHttp:
+    of mtkHttp, mtkSse:
       let sandboxed = not security.isNil and security.sandboxMode != sandboxOff
       let allowProjectSecrets = not (sandboxed and sess.config.source == "project")
       sess.proxyUrl = cfgBundle.settings.httpProxy
       sess.resolvedHeaders = initTable[string, string]()
+      sess.ssePostUrl = ""
       sess.oauthFile = oauthPath(cfgBundle.agentDir, sess.config.name, sess.config.url)
       for hk, rawVal in sess.config.headersRaw.pairs:
         if hk.toLowerAscii() == "authorization": sess.oauthFile = ""
@@ -1031,6 +1113,8 @@ proc connectServer*(sess: McpServerSession, cfgBundle: ConfigBundle, security: S
         )
         if resolved.isSome:
           sess.resolvedHeaders[hk] = resolved.get
+      if sess.config.transportKind == mtkSse:
+        sess.ssePostUrl = discoverLegacySseEndpoint(sess, abort)
 
     let initRes = sess.rpcRequest("initialize", %*{
       "protocolVersion": McpProtocolVersion,
@@ -1045,6 +1129,7 @@ proc connectServer*(sess: McpServerSession, cfgBundle: ConfigBundle, security: S
     sess.instructions = initRes{"instructions"}.getStr("")
     let caps = initRes{"capabilities"}
     sess.hasResources = not caps.isNil and caps.kind == JObject and caps.hasKey("resources")
+    sess.hasPrompts = not caps.isNil and caps.kind == JObject and caps.hasKey("prompts")
     let toolsCap = caps{"tools"}
     sess.supportsToolsListChanged = not toolsCap.isNil and toolsCap.kind == JObject and
       toolsCap{"listChanged"}.getBool(false)
@@ -1086,23 +1171,27 @@ proc closeServer*(sess: McpServerSession) =
         try: discard sess.process.waitForExit(timeout = 1000) except CatchableError: discard
       try: sess.process.close() except CatchableError: discard
       sess.process = nil
-  of mtkHttp:
+  of mtkHttp, mtkSse:
     if sess.httpSessionId.len > 0:
       try:
         let proxy = if sess.proxyUrl.len > 0: newProxy(sess.proxyUrl) else: nil
+        let targetUrl = if sess.config.transportKind == mtkSse and sess.ssePostUrl.len > 0:
+          sess.ssePostUrl else: sess.config.url
         let client = when defined(ssl):
           newHttpClient(maxRedirects = 0, timeout = 2000,
-            sslContext = acquireThreadSslContext(sess.config.url, sess.proxyUrl), proxy = proxy)
+            sslContext = acquireThreadSslContext(targetUrl, sess.proxyUrl), proxy = proxy)
         else:
           newHttpClient(maxRedirects = 0, timeout = 2000, proxy = proxy)
         defer: client.close()
         for key, value in sess.resolvedHeaders.pairs:
           client.headers[key] = value
+        if sess.protocolVersion.len > 0:
+          client.headers["MCP-Protocol-Version"] = sess.protocolVersion
         let credentials = loadOAuthToken(sess.oauthFile)
         if credentials.accessToken.len > 0:
           client.headers["Authorization"] = "Bearer " & credentials.accessToken
         client.headers["Mcp-Session-Id"] = sess.httpSessionId
-        discard client.request(sess.config.url, httpMethod = HttpDelete)
+        discard client.request(targetUrl, httpMethod = HttpDelete)
       except CatchableError:
         discard
       sess.httpSessionId = ""
@@ -1142,6 +1231,7 @@ proc callMcpTool*(sess: McpServerSession, rawToolName: string, args: JsonNode, w
     var blocks: seq[ContentBlock] = @[]
     var savedPath = ""
 
+    var totalImageB64 = 0
     if res.hasKey("content") and res["content"].kind == JArray:
       for item in res["content"].items:
         if item.kind != JObject:
@@ -1152,7 +1242,14 @@ proc callMcpTool*(sess: McpServerSession, rawToolName: string, args: JsonNode, w
           if sp.len > 0: savedPath = sp
           blocks.add(textBlock(txt))
         of "image":
-          blocks.add(imageBlock(item{"data"}.getStr(""), item{"mimeType"}.getStr("image/png")))
+          let imgData = item{"data"}.getStr("")
+          let imgMime = item{"mimeType"}.getStr("image/png").toLowerAscii()
+          if imgMime in ["image/png", "image/jpeg", "image/gif", "image/webp"] and
+              imgData.len > 0 and totalImageB64 + imgData.len <= MaxMcpImagesBase64Bytes:
+            totalImageB64 += imgData.len
+            blocks.add(imageBlock(imgData, imgMime))
+          else:
+            blocks.add(textBlock("[MCP image omitted: unsupported format or >8 MiB budget (" & imgMime & ")]"))
         of "audio":
           let mime = item{"mimeType"}.getStr("audio/wav")
           blocks.add(textBlock("[MCP audio content (" & mime & "), base64 length " &
@@ -1349,14 +1446,166 @@ proc registerMcpResourceTools(mgr: McpManager, reg: ToolRegistry, exposure: Tool
   reg.tools[listTool.name] = listTool
   reg.tools[templatesTool.name] = templatesTool
   reg.tools[readResTool.name] = readResTool
+  # Also register mote/ris canonical aliases (`mcp_list_resources`, `mcp_read_resource`).
+  var aliasList = listTool
+  aliasList.name = "mcp_list_resources"
+  aliasList.readOnly = true
+  var aliasRead = readResTool
+  aliasRead.name = "mcp_read_resource"
+  aliasRead.readOnly = true
+  reg.tools[aliasList.name] = aliasList
+  reg.tools[aliasRead.name] = aliasRead
   if exposure == teDirect:
     reg.activeNames.incl(listTool.name)
     reg.activeNames.incl(templatesTool.name)
     reg.activeNames.incl(readResTool.name)
+    reg.activeNames.incl(aliasList.name)
+    reg.activeNames.incl(aliasRead.name)
   else:
     reg.discoverableNames.incl(listTool.name)
     reg.discoverableNames.incl(templatesTool.name)
     reg.discoverableNames.incl(readResTool.name)
+    reg.discoverableNames.incl(aliasList.name)
+    reg.discoverableNames.incl(aliasRead.name)
+
+proc registerMcpPromptTools(mgr: McpManager, reg: ToolRegistry, exposure: ToolExposure) =
+  let listPromptsTool = AgentTool(
+    name: "mcp_list_prompts",
+    description: "List prompts advertised by connected MCP servers (paginated).",
+    snippet: "List MCP server prompts",
+    guidelines: @[],
+    exposure: exposure,
+    readOnly: true,
+    namespace: "mcp_prompts",
+    parameters: %*{
+      "type": "object",
+      "properties": {
+        "server": { "type": "string", "description": "Optional MCP server name" },
+        "cursor": { "type": "string", "description": "Optional pagination cursor" }
+      }
+    },
+    execute: proc(args: JsonNode, ctx: ToolContext): ToolOutput =
+      let targetSrv = args{"server"}.getStr("").strip()
+      let initialCursor = args{"cursor"}.getStr("")
+      if targetSrv.len > 0:
+        if not mgr.servers.hasKey(targetSrv):
+          return ToolOutput(content: @[textBlock("Unknown MCP server: " & targetSrv)], isError: true)
+        discard ensureServerConnected(mgr, targetSrv)
+      else:
+        ensureLazyConnected(mgr)
+      refreshDynamicTools(mgr)
+      var itemsArr = newJArray()
+      for sname, sess in mgr.servers.pairs:
+        if sess.state != mcsConnected or not sess.hasPrompts:
+          continue
+        if targetSrv.len > 0 and sname != targetSrv:
+          continue
+        try:
+          var cursor = initialCursor
+          var seenCursors = initHashSet[string]()
+          var pages = 0
+          while pages < 50:
+            inc pages
+            let params = if cursor.len > 0: %*{"cursor": cursor} else: newJObject()
+            let res = sess.rpcRequest("prompts/list", params, mgr.workspaceRoot, ctx.abort)
+            if res.hasKey("prompts") and res["prompts"].kind == JArray:
+              for item in res["prompts"].items:
+                if item.kind == JObject:
+                  var copyItem = copy(item)
+                  copyItem["server"] = %sname
+                  itemsArr.add(copyItem)
+            cursor = res{"nextCursor"}.getStr("")
+            if cursor.len == 0 or cursor in seenCursors:
+              break
+            seenCursors.incl(cursor)
+        except CatchableError as e:
+          return ToolOutput(content: @[textBlock("Failed to list MCP prompts: " & e.msg)], isError: true)
+      ToolOutput(content: @[textBlock($(%*{"prompts": itemsArr}))], isError: false)
+  )
+
+  let getPromptTool = AgentTool(
+    name: "mcp_get_prompt",
+    description: "Fetch a named prompt from a connected MCP server with optional arguments.",
+    snippet: "Get an MCP prompt by name",
+    guidelines: @[],
+    exposure: exposure,
+    readOnly: true,
+    namespace: "mcp_prompts",
+    parameters: %*{
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "Prompt name" },
+        "server": { "type": "string", "description": "Optional MCP server name (auto-resolved if unique)" },
+        "arguments": { "type": "object", "description": "Optional prompt template arguments" }
+      },
+      "required": ["name"]
+    },
+    execute: proc(args: JsonNode, ctx: ToolContext): ToolOutput =
+      let promptName = args{"name"}.getStr("").strip()
+      if promptName.len == 0:
+        return ToolOutput(content: @[textBlock("Missing required parameter: name")], isError: true)
+      var sname = args{"server"}.getStr("").strip()
+      if sname.len == 0:
+        var candidates: seq[string] = @[]
+        for k, sess in mgr.servers.pairs:
+          if sess.state == mcsConnected and sess.hasPrompts:
+            candidates.add(k)
+        if candidates.len == 1:
+          sname = candidates[0]
+        elif candidates.len == 0:
+          return ToolOutput(content: @[textBlock("No connected MCP server advertises prompts")], isError: true)
+        else:
+          return ToolOutput(content: @[textBlock("Multiple MCP servers offer prompts (" & candidates.join(", ") & "); specify server.")], isError: true)
+      if not mgr.servers.hasKey(sname):
+        return ToolOutput(content: @[textBlock("Unknown MCP server: " & sname)], isError: true)
+      discard ensureServerConnected(mgr, sname)
+      let sess = mgr.servers[sname]
+      if sess.state != mcsConnected:
+        return ToolOutput(content: @[textBlock("MCP server '" & sname & "' is not connected")], isError: true)
+      try:
+        var rpcParams = %*{"name": promptName}
+        if args.hasKey("arguments") and args["arguments"].kind == JObject:
+          rpcParams["arguments"] = args["arguments"]
+        let res = sess.rpcRequest("prompts/get", rpcParams, mgr.workspaceRoot, ctx.abort)
+        var blocks: seq[ContentBlock] = @[]
+        var totalImgB64 = 0
+        if res.hasKey("messages") and res["messages"].kind == JArray:
+          for m in res["messages"].items:
+            if m.kind != JObject: continue
+            let role = m{"role"}.getStr("user")
+            let content = m{"content"}
+            if not content.isNil and content.kind == JObject:
+              case content{"type"}.getStr("")
+              of "text":
+                blocks.add(textBlock("[" & role & "]\n" & content{"text"}.getStr("")))
+              of "image":
+                let data = content{"data"}.getStr("")
+                let mime = content{"mimeType"}.getStr("image/png").toLowerAscii()
+                if mime in ["image/png", "image/jpeg", "image/gif", "image/webp"] and
+                    data.len > 0 and totalImgB64 + data.len <= MaxMcpImagesBase64Bytes:
+                  totalImgB64 += data.len
+                  blocks.add(imageBlock(data, mime))
+              of "resource":
+                let r = content{"resource"}
+                if not r.isNil and r.kind == JObject and r.hasKey("text"):
+                  blocks.add(textBlock("[" & role & " resource " & r{"uri"}.getStr("") & "]\n" & r["text"].getStr()))
+              else:
+                blocks.add(textBlock($content))
+        if blocks.len == 0:
+          blocks.add(textBlock($res))
+        ToolOutput(content: blocks, isError: false)
+      except CatchableError as e:
+        ToolOutput(content: @[textBlock("Failed to get MCP prompt: " & e.msg)], isError: true)
+  )
+
+  reg.tools[listPromptsTool.name] = listPromptsTool
+  reg.tools[getPromptTool.name] = getPromptTool
+  if exposure == teDirect:
+    reg.activeNames.incl(listPromptsTool.name)
+    reg.activeNames.incl(getPromptTool.name)
+  else:
+    reg.discoverableNames.incl(listPromptsTool.name)
+    reg.discoverableNames.incl(getPromptTool.name)
 
 proc buildMcpAgentTool(sess: McpServerSession, rt: McpRemoteTool, serverName, workspaceRoot: string): AgentTool =
   let rawToolName = rt.rawName
@@ -1411,6 +1660,21 @@ proc registerServerToolsInto(mgr: McpManager, srvName: string, sess: McpServerSe
       reg.discoverableNames.excl(old)
       mgr.lazyDirectTools.excl(old)
 
+proc ensurePromptTools(mgr: McpManager) =
+  if mgr.isNil or mgr.registry.isNil or mgr.promptsRegistered:
+    return
+  var anyPrompts = false
+  var widestExp = teDeferred
+  for _, sess in mgr.servers.pairs:
+    if sess.state == mcsConnected and sess.hasPrompts and
+        sess.config.exposure != teHidden:
+      anyPrompts = true
+      if sess.config.exposure == teDirect:
+        widestExp = teDirect
+  if anyPrompts:
+    registerMcpPromptTools(mgr, mgr.registry, widestExp)
+    mgr.promptsRegistered = true
+
 proc ensureResourceTools(mgr: McpManager) =
   if mgr.isNil or mgr.registry.isNil or mgr.resourcesRegistered:
     return
@@ -1436,7 +1700,7 @@ proc enableToolSearchIfNeeded(mgr: McpManager) =
     if sess.config.lazy and sess.state in {mcsIdle, mcsFailed}:
       needed = true
     if sess.state == mcsConnected:
-      if sess.hasResources and sess.config.exposure in {teDeferred, teCodemode}:
+      if (sess.hasResources or sess.hasPrompts) and sess.config.exposure in {teDeferred, teCodemode}:
         needed = true
       for rt in sess.remoteTools:
         if rt.effectiveExposure in {teDeferred, teCodemode}:
@@ -1465,6 +1729,7 @@ proc connectLazyServer(mgr: McpManager, srvName: string): bool =
     return false
   discard registerServerToolsInto(mgr, srvName, sess, @[], preserveActive = true)
   ensureResourceTools(mgr)
+  ensurePromptTools(mgr)
   enableToolSearchIfNeeded(mgr)
   applyRegisteredToolOverrides(mgr)
   true
@@ -1498,6 +1763,7 @@ proc refreshDynamicTools*(mgr: McpManager) =
       try: sess.pollStdioNotifications(mgr.workspaceRoot)
       except CatchableError: discard
     sess.resourcesListChanged = false
+    sess.promptsListChanged = false
     if not sess.toolsListChanged:
       continue
     sess.toolsListChanged = false
@@ -1507,6 +1773,7 @@ proc refreshDynamicTools*(mgr: McpManager) =
       sess.remoteTools = fresh
       discard registerServerToolsInto(mgr, name, sess, oldTools, preserveActive = true)
       ensureResourceTools(mgr)
+      ensurePromptTools(mgr)
       enableToolSearchIfNeeded(mgr)
       applyRegisteredToolOverrides(mgr)
       sess.lastError = ""
@@ -1514,8 +1781,55 @@ proc refreshDynamicTools*(mgr: McpManager) =
       sess.remoteTools = oldTools
       mgr.diagnostics.add("MCP server '" & name & "' tool refresh failed: " & e.msg)
 
-proc newMcpManager*(cfg: ConfigBundle, reg: ToolRegistry, connectNow = true, security: SecurityPolicy = nil): McpManager =
-  ## Load MCP configurations, connect enabled servers, and bind their tools into ToolRegistry.
+proc runMcpBgConnect(job: McpBgConnectJob) {.thread, gcsafe.} =
+  {.cast(gcsafe).}:
+    try:
+      job.sess.connectServer(job.cfg, job.security)
+    except CatchableError as e:
+      job.sess.state = mcsFailed
+      job.sess.lastError = e.msg
+    finally:
+      if not job.pendingCounter.isNil:
+        discard job.pendingCounter[].fetchSub(1, moRelease)
+
+proc isReady*(mgr: McpManager): bool =
+  if mgr.isNil: return true
+  mgr.bgPending.load(moAcquire) <= 0
+
+proc finalizeBackgroundConnect*(mgr: McpManager) =
+  if mgr.isNil or not mgr.bgStarted:
+    return
+  if mgr.bgPending.load(moAcquire) > 0:
+    return
+  for i in 0 ..< mgr.bgThreads.len:
+    joinThread(mgr.bgThreads[i])
+  mgr.bgThreads.setLen(0)
+  mgr.bgStarted = false
+  for name, sess in mgr.servers.pairs:
+    if sess.state == mcsFailed and sess.lastError.len > 0:
+      let msg = "MCP server '" & name & "' failed to connect: " & sess.lastError
+      if msg notin mgr.diagnostics:
+        mgr.diagnostics.add(msg)
+    elif sess.state == mcsConnected:
+      discard registerServerToolsInto(mgr, name, sess, @[], preserveActive = false)
+  ensureResourceTools(mgr)
+  ensurePromptTools(mgr)
+  enableToolSearchIfNeeded(mgr)
+  applyRegisteredToolOverrides(mgr)
+
+proc waitForReady*(mgr: McpManager, abort: AbortFlag = nil) =
+  ## Cancellably wait for any background concurrent MCP startup connections to finish before turn step 0.
+  if mgr.isNil or not mgr.bgStarted:
+    return
+  while mgr.bgPending.load(moAcquire) > 0:
+    if abort.pollAbort():
+      return
+    sleep(15)
+  mgr.finalizeBackgroundConnect()
+
+proc newMcpManager*(cfg: ConfigBundle, reg: ToolRegistry, connectNow = true,
+                    security: SecurityPolicy = nil, background = false): McpManager =
+  ## Load MCP configurations, connect enabled servers (concurrently when background=true), and bind tools.
   let (configs, diags) = loadMcpConfigs(cfg)
   result = McpManager(
     servers: initOrderedTable[string, McpServerSession](),
@@ -1526,33 +1840,51 @@ proc newMcpManager*(cfg: ConfigBundle, reg: ToolRegistry, connectNow = true, sec
     security: security,
     lazyDirectTools: initHashSet[string]()
   )
+  result.bgPending.store(0, moRelaxed)
 
+  var toConnect: seq[McpServerSession] = @[]
   for name, scfg in configs.pairs:
     let sess = newMcpServerSession(
       config = scfg,
-      state = (if scfg.enabled: mcsIdle else: mcsDisabled)
+      state = (if not scfg.enabled: mcsDisabled elif connectNow and background and not scfg.lazy: mcsConnecting else: mcsIdle)
     )
-    if connectNow and scfg.enabled and not scfg.lazy:
-      sess.connectServer(cfg, security)
-      if sess.state == mcsFailed:
-        result.diagnostics.add("MCP server '" & name & "' failed to connect: " & sess.lastError)
     result.servers[name] = sess
+    if connectNow and scfg.enabled and not scfg.lazy:
+      if background:
+        toConnect.add(sess)
+      else:
+        sess.connectServer(cfg, security)
+        if sess.state == mcsFailed:
+          result.diagnostics.add("MCP server '" & name & "' failed to connect: " & sess.lastError)
+        elif sess.state == mcsConnected:
+          discard registerServerToolsInto(result, name, sess, @[], preserveActive = false)
 
-    if sess.state == mcsConnected:
-      discard registerServerToolsInto(result, name, sess, @[], preserveActive = false)
-
-  ensureResourceTools(result)
-  enableToolSearchIfNeeded(result)
+  if background and toConnect.len > 0:
+    result.bgPending.store(toConnect.len, moRelease)
+    result.bgThreads = newSeq[Thread[McpBgConnectJob]](toConnect.len)
+    result.bgStarted = true
+    for i, sess in toConnect.pairs:
+      createThread(result.bgThreads[i], runMcpBgConnect, McpBgConnectJob(
+        sess: sess,
+        cfg: cfg,
+        security: security,
+        pendingCounter: addr result.bgPending
+      ))
+  else:
+    ensureResourceTools(result)
+    ensurePromptTools(result)
+    enableToolSearchIfNeeded(result)
 
 proc configureRuntimeTools*(cfg: ConfigBundle, overrides: seq[seq[string]],
                             noTools, noMcp: bool, security: SecurityPolicy = nil,
-                            additionalTools: seq[AgentTool] = @[]):
+                            additionalTools: seq[AgentTool] = @[],
+                            backgroundMcp = false):
     tuple[tools: ToolRegistry, mcp: McpManager] =
   result.tools = newToolRegistry(if noTools: @[] else: cfg.settings.defaultTools)
   result.mcp = if noTools or noMcp:
     McpManager(servers: initOrderedTable[string, McpServerSession](), workspaceRoot: cfg.cwd)
   else:
-    newMcpManager(cfg, result.tools, security = security)
+    newMcpManager(cfg, result.tools, security = security, background = backgroundMcp)
   if not result.mcp.isNil:
     result.mcp.toolOverrides = overrides
   if not noTools:
@@ -1575,11 +1907,48 @@ proc attachMcpManager*(ctx: ToolContext, mgr: McpManager) =
     name in mgr.lazyDirectTools
 
 proc closeAll*(mgr: McpManager) =
-  ## Shut down all connected MCP servers cleanly.
+  ## Shut down all connected MCP servers cleanly (including joining background startup threads).
   if mgr.isNil:
     return
+  if mgr.bgStarted:
+    while mgr.bgPending.load(moAcquire) > 0:
+      sleep(10)
+    for i in 0 ..< mgr.bgThreads.len:
+      joinThread(mgr.bgThreads[i])
+    mgr.bgThreads.setLen(0)
+    mgr.bgStarted = false
   for _, sess in mgr.servers.pairs:
     sess.closeServer()
+
+proc formatMcpInstructions*(mgr: McpManager): string =
+  ## Collect initialize.instructions from ALL connected MCP servers, escape closing tags, and frame untrusted.
+  if mgr.isNil or mgr.servers.len == 0:
+    return ""
+  var names: seq[string] = @[]
+  for name in mgr.servers.keys:
+    names.add(name)
+  names.sort()
+  var blocks: seq[string] = @[]
+  var totalLen = 0
+  for name in names:
+    let sess = mgr.servers[name]
+    if sess.state != mcsConnected:
+      continue
+    var inst = sess.instructions.strip()
+    if inst.len == 0:
+      continue
+    if inst.len > MaxMcpServerInstructChars:
+      inst = inst[0 ..< utf8BoundaryBefore(inst, MaxMcpServerInstructChars)] & "\n...[truncated]"
+    # Prevent prompt-boundary breakout via </mcp_instructions>.
+    inst = inst.replace("</mcp_instructions>", "&lt;/mcp_instructions&gt;")
+               .replace("</MCP_INSTRUCTIONS>", "&lt;/MCP_INSTRUCTIONS&gt;")
+    let safeName = name.replace("\r", "").replace("\n", "").replace("<", "").replace(">", "")
+    let framed = taintUntrusted("mcp_instructions:" & safeName, inst)
+    if totalLen + framed.len > MaxMcpTotalInstructChars:
+      break
+    blocks.add(framed)
+    totalLen += framed.len
+  blocks.join("\n\n")
 
 proc formatMcpServersPromptSection*(mgr: McpManager): string =
   ## Build <mcp_servers> summary for lazy servers and deferred/codemode tools.

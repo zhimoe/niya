@@ -1,13 +1,28 @@
 # File-level rewind: move a session's branch and put tracked files back.
 
 import std/[json, options, os, sets, strutils, tables]
-import ./[types, config, session, file_snapshots, trust, sha256, utf8, storage_paths]
+import ./[types, config, session, file_snapshots, trust, sha256, utf8, storage_paths, tools]
 
 type
   RewindActionKind* = enum
     raRestore = "restore"
     raDelete = "delete"
     raSkip = "skip"
+
+  RewindPreviewFile* = object
+    path*: string
+    displayPath*: string
+    action*: RewindActionKind
+    conflict*: bool
+    reason*: string
+    diff*: string
+
+  RewindPreview* = object
+    targetEntryId*: string
+    canRewind*: bool
+    conflicts*: int
+    files*: seq[RewindPreviewFile]
+    skipped*: seq[string]
 
   RewindAction* = object
     kind*: RewindActionKind
@@ -224,8 +239,48 @@ proc writeJournal(store: FileSnapshotStore, plan: RewindPlan,
   except CatchableError:
     false
 
+proc previewRewind*(sm: SessionManager, store: FileSnapshotStore, targetEntryId: string): RewindPreview =
+  ## Non-mutating rewind preview returning per-file action, conflict detection, and unified diff.
+  let plan = planRewind(sm, store, targetEntryId)
+  result.targetEntryId = plan.targetEntryId
+  result.skipped = plan.skipped
+  result.canRewind = true
+  for action in plan.actions:
+    var item = RewindPreviewFile(
+      path: action.path,
+      displayPath: action.displayPath,
+      action: action.kind,
+      reason: action.reason
+    )
+    if action.kind != raSkip:
+      let nativePath = storagePath(action.path)
+      let currentIsDir = dirExists(nativePath)
+      let currentExists = fileExists(nativePath)
+      var currentContent = ""
+      var conflict = currentIsDir or (currentExists != action.expectExists)
+      if currentExists and not currentIsDir:
+        try:
+          currentContent = readFile(nativePath)
+          if not conflict:
+            conflict = sha256Hex(currentContent) != action.expectHash
+        except CatchableError:
+          conflict = true
+      item.conflict = conflict
+      if conflict:
+        inc result.conflicts
+        item.reason = if currentIsDir: "target path is a directory"
+          else: "file modified outside tracked history"
+      let targetContent = if action.kind == raRestore:
+          let b = store.loadBlob(action.targetHash)
+          if b.isSome: b.get else: ""
+        else: ""
+      if currentContent.len + targetContent.len <= 256 * 1024 and '\0' notin currentContent and '\0' notin targetContent:
+        item.diff = buildSimpleUnifiedDiff(action.displayPath, currentContent, targetContent)
+    result.files.add(item)
+
 proc applyRewind*(sm: SessionManager, store: FileSnapshotStore, plan: RewindPlan,
-                  force = false, dryRun = false, moveFiles = true): RewindResult =
+                  force = false, dryRun = false, moveFiles = true,
+                  moveBranch = true): RewindResult =
   ## Apply a plan: restore/delete files, then move the session branch.
   result.targetEntryId = plan.targetEntryId
   result.dryRun = dryRun
@@ -318,7 +373,10 @@ proc applyRewind*(sm: SessionManager, store: FileSnapshotStore, plan: RewindPlan
       movedAny = true
       break
 
-  if sm.branchTo(plan.targetEntryId):
+  if not moveBranch:
+    result.branchMoved = false
+    result.filesMoved = moveFiles and movedAny
+  elif sm.branchTo(plan.targetEntryId):
     result.branchMoved = true
     result.filesMoved = moveFiles and movedAny
   else:
@@ -632,7 +690,8 @@ proc recoverRewindJournal*(sm: SessionManager, mode: RewindRecoveryMode,
     store.clearRewindJournal()
 
 proc executeRewind*(sm: SessionManager, entryId: string,
-                    moveFiles = true, force = false, dryRun = false): tuple[
+                    moveFiles = true, force = false, dryRun = false,
+                    moveBranch = true): tuple[
                       plan: RewindPlan, hasPlan: bool, result: RewindResult,
                       pendingJournal: RewindJournalInfo] =
   ## Canonical rewind execution shared by CLI, TUI, RPC, HTTP, and SDK.
@@ -653,7 +712,7 @@ proc executeRewind*(sm: SessionManager, entryId: string,
   if not moveFiles or storeOpt.isNone:
     result.plan = RewindPlan(targetEntryId: entryId)
     result.result = RewindResult(targetEntryId: entryId, dryRun: dryRun)
-    if not dryRun:
+    if not dryRun and moveBranch:
       result.result.branchMoved = sm.branchTo(entryId)
       if not result.result.branchMoved:
         result.result.errorMessage = "Could not move the session branch."
@@ -661,4 +720,4 @@ proc executeRewind*(sm: SessionManager, entryId: string,
     result.plan = planRewind(sm, storeOpt.get, entryId)
     result.hasPlan = true
     result.result = applyRewind(sm, storeOpt.get, result.plan,
-      force = force, dryRun = dryRun, moveFiles = true)
+      force = force, dryRun = dryRun, moveFiles = true, moveBranch = moveBranch)

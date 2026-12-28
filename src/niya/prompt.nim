@@ -19,6 +19,9 @@ type
     skills*: seq[Skill]
     mcpManager*: McpManager
     mcpSectionOverride*: Option[string]
+    mcpInstructions*: string
+    goalLedger*: string
+    memoriesSection*: string
 
 proc renderProjectContextSection(files: openArray[ContextFile]): string =
   if files.len == 0:
@@ -128,6 +131,15 @@ proc buildSystemPromptParts*(input: PromptBuildInput): tuple[staticPrefix, dynam
       ""
   if mcpSec.len > 0:
     dynamicSections.add("<mcp_servers>\n" & mcpSec & "\n</mcp_servers>")
+
+  if input.mcpInstructions.strip().len > 0:
+    dynamicSections.add("<mcp_instructions>\n" & input.mcpInstructions.strip() & "\n</mcp_instructions>")
+
+  if input.memoriesSection.strip().len > 0:
+    dynamicSections.add("<memories>\n" & input.memoriesSection.strip() & "\n</memories>")
+
+  if input.goalLedger.strip().len > 0:
+    dynamicSections.add(input.goalLedger.strip())
 
   var runtimeLines: seq[string] = @["agent: niya"]
   if input.provider.len > 0:

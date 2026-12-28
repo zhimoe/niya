@@ -3,7 +3,7 @@
 import std/[algorithm, atomics, base64, httpclient, json, locks, options, os, sets, strtabs, strutils, tables, tempfiles, times, uri]
 when not defined(windows):
   import std/monotimes
-import ./[types, config, trust, provider, utf8, redaction, taint, process_io, shell_tasks, browser, sha256]
+import ./[types, config, trust, provider, utf8, redaction, taint, process_io, shell_tasks, browser, sha256, memory, session]
 export process_io
 
 const
@@ -17,7 +17,9 @@ const
   MaxSafeHttpRedirects* = 5
   BuiltInToolOrder* = [
     "read", "bash", "powershell", "edit", "write",
-    "grep", "find", "ls", "web_fetch", "web_search",
+    "apply_patch", "delete_file", "move_file",
+    "grep", "find", "ls", "git_status", "git_diff", "git_log",
+    "web_fetch", "web_search", "memory", "search_sessions",
     "ask_question", "tool_search"
   ]
 
@@ -37,6 +39,8 @@ type
 
   ToolContext* = ref object
     cwd*: string
+    agentDir*: string
+    sessionsRoot*: string
     settings*: NiyaSettings
     security*: SecurityPolicy
     fileStateCache*: FileStateCache
@@ -2607,6 +2611,7 @@ type
     selectExpr: string
     timeoutMs: int
     maxChars: int
+    security: SecurityPolicy
     winnerFound: ptr Atomic[bool]
     transport: RawHttpFetchProc
     slot: ptr FetchWorkerSlot
@@ -2618,7 +2623,8 @@ proc runFetchWorker(job: FetchWorkerJob) {.thread, gcsafe.} =
       return
     try:
       let res = fetchSingleUrl(job.url, job.responseType, job.selectExpr,
-        job.timeoutMs, job.maxChars, cancelFlag = job.winnerFound, transport = job.transport)
+        job.timeoutMs, job.maxChars, security = job.security,
+        cancelFlag = job.winnerFound, transport = job.transport)
       if res.ok and not res.output.selectorMissed and not job.winnerFound.isNil:
         job.winnerFound[].store(true, moRelease)
       job.slot[] = FetchWorkerSlot(ok: res.ok, output: res.output, errMsg: res.errMsg)
@@ -2664,6 +2670,7 @@ proc execWebFetchWithTransport*(args: JsonNode, ctx: ToolContext,
         selectExpr: selectExpr,
         timeoutMs: raceTimeout,
         maxChars: maxChars,
+        security: security,
         winnerFound: addr winnerFound,
         transport: transport,
         slot: addr slots[i]
@@ -2781,6 +2788,444 @@ proc execWebSearchTool*(args: JsonNode, ctx: ToolContext): ToolOutput =
   var lines: seq[string] = @[]
   for idx, it in items.pairs:
     lines.add($(idx + 1) & ". " & it.title & "\n   " & it.url)
+  okTextOutput(lines.join("\n\n"))
+
+# Scoped nested AGENTS.md instructions discovery
+
+proc discoverScopedInstructions*(cwd, targetPath: string, seenPaths: var HashSet[string],
+                                 security: SecurityPolicy = nil): string =
+  ## Discover nested AGENTS.override.md / AGENTS.md files along root -> target directory (excluding root itself).
+  const MaxScopedBytes = 32 * 1024
+  if cwd.len == 0 or targetPath.len == 0:
+    return ""
+  let rootCanon = safeCanonicalPath(cwd)
+  let full = resolvePathFrom(targetPath, cwd)
+  let targetDir = if dirExists(full): safeCanonicalPath(full) else: safeCanonicalPath(parentDir(full))
+  if targetDir.len == 0 or targetDir == rootCanon or not isPathWithinDir(rootCanon, targetDir):
+    return ""
+  var chain: seq[string] = @[]
+  var cur = targetDir
+  while cur.len > 0 and cur != rootCanon and isPathWithinDir(rootCanon, cur):
+    chain.add(cur)
+    let p = parentDir(cur)
+    if p == cur or p.len == 0: break
+    cur = p
+  chain.reverse()
+  var sections: seq[string] = @[]
+  var totalBytes = 0
+  for dir in chain:
+    for candidate in ["AGENTS.override.md", "AGENTS.md"]:
+      let p = dir / candidate
+      if not fileExists(p) or symlinkExists(p):
+        continue
+      let canon = safeCanonicalPath(p)
+      if canon in seenPaths:
+        break
+      if not security.isNil and security.checkFileRead(canon).len > 0:
+        break
+      try:
+        let raw = stripUtf8Bom(readFile(canon)).strip()
+        seenPaths.incl(canon)
+        if raw.len > 0 and totalBytes + raw.len <= MaxScopedBytes:
+          let rel = try: relativePath(canon, rootCanon).replace('\\', '/') except CatchableError: canon
+          sections.add("<scoped_instructions path=\"" & rel & "\">\n" & raw & "\n</scoped_instructions>")
+          totalBytes += raw.len
+      except CatchableError:
+        discard
+      break
+  sections.join("\n\n")
+
+# Additional coding tools: apply_patch, delete_file, move_file, git_status/diff/log, memory, search_sessions
+
+proc filePermBits(path: string): int =
+  when defined(posix):
+    try:
+      let perms = getFilePermissions(path)
+      if fpUserRead in perms: result = result or 0o400
+      if fpUserWrite in perms: result = result or 0o200
+      if fpUserExec in perms: result = result or 0o100
+      if fpGroupRead in perms: result = result or 0o040
+      if fpGroupWrite in perms: result = result or 0o020
+      if fpGroupExec in perms: result = result or 0o010
+      if fpOthersRead in perms: result = result or 0o004
+      if fpOthersWrite in perms: result = result or 0o002
+      if fpOthersExec in perms: result = result or 0o001
+    except CatchableError:
+      result = 0o644
+  else:
+    result = 0o644
+
+proc applyPatchChunks(origText: string, hunkLines: seq[string]): tuple[ok: bool, updated: string, error: string] =
+  var fileLines = origText.replace("\r\n", "\n").split('\n')
+  var pos = 0
+  var i = 0
+  while i < hunkLines.len:
+    let line = hunkLines[i]
+    if line.startsWith("@@"):
+      let hint = line[2 .. ^1].strip()
+      if hint.len > 0:
+        for k in pos ..< fileLines.len:
+          if hint in fileLines[k]:
+            pos = k
+            break
+      inc i
+      continue
+    var oldChunk: seq[string] = @[]
+    var newChunk: seq[string] = @[]
+    while i < hunkLines.len and not hunkLines[i].startsWith("@@"):
+      let hl = hunkLines[i]
+      if hl == "*** End of File":
+        inc i
+        continue
+      if hl.len == 0:
+        oldChunk.add("")
+        newChunk.add("")
+      elif hl[0] == ' ':
+        oldChunk.add(hl[1 .. ^1])
+        newChunk.add(hl[1 .. ^1])
+      elif hl[0] == '-':
+        oldChunk.add(hl[1 .. ^1])
+      elif hl[0] == '+':
+        newChunk.add(hl[1 .. ^1])
+      else:
+        oldChunk.add(hl)
+        newChunk.add(hl)
+      inc i
+    if oldChunk.len == 0 and newChunk.len == 0:
+      continue
+    if oldChunk.len == 0:
+      let insertAt = min(pos, fileLines.len)
+      for offset, nl in newChunk.pairs:
+        fileLines.insert(nl, insertAt + offset)
+      pos = insertAt + newChunk.len
+      continue
+    var foundAt = -1
+    for startAt in pos .. (fileLines.len - oldChunk.len):
+      var matches = true
+      for k in 0 ..< oldChunk.len:
+        if fileLines[startAt + k] != oldChunk[k]:
+          matches = false
+          break
+      if matches:
+        foundAt = startAt
+        break
+    if foundAt < 0:
+      for startAt in 0 .. min(pos - 1, fileLines.len - oldChunk.len):
+        if startAt < 0: break
+        var matches = true
+        for k in 0 ..< oldChunk.len:
+          if fileLines[startAt + k] != oldChunk[k]:
+            matches = false
+            break
+        if matches:
+          foundAt = startAt
+          break
+    if foundAt < 0:
+      # Trim-whitespace fallback
+      for startAt in 0 .. (fileLines.len - oldChunk.len):
+        if startAt < 0: break
+        var matches = true
+        for k in 0 ..< oldChunk.len:
+          if fileLines[startAt + k].strip() != oldChunk[k].strip():
+            matches = false
+            break
+        if matches:
+          foundAt = startAt
+          break
+    if foundAt < 0:
+      return (false, "", "Patch hunk did not match file contents near: " & oldChunk[0])
+    var rebuilt = newSeqOfCap[string](fileLines.len - oldChunk.len + newChunk.len)
+    for k in 0 ..< foundAt: rebuilt.add(fileLines[k])
+    for nl in newChunk: rebuilt.add(nl)
+    for k in (foundAt + oldChunk.len) ..< fileLines.len: rebuilt.add(fileLines[k])
+    fileLines = rebuilt
+    pos = foundAt + newChunk.len
+  (true, fileLines.join("\n"), "")
+
+proc execApplyPatchTool(args: JsonNode, ctx: ToolContext): ToolOutput =
+  let rawPatch = args{"patch"}.getStr(args{"input"}.getStr("")).replace("\r\n", "\n")
+  if rawPatch.strip().len == 0:
+    return errorOutput("Missing required parameter: patch")
+  let lines = rawPatch.split('\n')
+  var idx = 0
+  while idx < lines.len and lines[idx].strip() != "*** Begin Patch":
+    inc idx
+  if idx >= lines.len:
+    return errorOutput("Patch must start with '*** Begin Patch'")
+  inc idx
+
+  type
+    PatchOpKind = enum pokAdd, pokDelete, pokUpdate
+    PatchOp = object
+      kind: PatchOpKind
+      path: string
+      moveTo: string
+      lines: seq[string]
+
+  var ops: seq[PatchOp] = @[]
+  var foundEnd = false
+  while idx < lines.len:
+    let line = lines[idx]
+    if line.strip() == "*** End Patch":
+      foundEnd = true
+      break
+    elif line.startsWith("*** Add File: "):
+      var op = PatchOp(kind: pokAdd, path: line["*** Add File: ".len .. ^1].strip())
+      inc idx
+      while idx < lines.len and not lines[idx].startsWith("*** "):
+        let l = lines[idx]
+        if l.startsWith("+"): op.lines.add(l[1 .. ^1])
+        else: op.lines.add(l)
+        inc idx
+      ops.add(op)
+    elif line.startsWith("*** Delete File: "):
+      ops.add(PatchOp(kind: pokDelete, path: line["*** Delete File: ".len .. ^1].strip()))
+      inc idx
+    elif line.startsWith("*** Update File: "):
+      var op = PatchOp(kind: pokUpdate, path: line["*** Update File: ".len .. ^1].strip())
+      inc idx
+      if idx < lines.len and lines[idx].startsWith("*** Move to: "):
+        op.moveTo = lines[idx]["*** Move to: ".len .. ^1].strip()
+        inc idx
+      while idx < lines.len and (not lines[idx].startsWith("*** ") or lines[idx] == "*** End of File"):
+        op.lines.add(lines[idx])
+        inc idx
+      ops.add(op)
+    else:
+      inc idx
+  if not foundEnd or ops.len == 0:
+    return errorOutput("Patch must contain at least one file operation and terminate with '*** End Patch'")
+
+  var diffs: seq[string] = @[]
+  var mutations: seq[FileMutation] = @[]
+  var summaries: seq[string] = @[]
+  for op in ops:
+    let fullPath = resolvePathFrom(op.path, ctx.cwd)
+    case op.kind
+    of pokAdd:
+      if fileExists(fullPath):
+        return errorOutput("Add File target already exists: " & op.path)
+      var permit = ctx.security.beginFileMutation(fullPath, isEdit = false)
+      let err = ctx.security.confirmFileMutation(permit)
+      if err.len > 0: return errorOutput(err)
+      let content = op.lines.join("\n") & (if op.lines.len > 0: "\n" else: "")
+      ctx.security.commitFileMutation(permit, content)
+      if not ctx.fileStateCache.isNil:
+        ctx.fileStateCache.recordWrite(fullPath, content)
+      diffs.add(buildSimpleUnifiedDiff(op.path, "", content))
+      mutations.add(FileMutation(path: safeCanonicalPath(fullPath), displayPath: op.path,
+        before: none(string), after: some(content), mode: filePermBits(fullPath)))
+      summaries.add("Added " & op.path)
+    of pokDelete:
+      if not fileExists(fullPath):
+        return errorOutput("Delete File target not found: " & op.path)
+      var permit = ctx.security.beginFileMutation(fullPath, isEdit = true)
+      let err = ctx.security.confirmFileMutation(permit)
+      if err.len > 0: return errorOutput(err)
+      let oldContent = readFile(fullPath)
+      let oldMode = filePermBits(fullPath)
+      removeFile(fullPath)
+      diffs.add(buildSimpleUnifiedDiff(op.path, oldContent, ""))
+      mutations.add(FileMutation(path: safeCanonicalPath(fullPath), displayPath: op.path,
+        before: some(oldContent), after: none(string), mode: oldMode))
+      summaries.add("Deleted " & op.path)
+    of pokUpdate:
+      if not fileExists(fullPath):
+        return errorOutput("Update File target not found: " & op.path)
+      let oldContent = readFile(fullPath)
+      let oldMode = filePermBits(fullPath)
+      if not ctx.fileStateCache.isNil:
+        let stErr = ctx.fileStateCache.validateBeforeMutate(fullPath, op.path, oldContent, isEdit = true)
+        if stErr.len > 0: return errorOutput(stErr)
+      let applied = applyPatchChunks(oldContent, op.lines)
+      if not applied.ok:
+        return errorOutput(op.path & ": " & applied.error)
+      let targetDisplay = if op.moveTo.len > 0: op.moveTo else: op.path
+      let targetFull = resolvePathFrom(targetDisplay, ctx.cwd)
+      var permit = ctx.security.beginFileMutation(targetFull, isEdit = (op.moveTo.len == 0))
+      let diffText = buildSimpleUnifiedDiff(targetDisplay, oldContent, applied.updated)
+      let err = ctx.security.confirmFileMutation(permit, diffText)
+      if err.len > 0: return errorOutput(err)
+      if op.moveTo.len > 0:
+        var delPermit = ctx.security.beginFileMutation(fullPath, isEdit = true)
+        let delErr = ctx.security.confirmFileMutation(delPermit)
+        if delErr.len > 0: return errorOutput(delErr)
+        ctx.security.commitFileMutation(permit, applied.updated)
+        removeFile(fullPath)
+        mutations.add(FileMutation(path: safeCanonicalPath(fullPath), displayPath: op.path,
+          before: some(oldContent), after: none(string), mode: oldMode))
+        mutations.add(FileMutation(path: safeCanonicalPath(targetFull), displayPath: targetDisplay,
+          before: none(string), after: some(applied.updated), mode: oldMode))
+        summaries.add("Moved & updated " & op.path & " -> " & targetDisplay)
+      else:
+        ctx.security.commitFileMutation(permit, applied.updated, expectedContent = some(oldContent))
+        mutations.add(FileMutation(path: safeCanonicalPath(fullPath), displayPath: op.path,
+          before: some(oldContent), after: some(applied.updated), mode: oldMode))
+        summaries.add("Updated " & op.path)
+      if not ctx.fileStateCache.isNil:
+        ctx.fileStateCache.recordWrite(targetFull, applied.updated)
+      diffs.add(diffText)
+
+  result = okTextOutput(summaries.join("\n"), diff = diffs.join("\n"))
+  result.mutations = mutations
+
+proc execDeleteFileTool(args: JsonNode, ctx: ToolContext): ToolOutput =
+  let rawPath = args{"path"}.getStr("").strip()
+  if rawPath.len == 0:
+    return errorOutput("Missing required parameter: path")
+  let fullPath = resolvePathFrom(rawPath, ctx.cwd)
+  if not fileExists(fullPath):
+    return errorOutput("File not found: " & rawPath)
+  var permit = ctx.security.beginFileMutation(fullPath, isEdit = true)
+  let err = ctx.security.confirmFileMutation(permit)
+  if err.len > 0:
+    return errorOutput(err)
+  try:
+    let oldContent = readFile(fullPath)
+    let oldMode = filePermBits(fullPath)
+    let canon = safeCanonicalPath(fullPath)
+    removeFile(fullPath)
+    let diffText = buildSimpleUnifiedDiff(rawPath, oldContent, "")
+    result = okTextOutput("Deleted " & rawPath, diff = diffText)
+    result.mutations = @[FileMutation(path: canon, displayPath: rawPath,
+      before: some(oldContent), after: none(string), mode: oldMode)]
+  except CatchableError as e:
+    return errorOutput("Failed to delete " & rawPath & ": " & e.msg)
+
+proc execMoveFileTool(args: JsonNode, ctx: ToolContext): ToolOutput =
+  let srcRaw = args{"source"}.getStr(args{"from"}.getStr("")).strip()
+  let dstRaw = args{"destination"}.getStr(args{"to"}.getStr("")).strip()
+  if srcRaw.len == 0 or dstRaw.len == 0:
+    return errorOutput("Missing required parameters: source and destination")
+  let srcFull = resolvePathFrom(srcRaw, ctx.cwd)
+  let dstFull = resolvePathFrom(dstRaw, ctx.cwd)
+  if not fileExists(srcFull):
+    return errorOutput("Source file not found: " & srcRaw)
+  if fileExists(dstFull):
+    return errorOutput("Destination already exists: " & dstRaw)
+  var srcPermit = ctx.security.beginFileMutation(srcFull, isEdit = true)
+  let srcErr = ctx.security.confirmFileMutation(srcPermit)
+  if srcErr.len > 0: return errorOutput(srcErr)
+  var dstPermit = ctx.security.beginFileMutation(dstFull, isEdit = false)
+  let dstErr = ctx.security.confirmFileMutation(dstPermit)
+  if dstErr.len > 0: return errorOutput(dstErr)
+  try:
+    let oldContent = readFile(srcFull)
+    let oldMode = filePermBits(srcFull)
+    let srcCanon = safeCanonicalPath(srcFull)
+    ctx.security.commitFileMutation(dstPermit, oldContent)
+    let dstCanon = safeCanonicalPath(dstFull)
+    removeFile(srcFull)
+    if not ctx.fileStateCache.isNil:
+      ctx.fileStateCache.recordWrite(dstFull, oldContent)
+    result = okTextOutput("Moved " & srcRaw & " -> " & dstRaw)
+    result.mutations = @[
+      FileMutation(path: srcCanon, displayPath: srcRaw, before: some(oldContent), after: none(string), mode: oldMode),
+      FileMutation(path: dstCanon, displayPath: dstRaw, before: none(string), after: some(oldContent), mode: oldMode)
+    ]
+  except CatchableError as e:
+    return errorOutput("Failed to move " & srcRaw & " -> " & dstRaw & ": " & e.msg)
+
+proc runReadOnlyGitTool(gitArgs: seq[string], ctx: ToolContext): ToolOutput =
+  let gitExe = findExe("git")
+  if gitExe.len == 0:
+    return errorOutput("git executable not found in PATH")
+  let hardened = @[
+    "--no-optional-locks", "--literal-pathspecs",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "diff.external="
+  ] & gitArgs
+  let env = ctx.security.processEnvironment()
+  let wrapped = ctx.security.wrapProcess(gitExe, hardened, ctx.cwd)
+  let cap = runProcessCapture(wrapped.exe, wrapped.args, ctx.cwd, env, 30.0, ctx.abort)
+  if cap.aborted:
+    return errorOutput("git command cancelled")
+  if cap.timedOut:
+    return errorOutput("git command timed out")
+  let trunc = truncateHead(cap.output)
+  let body = trunc.content & (if trunc.truncated: "\n\n[truncated output]" else: "")
+  if cap.exitCode != 0:
+    return errorOutput(if body.strip().len > 0: body else: "git exited with status " & $cap.exitCode)
+  okTextOutput(if body.len > 0: body else: "(clean)")
+
+proc execGitStatusTool(args: JsonNode, ctx: ToolContext): ToolOutput =
+  var gargs = @["status", "--short", "--branch"]
+  let path = args{"path"}.getStr("").strip()
+  if path.len > 0:
+    gargs.add("--")
+    gargs.add(path)
+  runReadOnlyGitTool(gargs, ctx)
+
+proc execGitDiffTool(args: JsonNode, ctx: ToolContext): ToolOutput =
+  var gargs = @["diff", "--no-ext-diff", "--no-textconv"]
+  if args{"staged"}.getBool(false):
+    gargs.add("--staged")
+  let baseRef = args{"base"}.getStr("").strip()
+  if baseRef.len > 0 and not baseRef.startsWith("-"):
+    gargs.add(baseRef)
+  let path = args{"path"}.getStr("").strip()
+  if path.len > 0:
+    gargs.add("--")
+    gargs.add(path)
+  runReadOnlyGitTool(gargs, ctx)
+
+proc execGitLogTool(args: JsonNode, ctx: ToolContext): ToolOutput =
+  let limit = clamp(args{"limit"}.getInt(20), 1, 100)
+  var gargs = @["log", "--oneline", "-n", $limit]
+  let path = args{"path"}.getStr("").strip()
+  if path.len > 0:
+    gargs.add("--")
+    gargs.add(path)
+  runReadOnlyGitTool(gargs, ctx)
+
+proc execMemoryTool(args: JsonNode, ctx: ToolContext): ToolOutput =
+  let agentDir = if ctx.agentDir.len > 0: ctx.agentDir else: getAgentDir()
+  let action = args{"action"}.getStr("list").strip().toLowerAscii()
+  case action
+  of "list":
+    let items = loadMemories(agentDir)
+    if items.len == 0:
+      return okTextOutput("No personal memories saved.")
+    var lines: seq[string] = @[]
+    for idx, it in items.pairs:
+      lines.add($(idx + 1) & ". [" & it.id & "] " & it.text)
+    okTextOutput(lines.join("\n"))
+  of "add":
+    let text = args{"text"}.getStr("").strip()
+    var tags: seq[string] = @[]
+    if args.hasKey("tags") and args["tags"].kind == JArray:
+      for t in args["tags"].items:
+        if t.kind == JString: tags.add(t.getStr())
+    let res = addMemory(agentDir, text, tags)
+    if not res.ok:
+      return errorOutput(res.error)
+    okTextOutput("Saved memory [" & res.item.id & "]: " & res.item.text)
+  of "delete", "remove":
+    let id = args{"id"}.getStr("").strip()
+    let res = deleteMemory(agentDir, id)
+    if not res.ok:
+      return errorOutput(res.error)
+    okTextOutput("Deleted memory: " & id)
+  else:
+    errorOutput("Unknown memory action: " & action & " (expected list, add, or delete)")
+
+proc execSearchSessionsTool(args: JsonNode, ctx: ToolContext): ToolOutput =
+  let query = args{"query"}.getStr("").strip()
+  if query.len == 0:
+    return errorOutput("Missing required parameter: query")
+  let limit = clamp(args{"limit"}.getInt(10), 1, 50)
+  let allWorkspaces = args{"all_workspaces"}.getBool(false)
+  let root = if ctx.sessionsRoot.len > 0: ctx.sessionsRoot
+    else: (if ctx.agentDir.len > 0: ctx.agentDir / "sessions" else: getAgentDir() / "sessions")
+  let cwdFilter = if allWorkspaces: "" else: ctx.cwd
+  let hits = searchSessions(root, query, cwdFilter = cwdFilter, limit = limit)
+  if hits.len == 0:
+    return okTextOutput("No matching sessions found for: " & query)
+  var lines: seq[string] = @[]
+  for i, h in hits.pairs:
+    lines.add($(i + 1) & ". " & h.summary.id & " · " & h.summary.displayName &
+      "\n   cwd: " & h.summary.cwd & "\n   " & h.snippet)
   okTextOutput(lines.join("\n\n"))
 
 proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(windows)) =
@@ -3080,6 +3525,152 @@ proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(window
       "required": ["query"]
     },
     execute: execWebSearchTool
+  )
+
+  reg.tools["apply_patch"] = AgentTool(
+    name: "apply_patch",
+    description: "Apply a multi-file patch in Codex/Mote format (`*** Begin Patch` ... `*** End Patch`, supporting Add File, Update File, Move to, and Delete File). Existing files must be read first.",
+    snippet: "Apply multi-file structured patches",
+    guidelines: @["Use apply_patch or edit for targeted source edits."],
+    exposure: teDirect,
+    namespace: "builtin",
+    parameters: %*{
+      "type": "object",
+      "properties": {
+        "patch": { "type": "string", "description": "Patch payload starting with '*** Begin Patch' and ending with '*** End Patch'" }
+      },
+      "required": ["patch"]
+    },
+    execute: execApplyPatchTool
+  )
+
+  reg.tools["delete_file"] = AgentTool(
+    name: "delete_file",
+    description: "Delete a workspace file safely with rewind snapshot capture.",
+    snippet: "Delete a file",
+    guidelines: @[],
+    exposure: teDirect,
+    namespace: "builtin",
+    parameters: %*{
+      "type": "object",
+      "properties": {
+        "path": { "type": "string", "description": "Path to the file to delete" }
+      },
+      "required": ["path"]
+    },
+    execute: execDeleteFileTool
+  )
+
+  reg.tools["move_file"] = AgentTool(
+    name: "move_file",
+    description: "Move or rename a file within the workspace safely with rewind snapshot capture.",
+    snippet: "Move or rename a file",
+    guidelines: @[],
+    exposure: teDirect,
+    namespace: "builtin",
+    parameters: %*{
+      "type": "object",
+      "properties": {
+        "source": { "type": "string", "description": "Existing source file path" },
+        "destination": { "type": "string", "description": "New destination file path" }
+      },
+      "required": ["source", "destination"]
+    },
+    execute: execMoveFileTool
+  )
+
+  reg.tools["git_status"] = AgentTool(
+    name: "git_status",
+    description: "Inspect repository working tree status safely (read-only).",
+    snippet: "Show git working tree status",
+    guidelines: @[],
+    exposure: teDirect,
+    readOnly: true,
+    namespace: "builtin",
+    parameters: %*{
+      "type": "object",
+      "properties": {
+        "path": { "type": "string", "description": "Optional path filter" }
+      }
+    },
+    execute: execGitStatusTool
+  )
+
+  reg.tools["git_diff"] = AgentTool(
+    name: "git_diff",
+    description: "Inspect repository git diff safely (read-only).",
+    snippet: "Show git diff",
+    guidelines: @[],
+    exposure: teDirect,
+    readOnly: true,
+    namespace: "builtin",
+    parameters: %*{
+      "type": "object",
+      "properties": {
+        "staged": { "type": "boolean", "description": "Inspect staged changes (--staged)" },
+        "base": { "type": "string", "description": "Optional base ref" },
+        "path": { "type": "string", "description": "Optional path filter" }
+      }
+    },
+    execute: execGitDiffTool
+  )
+
+  reg.tools["git_log"] = AgentTool(
+    name: "git_log",
+    description: "Inspect recent git commit history safely (read-only).",
+    snippet: "Show recent git log",
+    guidelines: @[],
+    exposure: teDirect,
+    readOnly: true,
+    namespace: "builtin",
+    parameters: %*{
+      "type": "object",
+      "properties": {
+        "limit": { "type": "integer", "description": "Maximum number of commits (default 20, max 100)" },
+        "path": { "type": "string", "description": "Optional path filter" }
+      }
+    },
+    execute: execGitLogTool
+  )
+
+  reg.tools["memory"] = AgentTool(
+    name: "memory",
+    description: "List, add, or delete cross-session personal memories (rejects secrets automatically).",
+    snippet: "Manage cross-session personal memory",
+    guidelines: @[],
+    exposure: teDirect,
+    namespace: "builtin",
+    parameters: %*{
+      "type": "object",
+      "properties": {
+        "action": { "type": "string", "enum": ["list", "add", "delete"], "description": "Memory operation" },
+        "text": { "type": "string", "description": "Memory text (for add, max 500 chars)" },
+        "id": { "type": "string", "description": "Memory id or 1-based index (for delete)" },
+        "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional tags" }
+      },
+      "required": ["action"]
+    },
+    execute: execMemoryTool
+  )
+
+  reg.tools["search_sessions"] = AgentTool(
+    name: "search_sessions",
+    description: "Search persisted past sessions by title, path, or transcript content.",
+    snippet: "Search persisted sessions",
+    guidelines: @[],
+    exposure: teDirect,
+    readOnly: true,
+    namespace: "builtin",
+    parameters: %*{
+      "type": "object",
+      "properties": {
+        "query": { "type": "string", "description": "Search query keywords" },
+        "limit": { "type": "integer", "description": "Maximum hits to return (default 10)" },
+        "all_workspaces": { "type": "boolean", "description": "Search across all workspaces instead of current cwd" }
+      },
+      "required": ["query"]
+    },
+    execute: execSearchSessionsTool
   )
 
   reg.tools["tool_search"] = makeToolSearchTool(reg)

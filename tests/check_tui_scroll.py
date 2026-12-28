@@ -433,7 +433,7 @@ with tempfile.TemporaryDirectory(prefix="niya-scroll-") as tmp, \
 
         tick = read_repaints(master, marker=b"Thinking (1", stop_on_marker=True)
         assert set(re.findall(rb"\x1b\[(\d+);\d+H", tick)) == {b"16"}, tick
-        assert sum(mark.encode() in tick for mark in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏") >= 2
+        assert sum(mark.encode() in tick for mark in "⣾⣷⣯⣟⡿⢿⣻⣽") >= 2
         apply_repaints(live_screen, tick)
         assert b"Thinking (1s" in live_screen[16], live_screen[16]
         start_model.set()

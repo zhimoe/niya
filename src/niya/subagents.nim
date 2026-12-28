@@ -888,6 +888,19 @@ proc pendingQuestionCount(m: SubagentManager, job: SubagentJob): int =
   result = job.pendingQuestions.len
   release(m.questionLock)
 
+proc statusCounts*(m: SubagentManager): tuple[running, waiting: int] =
+  ## Lock-ordered (pollLock -> questionLock) fast subagent badge counts for the TUI statusline.
+  if m.isNil or m.closed:
+    return (0, 0)
+  acquire(m.pollLock)
+  defer: release(m.pollLock)
+  for _, job in m.jobs.pairs:
+    let qCount = m.pendingQuestionCount(job)
+    if qCount > 0:
+      inc result.waiting
+    elif job.state == saRunning:
+      inc result.running
+
 proc sendSteer(m: SubagentManager, id, task: string): ToolOutput =
   if task.len == 0 or task.len > SubagentMaxTaskBytes:
     return subagentToolError("Provide a nonempty steer task under " & $SubagentMaxTaskBytes & " bytes.")

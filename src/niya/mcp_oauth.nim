@@ -181,9 +181,20 @@ proc wellKnown(uri: Uri, name: string, withPath: bool): string =
   metadata.query = ""
   $metadata
 
+proc canonicalResourceUrl*(resource: string): string =
+  ## RFC 9728 canonical resource identifier strips query parameters and fragments.
+  try:
+    var u = parseUri(resource.strip())
+    u.query = ""
+    u.anchor = ""
+    $u
+  except CatchableError:
+    resource.strip()
+
 proc discoverOAuth(resource, proxyUrl: string, options: McpOAuthOptions):
     tuple[metadata: JsonNode, scope: string] =
   let resourceUri = checkOAuthUrl(resource)
+  let canonResource = canonicalResourceUrl(resource)
   let resourceIsLocal = isPrivateOrLinkLocalHost(resourceUri.hostname)
   if options.metadataUrl.len > 0:
     let metadata = oauthRequest(options.metadataUrl, HttpGet, proxyUrl,
@@ -209,7 +220,8 @@ proc discoverOAuth(resource, proxyUrl: string, options: McpOAuthOptions):
     let meta = oauthRequest(url, HttpGet, proxyUrl,
       allowLoopback = resourceIsLocal, allowPrivate = resourceIsLocal)
     if meta.status notin 200..299: continue
-    if meta.node{"resource"}.getStr() != resource:
+    let metaRes = canonicalResourceUrl(meta.node{"resource"}.getStr())
+    if metaRes != canonResource and meta.node{"resource"}.getStr() != resource:
       raise newException(McpOAuthError, "OAuth protected-resource metadata does not identify the configured server")
     let servers = meta.node{"authorization_servers"}
     if not servers.isNil and servers.kind == JArray and servers.len > 0:

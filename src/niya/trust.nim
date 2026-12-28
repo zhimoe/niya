@@ -1,6 +1,6 @@
 # Project trust store (~/.pi/agent/trust.json) and core runtime security policies.
 
-import std/[json, options, os, strutils, strtabs, tables, algorithm, tempfiles]
+import std/[json, options, os, sets, strutils, strtabs, tables, algorithm, tempfiles, uri]
 when defined(windows):
   import std/winlean
 when defined(posix):
@@ -60,18 +60,53 @@ type
     sandboxWrap*: CommandSandboxProc
     workspaceReadsOnly*: bool
     noNetwork*: bool
+    turnTainted*: bool
     rules*: PermissionRules
     sessionOutputDirs: Table[string, tuple[device: DeviceId, file: FileId]]
+    sessionFetchOrigins*: HashSet[string]
 
 proc sessionPermissionLabel*(action: PermissionAction): string =
   case action
   of paCreateOutsideFile: "Allow new files in this directory for the session"
+  of paMcpTool: "Allow this origin for the session"
   else: ""
 
 proc resetSessionPermissions*(policy: SecurityPolicy) =
   if policy.isNil:
     return
   policy.sessionOutputDirs.clear()
+  policy.sessionFetchOrigins.clear()
+  policy.turnTainted = false
+
+proc webFetchOrigin*(rawUrl: string): string =
+  ## Normalize an HTTP(S) URL to canonical `scheme://host[:port]` (dropping default ports 80/443 and trailing dots).
+  let cleaned = rawUrl.strip()
+  if cleaned.len == 0:
+    return ""
+  try:
+    let u = parseUri(cleaned)
+    let scheme = u.scheme.toLowerAscii()
+    if scheme notin ["http", "https"]:
+      return ""
+    let host = u.hostname.toLowerAscii().strip(leading = false, chars = {'.'})
+    if host.len == 0:
+      return ""
+    let port = u.port.strip()
+    let includePort = port.len > 0 and not ((scheme == "http" and port == "80") or (scheme == "https" and port == "443"))
+    let hostFmt = if ':' in host and not host.startsWith("["): "[" & host & "]" else: host
+    if includePort: scheme & "://" & hostFmt & ":" & port
+    else: scheme & "://" & hostFmt
+  except CatchableError:
+    ""
+
+proc hasProxyCredentials(rawVal: string): bool =
+  let s = rawVal.strip()
+  if s.len == 0: return false
+  let sep = s.find("://")
+  let rest = if sep >= 0: s[sep + 3 .. ^1] else: s
+  let slash = rest.find('/')
+  let authority = if slash >= 0: rest[0 ..< slash] else: rest
+  '@' in authority
 
 proc safeCanonicalPath*(p: string, linkDepth = 0): string =
   ## Canonicalize p by resolving symlinks component-by-component BEFORE collapsing `..`,
@@ -386,8 +421,29 @@ proc checkNetworkAccess*(policy: SecurityPolicy, toolKind, target: string,
     return "Blocked by permission deny rule (" & matchedRule & "): " & target
   of prdAsk:
     return policy.askOrDeny(paMcpTool, target, "Matched permission ask rule: " & matchedRule, promptOverride)
+  of prdAllow:
+    return ""
   else:
     discard
+  # Taint reapproval for web_fetch when the turn has ingested untrusted external data.
+  # web_search intentionally skips taint reapproval (while keeping its own output tainted).
+  if toolKind == "web_fetch" and policy.turnTainted and policy.mode != smYolo:
+    let origin = webFetchOrigin(target)
+    if origin.len > 0 and origin in policy.sessionFetchOrigins:
+      return ""
+    let prompt = if promptOverride.isNil: policy.prompt else: promptOverride
+    if not prompt.isNil:
+      let labelTarget = if origin.len > 0: origin else: target
+      let dec = prompt(paMcpTool, labelTarget, "Tainted turn requests web_fetch to " & labelTarget)
+      case dec
+      of pdAllow:
+        return ""
+      of pdAllowSession:
+        if origin.len > 0:
+          policy.sessionFetchOrigins.incl(origin)
+        return ""
+      of pdDeny:
+        return "Blocked by user security prompt: tainted turn web_fetch to " & labelTarget
   ""
 
 proc processEnvironment*(policy: SecurityPolicy): StringTableRef =
@@ -396,8 +452,13 @@ proc processEnvironment*(policy: SecurityPolicy): StringTableRef =
   const passthrough = ["PATH", "HOME", "USER", "SHELL", "TERM", "LANG", "TZ",
     "GOCACHE", "GOPATH", "GOMODCACHE", "GOROOT", "GOTMPDIR",
     "RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN"]
+  const proxyKeys = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy"]
+  let allowProxy = policy.isNil or not policy.noNetwork
   for key, value in envPairs():
     if not sandboxed or key in passthrough or key.startsWith("LC_"):
+      result[key] = value
+    elif allowProxy and key in proxyKeys and not hasProxyCredentials(value):
       result[key] = value
   if not policy.isNil:
     let temp = policy.sandboxTempDir
@@ -822,15 +883,17 @@ proc skipCommandWrappers(toks: seq[string]): int =
   var i = 0
   while i < toks.len:
     let t = toks[i]
-    if t in ["sudo", "env", "command", "nohup", "exec"]:
+    if t in ["sudo", "env", "command", "nohup", "exec", "time", "setsid", "builtin",
+             "timeout", "nice", "ionice", "stdbuf", "xargs"]:
       inc i
-      # Skip wrapper flags (e.g., `sudo -u root`, `env -i`) and KEY=VAL assignments.
       while i < toks.len:
         if toks[i].startsWith("-"):
           let flag = toks[i]
           inc i
-          if flag in ["-u", "-g", "-C", "-h", "-p", "-U"] and i < toks.len:
+          if flag in ["-u", "-g", "-C", "-h", "-p", "-U", "-n", "-s", "-k", "-I", "-L", "-P", "-c", "-i", "-o", "-e"] and i < toks.len:
             inc i
+        elif t == "timeout" and toks[i].len > 0 and toks[i][0] in {'0'..'9'}:
+          inc i
         elif '=' in toks[i] and not toks[i].startsWith("="):
           inc i
         else:
@@ -840,6 +903,167 @@ proc skipCommandWrappers(toks: seq[string]): int =
     else:
       break
   i
+
+proc lexShellRawWords(cmd: string): seq[string] =
+  ## Lightweight quote-aware shell word lexer preserving sub-command strings for recursive inspection.
+  var cur = ""
+  var inSingle = false
+  var inDouble = false
+  var i = 0
+  template flushCur() =
+    if cur.len > 0:
+      result.add(cur)
+      cur.setLen(0)
+  while i < cmd.len:
+    let ch = cmd[i]
+    if inSingle:
+      if ch == '\'':
+        inSingle = false
+      else:
+        cur.add(ch)
+      inc i
+    elif inDouble:
+      if ch == '"':
+        inDouble = false
+        inc i
+      elif ch == '\\' and i + 1 < cmd.len:
+        cur.add(cmd[i + 1])
+        i += 2
+      else:
+        cur.add(ch)
+        inc i
+    else:
+      case ch
+      of '\'':
+        inSingle = true
+        inc i
+      of '"':
+        inDouble = true
+        inc i
+      of '\\':
+        if i + 1 < cmd.len:
+          cur.add(cmd[i + 1])
+          i += 2
+        else:
+          inc i
+      of ' ', '\t', '\r', '\n':
+        flushCur()
+        inc i
+      of ';', '|', '&':
+        flushCur()
+        if (ch == '|' or ch == '&') and i + 1 < cmd.len and cmd[i + 1] == ch:
+          result.add(cmd[i .. i + 1])
+          i += 2
+        else:
+          result.add($ch)
+          inc i
+      else:
+        cur.add(ch)
+        inc i
+  flushCur()
+
+proc extractEmbeddedShellSubcommands(cmd: string): seq[string] =
+  ## Extract $(...) and `...` command substitutions plus inline `sh -c`, `eval`, `pwsh -Command`, `cmd /c`, `find -exec`.
+  var i = 0
+  while i < cmd.len:
+    if cmd[i] == '$' and i + 1 < cmd.len and cmd[i + 1] == '(':
+      var depth = 1
+      var j = i + 2
+      while j < cmd.len and depth > 0:
+        if cmd[j] == '(': inc depth
+        elif cmd[j] == ')': dec depth
+        inc j
+      if depth == 0 and j - 1 > i + 2:
+        result.add(cmd[i + 2 ..< j - 1])
+      i = j
+      continue
+    if cmd[i] == '`':
+      let closeIdx = cmd.find('`', i + 1)
+      if closeIdx > i + 1:
+        result.add(cmd[i + 1 ..< closeIdx])
+        i = closeIdx + 1
+        continue
+    inc i
+
+  let words = lexShellRawWords(cmd)
+  var segStart = 0
+  while segStart < words.len:
+    var segEnd = segStart
+    while segEnd < words.len and words[segEnd] notin [";", "|", "||", "&", "&&"]:
+      inc segEnd
+    let seg = words[segStart ..< segEnd]
+    segStart = segEnd + 1
+    if seg.len == 0: continue
+    let idx = skipCommandWrappers(seg)
+    if idx >= seg.len: continue
+    let exe = extractFilename(seg[idx]).toLowerAscii()
+    if exe in ["sh", "bash", "zsh", "dash", "ksh", "fish", "ash"]:
+      var j = idx + 1
+      while j < seg.len:
+        let tok = seg[j]
+        if tok == "-c" or tok == "-lc" or (tok.startsWith("-") and not tok.startsWith("--") and 'c' in tok):
+          if j + 1 < seg.len:
+            result.add(seg[j + 1])
+          break
+        inc j
+    elif exe == "eval" and idx + 1 < seg.len:
+      result.add(seg[idx + 1 .. ^1].join(" "))
+    elif exe in ["pwsh", "powershell", "powershell.exe"]:
+      var j = idx + 1
+      while j < seg.len:
+        if seg[j].toLowerAscii() in ["-c", "-command", "-encodedcommand"] and j + 1 < seg.len:
+          result.add(seg[j + 1])
+          break
+        inc j
+    elif exe in ["cmd", "cmd.exe"]:
+      var j = idx + 1
+      while j < seg.len:
+        if seg[j].toLowerAscii() in ["/c", "/k"] and j + 1 < seg.len:
+          result.add(seg[j + 1 .. ^1].join(" "))
+          break
+        inc j
+    elif exe == "find":
+      var j = idx + 1
+      while j < seg.len:
+        if seg[j] in ["-exec", "-execdir", "-ok"] and j + 1 < seg.len:
+          var endExec = j + 1
+          while endExec < seg.len and seg[endExec] notin [";", "+"]:
+            inc endExec
+          if endExec > j + 1:
+            result.add(seg[j + 1 ..< endExec].join(" "))
+          j = endExec
+        inc j
+
+proc classifyProtectedWriteCommand(cmd: string): tuple[protected: bool, reason: string] =
+  ## Detect shell writes/redirections targeting `.git/` internals or protected credential/agent config paths.
+  let norm = normalizeCommandForCheck(cmd)
+  let protectedTargets = [".git/hooks", ".git/config", "/.ssh/", "/.aws/", "/.gnupg/", "/.kube/", ".netrc",
+                            "/.pi/agent/", ".pi/settings.json", ".pi/mcp.json"]
+  var touchesProtected = false
+  for target in protectedTargets:
+    if target in norm:
+      touchesProtected = true
+      break
+  if not touchesProtected:
+    return (false, "")
+  # Check redirections or mutating tools in the same command.
+  if ">" in cmd:
+    return (true, "Shell redirection modifies protected Git or config path")
+  for seg in norm.split({';', '&', '|', '(', ')'}):
+    let toks = seg.strip().splitWhitespace()
+    let idx = skipCommandWrappers(toks)
+    if idx >= toks.len: continue
+    let exe = extractFilename(toks[idx])
+    if exe in ["tee", "cp", "mv", "rm", "chmod", "chown", "ln", "touch", "truncate", "patch", "install", "dd"]:
+      return (true, "Shell command `" & exe & "` modifies protected Git or config path")
+    if exe in ["sed", "perl", "ruby", "awk"] and (" -i" in seg or "--in-place" in seg):
+      return (true, "In-place edit command `" & exe & "` modifies protected Git or config path")
+    if exe == "find" and ("-delete" in toks or "-exec" in toks):
+      return (true, "Shell `find` modifies protected Git or config path")
+    if exe in ["python", "python3", "node", "deno", "bun", "php", "lua", "perl", "ruby"] and
+        ("open(" in norm or "write" in norm or "unlink" in norm or "remove" in norm or "fs." in norm):
+      return (true, "Script interpreter writes to protected Git or config path")
+  (false, "")
 
 proc hasDestructiveRm(norm: string): bool =
   ## Detect `rm` with recursive + force flags targeting `/`, `/*`, `~`, or `$home`
@@ -912,14 +1136,17 @@ proc classifyCredentialCommand(norm: string): tuple[sensitive: bool, reason: str
       return (true, why)
   (false, "")
 
-proc classifyDangerousCommand*(cmd: string): tuple[dangerous: bool, reason: string] =
-  ## Identify destructive filesystem/git commands or credential-store exfiltration.
+proc classifyDangerousCommandDepth(cmd: string, depth: int): tuple[dangerous: bool, reason: string] =
+  ## Identify destructive filesystem/git commands, protected path writes, or credential-store exfiltration (recursive up to depth 4).
   let norm = normalizeCommandForCheck(cmd)
   if hasDestructiveRm(norm):
     return (true, "Recursive root or home directory deletion (`rm`)")
   let gitRes = hasDestructiveGit(norm)
   if gitRes.dangerous:
     return gitRes
+  let protWrite = classifyProtectedWriteCommand(cmd)
+  if protWrite.protected:
+    return (true, protWrite.reason)
   let patterns = [
     ("rm -rf /", "Recursive root/system deletion (`rm -rf /`)"),
     ("rm -fr /", "Recursive root/system deletion (`rm -fr /`)"),
@@ -943,7 +1170,16 @@ proc classifyDangerousCommand*(cmd: string): tuple[dangerous: bool, reason: stri
   let (isCred, credWhy) = classifyCredentialCommand(norm)
   if isCred:
     return (true, credWhy)
+  if depth < 4:
+    for sub in extractEmbeddedShellSubcommands(cmd):
+      if sub.strip().len > 0 and sub != cmd:
+        let subRes = classifyDangerousCommandDepth(sub, depth + 1)
+        if subRes.dangerous:
+          return subRes
   (false, "")
+
+proc classifyDangerousCommand*(cmd: string): tuple[dangerous: bool, reason: string] =
+  classifyDangerousCommandDepth(cmd, 0)
 
 proc checkShellExecution*(policy: SecurityPolicy, command: string,
                           promptOverride: PermissionPromptCallback = nil): string =
@@ -957,6 +1193,9 @@ proc checkShellExecution*(policy: SecurityPolicy, command: string,
   let (isCred, credWhy) = classifyCredentialCommand(norm)
   if isCred:
     return policy.askOrDeny(paSensitiveFile, command, credWhy, promptOverride)
+  let (protWrite, protWhy) = classifyProtectedWriteCommand(command)
+  if protWrite:
+    return policy.askOrDeny(paSensitiveFile, command, protWhy, promptOverride)
   let (isDang, why) = classifyDangerousCommand(command)
   let reason = if isDang: why
     elif ruleDec == prdAsk: "Matched permission ask rule: " & matchedRule

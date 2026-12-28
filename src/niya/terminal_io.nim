@@ -30,6 +30,7 @@ type
     kkWordRight
     kkEnter
     kkAltEnter
+    kkAltM
     kkNewline
     kkEscape
     kkSpace
@@ -1644,6 +1645,7 @@ proc decodeInputKey(first: int): KeyEvent =
       if next in [ord('A'), ord('B'), ord('C'), ord('D'), ord('H'), ord('F')]:
         return decodeCsiSequence("", char(next))
     of 10, 13: return KeyEvent(kind: kkAltEnter)
+    of ord('m'), ord('M'): return KeyEvent(kind: kkAltM)
     of ord('b'), ord('B'): return KeyEvent(kind: kkWordLeft)
     of ord('f'), ord('F'): return KeyEvent(kind: kkWordRight)
     of 8, 127: return KeyEvent(kind: kkCtrlW)

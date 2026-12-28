@@ -10,6 +10,7 @@ const
 proc decodeBinding(key: string): set[KeyKind] =
   case key.strip().toLowerAscii()
   of "alt+enter": {kkAltEnter}
+  of "alt+m": {kkAltM}
   of "shift+enter", "ctrl+j": {kkNewline}
   of "shift+tab": {kkShiftTab}
   of "ctrl+a": {kkCtrlA}

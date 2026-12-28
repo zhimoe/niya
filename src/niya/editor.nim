@@ -1,7 +1,7 @@
 # Interactive multi-line TUI input editor: UTF-8/CJK cursor editing, undo/kill-ring, persistent history, bracketed paste markers, $EDITOR, and /command + @file autocomplete.
 
 import std/[algorithm, json, monotimes, options, os, osproc, parseutils, sets, strutils, tables, tempfiles, times, unicode]
-import ./[terminal_io, trust]
+import ./[terminal_io, trust, config, redaction]
 
 const
   MaxHistoryEntries* = 200
@@ -62,8 +62,14 @@ type
     isSubscription*: bool
     workingStatus*: string
     queuedMessages*: seq[string]
+    hasFollowUpQueued*: bool
     attachmentRows*: seq[string]
     runningShellTasks*: int
+    runningSubagents*: int
+    waitingSubagents*: int
+    goalActive*: bool
+    goalCyclesDone*: int
+    goalMaxCycles*: int
 
   EditorOutcomeKind* = enum
     eokSubmit
@@ -247,9 +253,11 @@ proc loadEditorHistory*(historyFile: string): seq[string] =
     discard
 
 proc appendEditorHistory*(ed: InputEditor, promptText: string) =
-  ## Record a non-empty prompt into in-memory and on-disk history, deduplicating consecutive identical entries.
+  ## Record a non-empty prompt into in-memory and on-disk history, deduplicating consecutive entries and skipping secrets.
   let clean = promptText.strip()
   if clean.len == 0:
+    return
+  if containsKnownSecret(promptText):
     return
   if ed.history.len > 0 and ed.history[^1] == promptText:
     ed.historyIndex = ed.history.len
@@ -264,7 +272,7 @@ proc appendEditorHistory*(ed: InputEditor, promptText: string) =
       var outLines: seq[string] = @[]
       for item in ed.history:
         outLines.add($(%*{ "text": item }))
-      writeFile(ed.historyFile, outLines.join("\n") & "\n")
+      writeFileAtomic(ed.historyFile, outLines.join("\n") & "\n", mode0600 = true)
     except CatchableError:
       discard
 
@@ -484,7 +492,9 @@ proc refreshAutocomplete*(ed: InputEditor) =
     let query = uptoCursor[1 .. ^1]
     var matches: seq[AutocompleteItem] = @[]
     for cmd in ed.commands:
-      let sc = fuzzyScore(query, cmd.name)
+      var sc = fuzzyScore(query, cmd.name)
+      if query.len > 0 and cmd.name.toLowerAscii() == query.toLowerAscii():
+        sc = 2000
       if sc > 0:
         let disp = "/" & cmd.name & (if cmd.argumentHint.len > 0: " " & cmd.argumentHint else: "")
         let ins = "/" & cmd.name & (if cmd.argumentHint.len > 0: " " else: "")
@@ -1145,18 +1155,31 @@ proc renderEditorFrame*(ed: InputEditor, status: EditorStatusInfo, termCols: int
   spareRows -= attachmentRows
   for i in 0 ..< attachmentRows:
     result.add(truncateVisible(status.attachmentRows[i], cols))
-  let queueRows = min(status.queuedMessages.len, spareRows div 3)
+  let queueRows = min(status.queuedMessages.len, min(5, spareRows div 3))
   let totalSuggestions = if ed.acKind != ackNone: ed.acItems.len else: 0
   let menuRows = min(totalSuggestions, min(AutocompleteMaxVisible + 1, (spareRows - queueRows + 1) div 2))
   let inputRows = spareRows + 1 - queueRows - menuRows
 
   for i in 0 ..< queueRows:
     if i == queueRows - 1 and queueRows < status.queuedMessages.len:
-      let summary = "  ↳ " & $(status.queuedMessages.len - i) & " queued messages"
+      let summary = "  ▸ +" & $(status.queuedMessages.len - i) & " queued messages"
       result.add(styleBrand(truncateVisible(summary, cols)))
     else:
-      let oneLine = status.queuedMessages[i].replace("\n", " ").strip()
-      result.add("  " & styleBrand("↳ Queued: ") & styleMuted(truncateVisible(oneLine, cols - 12)))
+      let rawItem = status.queuedMessages[i]
+      let lineCount = rawItem.count('\n') + 1
+      let firstLine = rawItem.splitLines()[0].strip()
+      let extraTag = if lineCount > 1: " (+" & $(lineCount - 1) & " lines)" else: ""
+      let hintFull = if i == 0 and status.hasFollowUpQueued: "  (Alt+M to send immediately)" else: ""
+      let hintShort = if i == 0 and status.hasFollowUpQueued: "  (Alt+M)" else: ""
+      let basePrefix = "  " & styleBrand("▸ Queued: ")
+      let avail = max(8, cols - 12)
+      let previewText = firstLine & extraTag
+      let rowHint =
+        if hintFull.len > 0 and visibleWidth(previewText) + hintFull.len <= avail: hintFull
+        elif hintShort.len > 0 and visibleWidth(previewText) + hintShort.len <= avail: hintShort
+        else: ""
+      let maxPreview = max(4, avail - rowHint.len)
+      result.add(basePrefix & styleMuted(truncateVisible(previewText, maxPreview)) & styleHint(rowHint))
 
   # Suggestions grow upward so opening the menu keeps the input and footer in place.
   if menuRows > 0:
@@ -1264,8 +1287,15 @@ proc renderEditorFrame*(ed: InputEditor, status: EditorStatusInfo, termCols: int
   let cwdFull = statusCwdPart(status.cwd, status.gitBranch, 28, true)
   let cwdShort = statusCwdPart(status.cwd, status.gitBranch, 16, false)
   var extraParts: seq[string] = @[]
+  if status.goalActive:
+    let maxC = if status.goalMaxCycles > 0: status.goalMaxCycles else: 8
+    extraParts.add(styleTool("goal " & $status.goalCyclesDone & "/" & $maxC))
   if status.runningShellTasks > 0:
     extraParts.add(styleTool($status.runningShellTasks & " bg"))
+  if status.waitingSubagents > 0:
+    extraParts.add(styleWarning($status.waitingSubagents & " agent?"))
+  elif status.runningSubagents > 0:
+    extraParts.add(styleTool($status.runningSubagents & " sub"))
   if status.sessionName.len > 0:
     extraParts.add(styleMuted(truncateVisible(status.sessionName, 18)))
 

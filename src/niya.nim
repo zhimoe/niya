@@ -1113,7 +1113,8 @@ proc main(): int =
   let toolOverrides = if toolsSpec.len > 0: @[toolsSpec] else: @[]
   let subagentProfileSet = discoverSubagentProfiles(cfg.agentDir, cfg.cwd, cfg.projectTrusted)
   let extraTools = if subagentsEnabled: subagentTools(subagentProfileSet.profiles) else: @[]
-  let (toolReg, mcpMgr) = configureRuntimeTools(cfg, toolOverrides, noTools, noMcp, secPolicy, extraTools)
+  let (toolReg, mcpMgr) = configureRuntimeTools(cfg, toolOverrides, noTools, noMcp, secPolicy, extraTools,
+    backgroundMcp = isInteractive)
   if not isInteractive and outputMode != "rpc":
     toolReg.activeNames.excl("ask_question")
   if not noTools:

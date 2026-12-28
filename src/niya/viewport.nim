@@ -221,6 +221,78 @@ proc toggleCollapsibleBlock*(t: Transcript, idx = -1, setExpanded = none(bool)):
   t.pruneOldLines()
   true
 
+proc toggleCollapsibleAtLine*(t: Transcript, absLine: int): bool =
+  ## Toggle the collapsible block covering `absLine` (for mouse click-to-expand).
+  if t.isNil or absLine < 0 or absLine >= t.lines.len:
+    return false
+  for i in countdown(t.collapsibleBlocks.high, 0):
+    let blk = t.collapsibleBlocks[i]
+    if absLine >= blk.startLine and absLine < blk.startLine + blk.currentLen:
+      return t.toggleCollapsibleBlock(i)
+  false
+
+proc rollupLinesRange*(t: Transcript, id: string, startLine, endLine: int,
+                       collapsedHeader, expandedHeader: string,
+                       minLines = 8): bool =
+  ## Roll up a heavy completed turn's process rows (`[startLine ..< endLine)`) into one collapsible turn block.
+  if t.isNil or startLine < 0 or endLine > t.lines.len or endLine - startLine < minLines:
+    return false
+  var innerExpanded: seq[string] = @[expandedHeader]
+  for i in startLine ..< endLine:
+    innerExpanded.add("  │ " & t.lines[i])
+  let seg = if startLine < t.lineSeg.len: t.lineSeg[startLine] else: t.currentSegment()
+  let delta = 1 - (endLine - startLine)
+
+  var newLines = newSeqOfCap[string](t.lines.len + delta)
+  var newLineSeg = newSeqOfCap[int](t.lineSeg.len + delta)
+  for i in 0 ..< startLine:
+    newLines.add(t.lines[i])
+    newLineSeg.add(t.lineSeg[i])
+  newLines.add(collapsedHeader)
+  newLineSeg.add(seg)
+  for i in endLine ..< t.lines.len:
+    newLines.add(t.lines[i])
+    newLineSeg.add(t.lineSeg[i])
+  t.lines = newLines
+  t.lineSeg = newLineSeg
+
+  for sIdx in 0 ..< t.segStart.len:
+    if t.segStart[sIdx] >= endLine:
+      t.segStart[sIdx] = max(0, t.segStart[sIdx] + delta)
+    elif t.segStart[sIdx] > startLine:
+      t.segStart[sIdx] = startLine
+
+  # Drop inner collapsible blocks absorbed by the turn roll-up and adjust later blocks.
+  var keptBlocks: seq[CollapsibleBlock] = @[]
+  var inserted = false
+  let turnBlock = CollapsibleBlock(
+    id: id,
+    startLine: startLine,
+    currentLen: 1,
+    segIdx: seg,
+    collapsedLines: @[collapsedHeader],
+    expandedLines: innerExpanded,
+    expanded: false
+  )
+  for blk in t.collapsibleBlocks:
+    if blk.startLine >= startLine and blk.startLine < endLine:
+      continue
+    if not inserted and blk.startLine >= endLine:
+      keptBlocks.add(turnBlock)
+      inserted = true
+    var nb = blk
+    if nb.startLine >= endLine:
+      nb.startLine += delta
+    keptBlocks.add(nb)
+  if not inserted:
+    keptBlocks.add(turnBlock)
+  if keptBlocks.len > MaxCollapsibleBlocks:
+    keptBlocks = keptBlocks[keptBlocks.len - MaxCollapsibleBlocks .. ^1]
+  t.collapsibleBlocks = keptBlocks
+  if t.scrollUp > 0:
+    t.scrollUp = clamp(t.scrollUp + delta, 0, t.maxScrollUp())
+  true
+
 proc toggleAllCollapsibleBlocks*(t: Transcript, expandAll: bool): int =
   ## Expand or collapse all stored collapsible blocks in a single O(N) pass; returns count changed.
   if t.collapsibleBlocks.len == 0:

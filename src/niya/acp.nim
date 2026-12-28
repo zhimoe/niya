@@ -4,10 +4,14 @@
 import std/[json, options, os, strutils]
 when defined(windows):
   import std/winlean
-import ./[question_json, types, config, trust, session, agent, runtime_factory, tools, release_info, utf8, cli_options, session_ops, turn_runner, shell_tasks]
+import ./[question_json, types, config, trust, session, agent, runtime_factory, tools, release_info, utf8, cli_options, session_ops, turn_runner, shell_tasks, rewind, doctor, redaction]
 
 const
   AcpProtocols = [1, 2]
+  AcpMaxLineBytes = 32 * 1024 * 1024
+  AcpMaxPromptImages = 4
+  AcpMaxPromptImageBytes = 20 * 1024 * 1024
+  AcpSessionListPageSize = 50
   AcpUsage = """
 Usage: niya --acp [--agent-dir <dir>] [--model <provider/model>] [--provider <name>]
                  [--api-key <key>] [--thinking <level>] [--security <mode>] [--yolo]
@@ -34,6 +38,7 @@ type
     cwd: string
     busy: bool
     activeAbort: AbortFlag
+    activeToolCallId: string
     nextRequestId: int
     deferred: seq[string]
 
@@ -118,11 +123,158 @@ proc stopReasonAcp(reason: StopReason): string =
 
 proc toolKind(name: string): string =
   case name
-  of "read", "ls": "read"
-  of "grep", "find": "search"
-  of "write", "edit": "edit"
+  of "read", "ls", "git_status", "git_diff", "git_log": "read"
+  of "grep", "find", "search_sessions": "search"
+  of "write", "edit", "apply_patch": "edit"
+  of "delete_file": "delete"
+  of "move_file": "move"
   of "bash", "powershell": "execute"
+  of "web_fetch", "web_search", "browser": "fetch"
   else: "other"
+
+proc toolLocations(name: string, args: JsonNode): JsonNode =
+  result = newJArray()
+  if args.isNil or args.kind != JObject:
+    return
+  let p = args{"path"}.getStr(args{"source"}.getStr(args{"file"}.getStr(""))).strip()
+  if p.len > 0:
+    var loc = %*{"path": p}
+    if args.hasKey("offset") and args["offset"].kind == JInt:
+      loc["line"] = args["offset"]
+    result.add(loc)
+
+proc buildModesPayload(rt: AgentRuntime): JsonNode =
+  let curMode = if rt.planMode: "plan"
+    elif not rt.security.isNil and rt.security.mode == smYolo: "yolo"
+    else: "auto"
+  %*{
+    "currentModeId": curMode,
+    "availableModes": [
+      {"id": "auto", "name": "Auto", "description": "Standard workspace edits with safety prompts"},
+      {"id": "plan", "name": "Plan", "description": "Read-only exploration and planning mode"},
+      {"id": "yolo", "name": "Yolo", "description": "Auto-approve non-sensitive actions"}
+    ]
+  }
+
+proc buildConfigOptionsPayload(rt: AgentRuntime): JsonNode =
+  let curMode = if rt.planMode: "plan"
+    elif not rt.security.isNil and rt.security.mode == smYolo: "yolo"
+    else: "auto"
+  let curModel = rt.currentModel.provider & "/" & rt.currentModel.id
+  let curThought = $rt.thinkingLevel
+  %*[
+    {
+      "id": "mode",
+      "name": "Mode",
+      "category": "mode",
+      "type": "select",
+      "currentValue": curMode,
+      "options": [
+        {"value": "auto", "name": "Auto"},
+        {"value": "plan", "name": "Plan"},
+        {"value": "yolo", "name": "Yolo"}
+      ]
+    },
+    {
+      "id": "model",
+      "name": "Model",
+      "category": "model",
+      "type": "select",
+      "currentValue": curModel,
+      "options": [{"value": curModel, "name": curModel}]
+    },
+    {
+      "id": "thought_level",
+      "name": "Thought Level",
+      "category": "thought_level",
+      "type": "select",
+      "currentValue": curThought,
+      "options": [
+        {"value": "off", "name": "Off"},
+        {"value": "low", "name": "Low"},
+        {"value": "medium", "name": "Medium"},
+        {"value": "high", "name": "High"},
+        {"value": "max", "name": "Max"}
+      ]
+    }
+  ]
+
+proc emitAvailableCommands(state: AcpState) =
+  if state.session.isNil:
+    return
+  var cmds = %*[
+    {"name": "plan", "description": "Toggle or manage read-only Plan Mode"},
+    {"name": "compact", "description": "Compact conversation context"},
+    {"name": "changes", "description": "Show workspace changes"},
+    {"name": "rewind", "description": "Rewind conversation and files to an earlier point"}
+  ]
+  for sk in state.session.rt.skills:
+    cmds.add(%*{"name": "skill:" & sk.name, "description": sk.description})
+  state.sendUpdate(%*{
+    "sessionUpdate": "available_commands_update",
+    "availableCommands": cmds
+  })
+
+proc replaySessionHistory(state: AcpState) =
+  ## Replay active branch messages as ACP v1 session/update notifications for `session/load`.
+  if state.session.isNil:
+    return
+  let (msgs, _, _) = state.session.rt.session.buildActiveContext()
+  for msg in msgs:
+    case msg.role
+    of mrUser:
+      for b in msg.userBlocks:
+        if b.kind == ckText and b.text.len > 0:
+          state.sendUpdate(%*{
+            "sessionUpdate": "user_message_chunk",
+            "content": {"type": "text", "text": b.text}
+          })
+        elif b.kind == ckImage and b.data.len > 0:
+          state.sendUpdate(%*{
+            "sessionUpdate": "user_message_chunk",
+            "content": {"type": "image", "data": b.data, "mimeType": b.mimeType}
+          })
+    of mrAssistant:
+      for b in msg.assistantBlocks:
+        case b.kind
+        of ckThinking:
+          if b.thinking.len > 0:
+            state.sendUpdate(%*{
+              "sessionUpdate": "agent_thought_chunk",
+              "content": {"type": "text", "text": b.thinking}
+            })
+        of ckText:
+          if b.text.len > 0:
+            state.sendUpdate(%*{
+              "sessionUpdate": "agent_message_chunk",
+              "content": {"type": "text", "text": b.text}
+            })
+        of ckToolCall:
+          state.sendUpdate(%*{
+            "sessionUpdate": (if state.version == 1: "tool_call" else: "tool_call_update"),
+            "toolCallId": b.id,
+            "title": b.name,
+            "kind": toolKind(b.name),
+            "status": "in_progress",
+            "rawInput": redactJsonStrings(b.arguments),
+            "locations": toolLocations(b.name, b.arguments)
+          })
+        of ckImage:
+          discard
+    of mrToolResult:
+      let outTxt = collectText(msg.resultBlocks)
+      var contentArr = newJArray()
+      if outTxt.len > 0:
+        contentArr.add(%*{"type": "content", "content": {"type": "text", "text": outTxt}})
+      state.sendUpdate(%*{
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": msg.toolCallId,
+        "status": (if msg.isError: "failed" else: "completed"),
+        "content": contentArr,
+        "rawOutput": outTxt
+      })
+    of mrSystem:
+      discard
 
 proc readAvailableInput(state: AcpState) =
   if state.inputClosed:
@@ -133,6 +285,9 @@ proc readAvailableInput(state: AcpState) =
     stdin.getFileHandle()
   let (chunk, eof) = readAvailableFd(stdinFd)
   if chunk.len > 0:
+    if state.inputBuffer.len + chunk.len > AcpMaxLineBytes:
+      state.inputClosed = true
+      return
     state.inputBuffer.add(chunk)
   if eof:
     state.inputClosed = true
@@ -175,20 +330,61 @@ proc closeSession(state: AcpState) =
 
 proc promptBlocks(params: JsonNode): tuple[text: string, images: seq[ContentBlock], error: string] =
   let prompt = params{"prompt"}
-  if prompt.isNil or prompt.kind != JArray:
-    return ("", @[], "prompt must be an array")
+  if prompt.isNil:
+    return ("", @[], "prompt is required")
+  if prompt.kind == JString:
+    result.text = prompt.getStr()
+    if result.text.strip().len == 0:
+      result.error = "prompt contains no text or images"
+    return
+  if prompt.kind != JArray:
+    return ("", @[], "prompt must be an array or string")
+  var totalImageBytes = 0
   for promptItem in prompt.items:
+    if promptItem.kind != JObject:
+      continue
     case promptItem{"type"}.getStr()
     of "text":
+      if result.text.len > 0: result.text.add("\n")
       result.text.add(promptItem{"text"}.getStr())
+    of "audio":
+      return ("", @[], "audio prompt blocks are not supported")
     of "image":
       let data = promptItem{"data"}.getStr()
       if data.len > 0:
+        if result.images.len >= AcpMaxPromptImages:
+          return ("", @[], "prompt exceeds maximum of " & $AcpMaxPromptImages & " images")
+        let decodedLen = (data.len * 3) div 4
+        if totalImageBytes + decodedLen > AcpMaxPromptImageBytes:
+          return ("", @[], "prompt images exceed 20 MiB total size limit")
+        totalImageBytes += decodedLen
         result.images.add(imageBlock(data, promptItem{"mimeType"}.getStr("image/png")))
     of "resource":
       let resource = promptItem{"resource"}
-      if not resource.isNil:
-        result.text.add(resource{"text"}.getStr())
+      if not resource.isNil and resource.kind == JObject:
+        if resource.hasKey("text") and resource["text"].kind == JString:
+          let uri = resource{"uri"}.getStr("")
+          if result.text.len > 0: result.text.add("\n")
+          if uri.len > 0:
+            result.text.add("[Resource: " & uri & "]\n")
+          result.text.add(resource["text"].getStr())
+        elif resource.hasKey("blob") and resource["blob"].kind == JString:
+          let mime = resource{"mimeType"}.getStr("")
+          if mime.startsWith("image/"):
+            let data = resource["blob"].getStr()
+            if result.images.len >= AcpMaxPromptImages:
+              return ("", @[], "prompt exceeds maximum of " & $AcpMaxPromptImages & " images")
+            let decodedLen = (data.len * 3) div 4
+            if totalImageBytes + decodedLen > AcpMaxPromptImageBytes:
+              return ("", @[], "prompt images exceed 20 MiB total size limit")
+            totalImageBytes += decodedLen
+            result.images.add(imageBlock(data, mime))
+    of "resource_link":
+      let uri = promptItem{"uri"}.getStr("")
+      let name = promptItem{"name"}.getStr("")
+      if uri.len > 0:
+        if result.text.len > 0: result.text.add("\n")
+        result.text.add("[Resource link" & (if name.len > 0: " " & name else: "") & ": " & uri & "]")
     else:
       discard
   if result.text.strip().len == 0 and result.images.len == 0:
@@ -250,9 +446,10 @@ proc versionResponse(state: AcpState): JsonNode =
     %*{
       "protocolVersion": 1,
       "agentCapabilities": {
-        "loadSession": false,
-        "promptCapabilities": {"image": true},
-        "mcpCapabilities": {}
+        "loadSession": true,
+        "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true},
+        "mcpCapabilities": {"http": false, "sse": false},
+        "sessionCapabilities": {"list": {}, "resume": {}}
       },
       "agentInfo": {"name": "niya", "title": "Niya", "version": NiyaVersion},
       "authMethods": []
@@ -284,11 +481,12 @@ proc askPermission(state: AcpState, action: PermissionAction, target, reason: st
   let requestId = %state.nextRequestId
   inc state.nextRequestId
   let title = if reason.len > 0: reason else: target
+  let callId = if state.activeToolCallId.len > 0: state.activeToolCallId else: "niya-tool"
   let params =
     if state.version == 1:
       %*{
         "sessionId": state.session.rt.session.id,
-        "toolCall": {"toolCallId": "niya-tool", "title": title & "\n" & target},
+        "toolCall": {"toolCallId": callId, "title": title & "\n" & target, "status": "pending"},
         "options": permissionOptions(action)
       }
     else:
@@ -296,7 +494,7 @@ proc askPermission(state: AcpState, action: PermissionAction, target, reason: st
         "sessionId": state.session.rt.session.id,
         "title": title,
         "description": target,
-        "subject": {"type": "tool_call", "toolCall": {"toolCallId": "niya-tool"}},
+        "subject": {"type": "tool_call", "toolCall": {"toolCallId": callId}},
         "options": permissionOptions(action)
       }
   if state.version == 2:
@@ -441,6 +639,7 @@ proc handlePrompt(state: AcpState, id: JsonNode, params: JsonNode) =
       else:
         discard
     of aekToolStart:
+      state.activeToolCallId = ev.toolCallId
       toolTitles.add(ev.toolName)
       state.sendUpdate(%*{
         "sessionUpdate": (if state.version == 1: "tool_call" else: "tool_call_update"),
@@ -448,15 +647,23 @@ proc handlePrompt(state: AcpState, id: JsonNode, params: JsonNode) =
         "title": ev.toolName,
         "kind": toolKind(ev.toolName),
         "status": "in_progress",
-        "rawInput": ev.toolArgs
+        "rawInput": redactJsonStrings(ev.toolArgs),
+        "locations": toolLocations(ev.toolName, ev.toolArgs)
       })
     of aekToolEnd:
+      if state.activeToolCallId == ev.endToolCallId:
+        state.activeToolCallId = ""
+      let outTxt = collectText(ev.toolOutput.content)
+      var contentArr = newJArray()
+      if outTxt.len > 0:
+        contentArr.add(%*{"type": "content", "content": {"type": "text", "text": outTxt}})
       state.sendUpdate(%*{
         "sessionUpdate": "tool_call_update",
         "toolCallId": ev.endToolCallId,
         "status": (if ev.toolOutput.isError: "failed" else: "completed"),
-        "_meta":{"diff":ev.toolOutput.diff,"fullOutputPath":ev.toolOutput.fullOutputPath},
-        "rawOutput": collectText(ev.toolOutput.content)
+        "content": contentArr,
+        "_meta": {"diff": ev.toolOutput.diff, "fullOutputPath": ev.toolOutput.fullOutputPath},
+        "rawOutput": outTxt
       })
     of aekRunEnd:
       acknowledgeUser(state.session.rt.statusSnapshot().leafId)
@@ -557,11 +764,16 @@ proc handleSessionNew(state: AcpState, id: JsonNode, params: JsonNode) =
     state.closeSession()
     state.session = buildSession(state, cwd)
     state.cwd = cwd
-    sendResult(id, %*{"sessionId": state.session.rt.session.id})
+    sendResult(id, %*{
+      "sessionId": state.session.rt.session.id,
+      "modes": buildModesPayload(state.session.rt),
+      "configOptions": buildConfigOptionsPayload(state.session.rt)
+    })
+    state.emitAvailableCommands()
   except CatchableError as e:
     sendError(id, -32603, e.msg)
 
-proc handleSessionResume(state: AcpState, id: JsonNode, params: JsonNode) =
+proc handleSessionResume(state: AcpState, id: JsonNode, params: JsonNode, replayHistory = false) =
   let sessionId = params{"sessionId"}.getStr("")
   if sessionId.len == 0:
     sendError(id, -32602, "sessionId is required")
@@ -576,14 +788,21 @@ proc handleSessionResume(state: AcpState, id: JsonNode, params: JsonNode) =
       state.closeSession()
       state.session = openSessionById(state, sessionId, cwd)
       state.cwd = cwd
+    if replayHistory:
+      state.replaySessionHistory()
     if state.version == 2:
       state.sendUpdate(%*{"sessionUpdate": "state_update", "state": "idle"})
-    sendResult(id, newJObject())
+    sendResult(id, %*{
+      "sessionId": state.session.rt.session.id,
+      "modes": buildModesPayload(state.session.rt),
+      "configOptions": buildConfigOptionsPayload(state.session.rt)
+    })
+    state.emitAvailableCommands()
   except CatchableError as e:
     sendError(id, -32002, e.msg, %*{"sessionId": sessionId})
 
 proc handleSessionLoad(state: AcpState, id: JsonNode, params: JsonNode) =
-  handleSessionResume(state, id, params)
+  handleSessionResume(state, id, params, replayHistory = true)
 
 proc handleSessionClose(state: AcpState, id: JsonNode, params: JsonNode) =
   if state.version == 2:
@@ -599,17 +818,54 @@ proc handleSessionList(state: AcpState, id: JsonNode, params: JsonNode) =
     cwd = getCurrentDir()
   let preCfg = loadConfigBundle(cwd, state.opts.agentDir, projectTrusted = false, loadContext = false)
   let sessionsRoot = resolveSessionsRoot(preCfg, "")
-  var sessions = newJArray()
+  var allItems: seq[JsonNode] = @[]
   let activeId = if not state.session.isNil: state.session.rt.session.id else: ""
   if not state.session.isNil:
-    sessions.add(%*{"sessionId": activeId, "cwd": state.session.rt.session.cwd,
+    allItems.add(%*{"sessionId": activeId, "cwd": state.session.rt.session.cwd,
       "title": state.session.rt.session.displayName})
   for info in listSessions(sessionsRoot, cwd):
     if activeId.len > 0 and info.id == activeId:
       continue
-    sessions.add(%*{"sessionId": info.id, "cwd": info.cwd, "title": info.displayName,
+    allItems.add(%*{"sessionId": info.id, "cwd": info.cwd, "title": info.displayName,
       "updatedAt": info.timestamp})
-  sendResult(id, %*{"sessions": sessions})
+  var offset = 0
+  let cursorRaw = params{"cursor"}.getStr("").strip()
+  if cursorRaw.len > 0:
+    try: offset = max(0, parseInt(cursorRaw))
+    except ValueError: offset = 0
+  let stopAt = min(allItems.len, offset + AcpSessionListPageSize)
+  var sessions = newJArray()
+  for idx in offset ..< stopAt:
+    sessions.add(allItems[idx])
+  var res = %*{"sessions": sessions}
+  if stopAt < allItems.len:
+    res["nextCursor"] = %($stopAt)
+  sendResult(id, res)
+
+proc handleSetMode(state: AcpState, id: JsonNode, params: JsonNode) =
+  if state.session.isNil:
+    sendError(id, -32002, "No active session")
+    return
+  let modeVal = params{"modeId"}.getStr(params{"mode"}.getStr("")).strip().toLowerAscii()
+  if modeVal.len == 0:
+    sendError(id, -32602, "modeId is required")
+    return
+  if modeVal == "plan":
+    discard opSetPlanMode(state.session.rt, true)
+  elif modeVal in ["auto", "yolo"]:
+    if state.session.rt.planMode:
+      discard opSetPlanMode(state.session.rt, false)
+    let res = opSetSecurityMode(state.session.rt, modeVal)
+    if not res.ok:
+      sendError(id, -32602, res.error)
+      return
+  else:
+    sendError(id, -32602, "Unsupported modeId: " & modeVal)
+    return
+  let cfgOpts = buildConfigOptionsPayload(state.session.rt)
+  state.sendUpdate(%*{"sessionUpdate": "current_mode_update", "currentModeId": modeVal})
+  state.sendUpdate(%*{"sessionUpdate": "config_option_update", "configOptions": cfgOpts})
+  sendResult(id, %*{"modeId": modeVal, "configOptions": cfgOpts})
 
 proc handleSetConfigOption(state: AcpState, id: JsonNode, params: JsonNode) =
   if state.session.isNil:
@@ -617,27 +873,77 @@ proc handleSetConfigOption(state: AcpState, id: JsonNode, params: JsonNode) =
     return
   let option = params{"optionId"}.getStr(params{"configId"}.getStr("")).toLowerAscii()
   let value = params{"value"}
-  if option in ["model", "modelId"] and value.kind == JString:
+  var modeChanged = false
+  if option in ["model", "modelid"] and value.kind == JString:
     let res = opSetModel(state.session.rt, "", value.getStr(), allowPatternFallback = true)
     if not res.ok:
       sendError(id, -32602, res.error)
       return
-  elif option in ["thinking", "effort"] and value.kind == JString:
+  elif option in ["thinking", "effort", "thought_level"] and value.kind == JString:
     let res = opSetThinkingLevel(state.session.rt, value.getStr())
     if not res.ok:
       sendError(id, -32602, res.error)
       return
   elif option in ["security", "security_mode", "mode"] and value.kind == JString:
-    let res = opSetSecurityMode(state.session.rt, value.getStr())
-    if not res.ok:
-      sendError(id, -32602, res.error)
-      return
+    let mv = value.getStr().strip().toLowerAscii()
+    if mv == "plan":
+      discard opSetPlanMode(state.session.rt, true)
+    else:
+      if state.session.rt.planMode:
+        discard opSetPlanMode(state.session.rt, false)
+      let res = opSetSecurityMode(state.session.rt, mv)
+      if not res.ok:
+        sendError(id, -32602, res.error)
+        return
+    modeChanged = true
   elif option in ["plan", "plan_mode"]:
     let enabled = if value.kind == JBool: value.getBool()
       elif value.kind == JString: value.getStr().toLowerAscii() in ["on", "true", "1", "yes"]
       else: false
     discard opSetPlanMode(state.session.rt, enabled)
+    modeChanged = true
+  else:
+    sendError(id, -32602, "Unknown config option: " & option)
+    return
+  let cfgOpts = buildConfigOptionsPayload(state.session.rt)
+  if modeChanged:
+    let curMode = buildModesPayload(state.session.rt)["currentModeId"].getStr("auto")
+    state.sendUpdate(%*{"sessionUpdate": "current_mode_update", "currentModeId": curMode})
+  state.sendUpdate(%*{"sessionUpdate": "config_option_update", "configOptions": cfgOpts})
+  sendResult(id, %*{"configOptions": cfgOpts})
+
+proc handleAuthenticate(state: AcpState, id: JsonNode, params: JsonNode) =
+  let meth = params{"methodId"}.getStr("none").strip().toLowerAscii()
+  if meth notin ["none", "env", "configured"]:
+    sendError(id, -32602, "Unsupported authentication methodId: " & meth)
+    return
   sendResult(id, newJObject())
+
+proc handleRewindExt(state: AcpState, id: JsonNode, params: JsonNode) =
+  if state.session.isNil:
+    sendError(id, -32002, "No active session")
+    return
+  let targetId = params{"targetEntryId"}.getStr(params{"entryId"}.getStr("")).strip()
+  if targetId.len == 0:
+    sendError(id, -32602, "targetEntryId is required")
+    return
+  let dryRun = params{"dryRun"}.getBool(params{"preview"}.getBool(false))
+  let moveFiles = params{"moveFiles"}.getBool(true)
+  let force = params{"force"}.getBool(false)
+  let res = opRewindSession(state.session.rt, targetId, moveFiles = moveFiles, force = force, dryRun = dryRun)
+  if not res.ok:
+    sendError(id, -32602, res.error)
+  else:
+    sendResult(id, resultToJson(res.value))
+
+proc handleDoctorExt(state: AcpState, id: JsonNode, params: JsonNode) =
+  let cwd = if state.cwd.len > 0: state.cwd else: getCurrentDir()
+  let trusted = if not state.session.isNil: state.session.rt.cfg.projectTrusted else: false
+  let checks = runDoctorChecks(cwd, state.opts.agentDir, trusted, checkMcp = params{"checkMcp"}.getBool(false))
+  var arr = newJArray()
+  for c in checks:
+    arr.add(%*{"name": c.name, "status": c.status, "detail": c.detail, "hint": c.hint})
+  sendResult(id, %*{"checks": arr})
 
 proc handleGoal(state: AcpState, id: JsonNode, params: JsonNode) =
   if state.session.isNil:
@@ -775,18 +1081,17 @@ proc handleRequest(state: AcpState, id: JsonNode, methodName: string, params: Js
   of "session/resume":
     handleSessionResume(state, id, params)
   of "session/load":
-    if state.version == 1: handleSessionLoad(state, id, params)
-    else: sendError(id, -32601, "Method not found")
+    handleSessionLoad(state, id, params)
   of "session/close":
     handleSessionClose(state, id, params)
   of "session/list":
-    if state.version == 2: handleSessionList(state, id, params)
-    else: sendError(id, -32601, "Method not found")
+    handleSessionList(state, id, params)
   of "session/prompt":
     handlePrompt(state, id, params)
+  of "session/set_mode":
+    handleSetMode(state, id, params)
   of "session/set_config_option":
-    if state.version == 2: handleSetConfigOption(state, id, params)
-    else: sendError(id, -32601, "Method not found")
+    handleSetConfigOption(state, id, params)
   of "session/cancel":
     if not state.activeAbort.isNil:
       state.activeAbort.aborted = true
@@ -795,6 +1100,8 @@ proc handleRequest(state: AcpState, id: JsonNode, methodName: string, params: Js
     if not state.activeAbort.isNil:
       state.activeAbort.aborted = true
     sendResult(id, newJObject())
+  of "authenticate":
+    handleAuthenticate(state, id, params)
   of "_niya/goal":
     handleGoal(state, id, params)
   of "_niya/mode":
@@ -809,7 +1116,11 @@ proc handleRequest(state: AcpState, id: JsonNode, methodName: string, params: Js
     handleBtw(state, id, params)
   of "_niya/search_sessions":
     handleSearchSessions(state, id, params)
-  of "authenticate", "auth/login", "auth/logout":
+  of "_niya/rewind":
+    handleRewindExt(state, id, params)
+  of "_niya/doctor":
+    handleDoctorExt(state, id, params)
+  of "auth/login", "auth/logout":
     sendError(id, -32601, "Authentication is not supported")
   else:
     sendError(id, -32601, "Method not found: " & methodName)

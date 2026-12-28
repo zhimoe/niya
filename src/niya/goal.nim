@@ -6,6 +6,10 @@ import ./[types, session, utf8, config]
 const
   GoalVersion* = 1
   GoalMaxChecks* = 50
+  GoalDefaultMaxCycles* = 8
+  GoalMaxCyclesCap* = 30
+  GoalMaxMilestones* = 12
+  GoalMaxDeadEnds* = 6
 
 type
   GoalStatus* = enum
@@ -29,12 +33,25 @@ type
     createdAt*, updatedAt*: int64
     startEntryId*: string
     verifierModel*: string
+    verifyCommand*: string
+    maxCycles*: int
+    cyclesDone*: int
+    maxCostUsd*: float
+    milestones*: seq[string]
+    deadEnds*: seq[string]
     checks*: seq[GoalCheck]
 
   GoalStore* = ref object
     path*: string
     writable*: bool
     state*: GoalState
+
+  ParsedGoalArgs* = object
+    goal*: string
+    verifyCommand*: string
+    maxCycles*: int
+    maxCostUsd*: float
+    error*: string
 
 proc goalSidecarPath*(sm: SessionManager): string =
   if sm.filePath.len > 0:
@@ -43,7 +60,7 @@ proc goalSidecarPath*(sm: SessionManager): string =
     ""
 
 proc emptyGoalState(): GoalState =
-  GoalState(version: GoalVersion, status: gsArmed)
+  GoalState(version: GoalVersion, status: gsArmed, maxCycles: GoalDefaultMaxCycles)
 
 proc statusFromString(value: string): GoalStatus =
   case value
@@ -79,6 +96,25 @@ proc stateFromJson(node: JsonNode): GoalState =
   result.updatedAt = node{"updatedAt"}.getBiggestInt(0)
   result.startEntryId = node{"startEntryId"}.getStr("")
   result.verifierModel = node{"verifierModel"}.getStr("")
+  result.verifyCommand = node{"verifyCommand"}.getStr("")
+  let mc = node{"maxCycles"}.getInt(GoalDefaultMaxCycles)
+  result.maxCycles = clamp(mc, 1, GoalMaxCyclesCap)
+  result.cyclesDone = max(0, node{"cyclesDone"}.getInt(0))
+  result.maxCostUsd = max(0.0, node{"maxCostUsd"}.getFloat(0.0))
+  let ms = node{"milestones"}
+  if ms != nil and ms.kind == JArray:
+    for item in ms.items:
+      if item.kind == JString and item.getStr().strip().len > 0:
+        result.milestones.add(item.getStr().strip())
+  if result.milestones.len > GoalMaxMilestones:
+    result.milestones = result.milestones[result.milestones.len - GoalMaxMilestones .. ^1]
+  let de = node{"deadEnds"}
+  if de != nil and de.kind == JArray:
+    for item in de.items:
+      if item.kind == JString and item.getStr().strip().len > 0:
+        result.deadEnds.add(item.getStr().strip())
+  if result.deadEnds.len > GoalMaxDeadEnds:
+    result.deadEnds = result.deadEnds[result.deadEnds.len - GoalMaxDeadEnds .. ^1]
   let checks = node{"checks"}
   if checks != nil and checks.kind == JArray:
     for item in checks.items:
@@ -109,6 +145,12 @@ proc goalToJson*(state: GoalState): JsonNode =
   var checks = newJArray()
   for check in state.checks:
     checks.add(goalCheckToJson(check))
+  var milestones = newJArray()
+  for m in state.milestones:
+    milestones.add(%m)
+  var deadEnds = newJArray()
+  for d in state.deadEnds:
+    deadEnds.add(%d)
   %*{
     "version": state.version,
     "goal": state.goal,
@@ -117,6 +159,12 @@ proc goalToJson*(state: GoalState): JsonNode =
     "updatedAt": state.updatedAt,
     "startEntryId": state.startEntryId,
     "verifierModel": state.verifierModel,
+    "verifyCommand": state.verifyCommand,
+    "maxCycles": (if state.maxCycles > 0: state.maxCycles else: GoalDefaultMaxCycles),
+    "cyclesDone": state.cyclesDone,
+    "maxCostUsd": state.maxCostUsd,
+    "milestones": milestones,
+    "deadEnds": deadEnds,
     "checks": checks
   }
 
@@ -143,7 +191,8 @@ proc isArmed*(store: GoalStore): bool =
   hasGoal(store) and store.state.status == gsArmed
 
 proc setGoal*(store: GoalStore, goal: string, startEntryId: string,
-              verifierModel = "") =
+              verifierModel = "", verifyCommand = "",
+              maxCycles = GoalDefaultMaxCycles, maxCostUsd = 0.0) =
   if store.isNil:
     return
   store.state = GoalState(
@@ -154,9 +203,140 @@ proc setGoal*(store: GoalStore, goal: string, startEntryId: string,
     updatedAt: nowUnixMs(),
     startEntryId: startEntryId,
     verifierModel: verifierModel,
+    verifyCommand: verifyCommand.strip(),
+    maxCycles: clamp(if maxCycles > 0: maxCycles else: GoalDefaultMaxCycles, 1, GoalMaxCyclesCap),
+    cyclesDone: 0,
+    maxCostUsd: max(0.0, maxCostUsd),
+    milestones: @[],
+    deadEnds: @[],
     checks: @[]
   )
   store.saveGoalStore()
+
+proc addMilestone*(store: GoalStore, text: string) =
+  if not hasGoal(store): return
+  let cleaned = text.strip()
+  if cleaned.len == 0 or cleaned in store.state.milestones: return
+  store.state.milestones.add(cleaned)
+  if store.state.milestones.len > GoalMaxMilestones:
+    store.state.milestones.delete(0)
+  store.saveGoalStore()
+
+proc addDeadEnd*(store: GoalStore, text: string) =
+  if not hasGoal(store): return
+  let cleaned = text.strip()
+  if cleaned.len == 0 or cleaned in store.state.deadEnds: return
+  store.state.deadEnds.add(cleaned)
+  if store.state.deadEnds.len > GoalMaxDeadEnds:
+    store.state.deadEnds.delete(0)
+  store.saveGoalStore()
+
+proc recordGoalCycle*(store: GoalStore) =
+  if not hasGoal(store): return
+  inc store.state.cyclesDone
+  store.saveGoalStore()
+
+proc formatGoalLedger*(store: GoalStore): string =
+  ## Format compaction-proof Active Goal Ledger injected into prompt & compaction summaries.
+  if not isArmed(store):
+    return ""
+  let s = store.state
+  let maxC = if s.maxCycles > 0: s.maxCycles else: GoalDefaultMaxCycles
+  var lines: seq[string] = @[
+    "[Active Goal Ledger]",
+    "Goal: " & s.goal,
+    "Progress: cycle " & $s.cyclesDone & "/" & $maxC
+  ]
+  if s.verifyCommand.len > 0:
+    lines.add("Verify command: " & s.verifyCommand)
+  if s.maxCostUsd > 0.0:
+    lines.add("Cost budget: $" & formatFloat(s.maxCostUsd, ffDecimal, 2))
+  if s.milestones.len > 0:
+    lines.add("Milestones:")
+    for m in s.milestones:
+      lines.add("- " & m)
+  if s.deadEnds.len > 0:
+    lines.add("Dead ends to avoid:")
+    for d in s.deadEnds:
+      lines.add("- " & d)
+  if s.checks.len > 0:
+    let last = s.checks[^1]
+    if last.feedback.len > 0:
+      lines.add("Latest verification feedback: " & last.feedback)
+  lines.join("\n")
+
+proc tokenizeQuotedGoalArgs(raw: string): seq[string] =
+  var i = 0
+  while i < raw.len:
+    while i < raw.len and raw[i] in {' ', '\t', '\r', '\n'}:
+      inc i
+    if i >= raw.len: break
+    var tok = ""
+    if raw[i] in {'"', '\''}:
+      let q = raw[i]
+      inc i
+      while i < raw.len and raw[i] != q:
+        if raw[i] == '\\' and i + 1 < raw.len and q == '"':
+          inc i
+        tok.add(raw[i])
+        inc i
+      if i < raw.len and raw[i] == q:
+        inc i
+    else:
+      while i < raw.len and raw[i] notin {' ', '\t', '\r', '\n'}:
+        tok.add(raw[i])
+        inc i
+    result.add(tok)
+
+proc parseGoalArgs*(raw: string): ParsedGoalArgs =
+  ## Parse `/goal [--verify "<cmd>"] [--cycles N] [--budget X] <goal>`.
+  result.maxCycles = GoalDefaultMaxCycles
+  let toks = tokenizeQuotedGoalArgs(raw.strip())
+  var goalParts: seq[string] = @[]
+  var i = 0
+  while i < toks.len:
+    let t = toks[i]
+    if t == "--verify" and i + 1 < toks.len:
+      result.verifyCommand = toks[i + 1]
+      i += 2
+    elif t.startsWith("--verify="):
+      result.verifyCommand = t["--verify=".len .. ^1]
+      inc i
+    elif t == "--cycles" and i + 1 < toks.len:
+      try:
+        result.maxCycles = clamp(parseInt(toks[i + 1]), 1, GoalMaxCyclesCap)
+      except ValueError:
+        result.error = "Invalid --cycles value: " & toks[i + 1]
+        return
+      i += 2
+    elif t.startsWith("--cycles="):
+      let val = t["--cycles=".len .. ^1]
+      try:
+        result.maxCycles = clamp(parseInt(val), 1, GoalMaxCyclesCap)
+      except ValueError:
+        result.error = "Invalid --cycles value: " & val
+        return
+      inc i
+    elif t == "--budget" and i + 1 < toks.len:
+      let val = toks[i + 1].strip(chars = {'$'})
+      try:
+        result.maxCostUsd = max(0.0, parseFloat(val))
+      except ValueError:
+        result.error = "Invalid --budget value: " & toks[i + 1]
+        return
+      i += 2
+    elif t.startsWith("--budget="):
+      let val = t["--budget=".len .. ^1].strip(chars = {'$'})
+      try:
+        result.maxCostUsd = max(0.0, parseFloat(val))
+      except ValueError:
+        result.error = "Invalid --budget value: " & val
+        return
+      inc i
+    else:
+      goalParts.add(t)
+      inc i
+  result.goal = goalParts.join(" ").strip()
 
 proc cancelGoal*(store: GoalStore) =
   if not hasGoal(store):

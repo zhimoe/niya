@@ -1,6 +1,10 @@
 # Secret detection and redaction shared by tool output, checkpoints, hooks, and taint.
 
-import std/[base64, json, strutils]
+import std/[algorithm, base64, json, locks, strutils]
+
+const
+  StreamRedactMaxBuffer* = 16 * 1024
+  MinLiteralSecretLen* = 8
 
 type
   SecretPattern = object
@@ -8,10 +12,43 @@ type
     minSuffix: int
     kind: string
 
+  StreamRedactor* = ref object
+    pending: string
+    suppressed: bool
+    inPrivateKey: bool
+
+var
+  literalSecretsLock: Lock
+  literalSecrets: seq[string] = @[]
+
+initLock(literalSecretsLock)
+
+proc registerLiteralSecret*(secret: string) =
+  ## Register a literal credential value (>= 8 chars) for redaction across all outputs.
+  let cleaned = secret.strip()
+  if cleaned.len < MinLiteralSecretLen:
+    return
+  acquire(literalSecretsLock)
+  defer: release(literalSecretsLock)
+  if cleaned notin literalSecrets:
+    literalSecrets.add(cleaned)
+    literalSecrets.sort(proc(a, b: string): int = cmp(b.len, a.len))
+
+proc clearLiteralSecrets*() =
+  acquire(literalSecretsLock)
+  defer: release(literalSecretsLock)
+  literalSecrets.setLen(0)
+
+proc snapshotLiteralSecrets(): seq[string] =
+  acquire(literalSecretsLock)
+  defer: release(literalSecretsLock)
+  result = literalSecrets
+
 const SecretPatterns = [
   SecretPattern(prefix: "sk-ant-", minSuffix: 12, kind: "anthropic-key"),
   SecretPattern(prefix: "sk-proj-", minSuffix: 12, kind: "openai-key"),
   SecretPattern(prefix: "sk_live_", minSuffix: 12, kind: "stripe-key"),
+  SecretPattern(prefix: "rk_live_", minSuffix: 12, kind: "stripe-key"),
   SecretPattern(prefix: "sk-", minSuffix: 16, kind: "api-key"),
   SecretPattern(prefix: "github_pat_", minSuffix: 20, kind: "github-token"),
   SecretPattern(prefix: "ghp_", minSuffix: 12, kind: "github-token"),
@@ -19,9 +56,12 @@ const SecretPatterns = [
   SecretPattern(prefix: "ghs_", minSuffix: 12, kind: "github-token"),
   SecretPattern(prefix: "ghu_", minSuffix: 12, kind: "github-token"),
   SecretPattern(prefix: "glpat-", minSuffix: 12, kind: "gitlab-token"),
+  SecretPattern(prefix: "hf_", minSuffix: 16, kind: "hf-token"),
   SecretPattern(prefix: "xoxb-", minSuffix: 10, kind: "slack-token"),
   SecretPattern(prefix: "xoxp-", minSuffix: 10, kind: "slack-token"),
+  SecretPattern(prefix: "xoxa-", minSuffix: 10, kind: "slack-token"),
   SecretPattern(prefix: "AKIA", minSuffix: 16, kind: "aws-access-key"),
+  SecretPattern(prefix: "ASIA", minSuffix: 16, kind: "aws-session-key"),
   SecretPattern(prefix: "AIza", minSuffix: 30, kind: "google-api-key")
 ]
 
@@ -165,41 +205,77 @@ proc redactPrivateKeyBlock(text: string, start: int): tuple[stop: int, found: bo
     search = endAt + endMarker.len
   (text.len, true)
 
+proc matchUrlCredentials(text: string, start: int): tuple[passStart, passEnd: int, found: bool] =
+  ## Match `scheme://user:pass@host` at `start` (pointing to `:` in `://`), returning password range.
+  if not startsWithAt(text, "://", start):
+    return (0, 0, false)
+  var p = start + 3
+  var colonPos = -1
+  var atPos = -1
+  while p < text.len:
+    let ch = text[p]
+    if ch in {'/', ' ', '\t', '\r', '\n', '"', '\'', '<', '>', ')'}:
+      break
+    if ch == ':' and colonPos < 0:
+      colonPos = p
+    elif ch == '@':
+      atPos = p
+      break
+    inc p
+  if colonPos > start + 3 and atPos > colonPos + 1:
+    return (colonPos + 1, atPos, true)
+  (0, 0, false)
+
 proc redactSecrets*(text: string): tuple[text: string, changed: bool] =
-  ## Replace complete known secret tokens. The surrounding text is preserved.
+  ## Replace complete known secret tokens and registered literal secrets. Surrounding text is preserved.
   if text.len == 0:
     return ("", false)
+  var work = text
+  var changed = false
+  let literals = snapshotLiteralSecrets()
+  for lit in literals:
+    if lit.len >= MinLiteralSecretLen and lit in work:
+      work = work.replace(lit, "[REDACTED:secret]")
+      changed = true
+
   var output = ""
   var copyFrom = 0
   var i = 0
-  var changed = false
+  var patternChanged = false
 
   template emitReplacement(startIdx: int, replacement: string, nextIdx: int) =
-    if not changed:
-      output = newStringOfCap(text.len)
+    if not patternChanged:
+      output = newStringOfCap(work.len)
+      patternChanged = true
       changed = true
     if startIdx > copyFrom:
-      output.add(text[copyFrom ..< startIdx])
+      output.add(work[copyFrom ..< startIdx])
     output.add(replacement)
     copyFrom = nextIdx
     i = nextIdx
 
-  while i < text.len:
-    case text[i]
+  while i < work.len:
+    case work[i]
+    of ':':
+      if startsWithAt(work, "://", i):
+        let urlCred = matchUrlCredentials(work, i)
+        if urlCred.found:
+          emitReplacement(urlCred.passStart, "[REDACTED:url-secret]", urlCred.passEnd)
+          continue
     of '-':
-      if startsWithAt(text, "-----BEGIN ", i):
-        let keyBlock = redactPrivateKeyBlock(text, i)
+      if startsWithAt(work, "-----BEGIN ", i):
+        let keyBlock = redactPrivateKeyBlock(work, i)
         if keyBlock.found:
           emitReplacement(i, "[REDACTED:private-key]", keyBlock.stop)
           continue
-    of 's', 'g', 'x', 'A':
-      if isBoundaryBefore(text, i):
+    of 's', 'r', 'g', 'h', 'x', 'A':
+      if isBoundaryBefore(work, i):
         var matched = false
         for pattern in SecretPatterns:
-          if pattern.prefix[0] != text[i] or not startsWithAt(text, pattern.prefix, i):
+          if pattern.prefix[0] != work[i] or not startsWithAt(work, pattern.prefix, i):
             continue
           var stop = i + pattern.prefix.len
-          while stop < text.len and isTokenChar(text[stop]):
+          while stop < work.len and isTokenChar(work[stop]):
             inc stop
           if stop - i >= pattern.prefix.len + pattern.minSuffix:
             emitReplacement(i, "[REDACTED:" & pattern.kind & "]", stop)
@@ -207,38 +283,38 @@ proc redactSecrets*(text: string): tuple[text: string, changed: bool] =
             break
         if matched:
           continue
-      if text[i] == 'A':
-        let awsMatch = matchAwsSecretAssignment(text, i)
+      if work[i] == 'A':
+        let awsMatch = matchAwsSecretAssignment(work, i)
         if awsMatch.found:
           emitReplacement(awsMatch.valStart, "[REDACTED:aws-secret-key]", awsMatch.valEnd)
           continue
     of 'a':
-      let awsMatch = matchAwsSecretAssignment(text, i)
+      let awsMatch = matchAwsSecretAssignment(work, i)
       if awsMatch.found:
         emitReplacement(awsMatch.valStart, "[REDACTED:aws-secret-key]", awsMatch.valEnd)
         continue
     of 'b', 'B':
-      if isBoundaryBefore(text, i):
-        if startsWithIgnoreAsciiCaseAt(text, "bearer", i) and
-            i + 6 < text.len and text[i + 6] in {' ', '\t'}:
+      if isBoundaryBefore(work, i):
+        if startsWithIgnoreAsciiCaseAt(work, "bearer", i) and
+            i + 6 < work.len and work[i + 6] in {' ', '\t'}:
           var tokStart = i + 6
-          while tokStart < text.len and text[tokStart] in {' ', '\t'}:
+          while tokStart < work.len and work[tokStart] in {' ', '\t'}:
             inc tokStart
           var stop = tokStart
-          while stop < text.len and isTokenChar(text[stop]):
+          while stop < work.len and isTokenChar(work[stop]):
             inc stop
           if stop - tokStart >= 8:
             emitReplacement(tokStart, "[REDACTED:bearer-token]", stop)
             continue
-        if startsWithIgnoreAsciiCaseAt(text, "basic ", i):
+        if startsWithIgnoreAsciiCaseAt(work, "basic ", i):
           var stop = i + 6
-          while stop < text.len and isBase64Char(text[stop]):
+          while stop < work.len and isBase64Char(work[stop]):
             inc stop
-          if stop - (i + 6) >= 8 and looksLikeBasicCredential(text, i, text[i + 6 ..< stop]):
+          if stop - (i + 6) >= 8 and looksLikeBasicCredential(work, i, work[i + 6 ..< stop]):
             emitReplacement(i + 6, "[REDACTED:basic-auth]", stop)
             continue
     of 'e':
-      let jwtEnd = matchJwtAt(text, i)
+      let jwtEnd = matchJwtAt(work, i)
       if jwtEnd > i:
         emitReplacement(i, "[REDACTED:jwt]", jwtEnd)
         continue
@@ -246,14 +322,74 @@ proc redactSecrets*(text: string): tuple[text: string, changed: bool] =
       discard
     inc i
 
-  if not changed:
-    return (text, false)
-  if copyFrom < text.len:
-    output.add(text[copyFrom ..< text.len])
+  if not patternChanged:
+    return (work, changed)
+  if copyFrom < work.len:
+    output.add(work[copyFrom ..< work.len])
   (output, true)
 
 proc containsKnownSecret*(text: string): bool =
   redactSecrets(text).changed
+
+proc newStreamRedactor*(): StreamRedactor =
+  StreamRedactor(pending: "", suppressed: false, inPrivateKey: false)
+
+proc potentialSecretTailStart(text: string): int =
+  ## Keep a bounded trailing suffix when a partial secret prefix or active token could straddle a chunk boundary.
+  if text.len == 0:
+    return 0
+  let beginPos = text.rfind("-----BEGIN ")
+  if beginPos >= 0 and text.find("-----END ", beginPos) < 0:
+    return beginPos
+  let lookback = max(0, text.len - 256)
+  var i = text.len
+  while i > lookback:
+    let ch = text[i - 1]
+    if ch in {'\n', '\r', ' ', '\t', '"', '\'', ',', ';', ')', ']', '}'}:
+      break
+    dec i
+  # Also retain a few chars before whitespace for `Bearer <tok>` / `Basic <tok>` / `aws_secret_access_key = <tok>`.
+  if i > lookback:
+    let prevSpace = max(lookback, i - 32)
+    let window = text[prevSpace ..< text.len].toLowerAscii()
+    if "bearer" in window or "basic" in window or "aws_secret" in window or "-----" in window or "://" in window:
+      return prevSpace
+  i
+
+proc feed*(sr: StreamRedactor, chunk: string): string =
+  ## Feed a streaming chunk and emit the safe redacted prefix while buffering boundary-spanning tails.
+  if sr.isNil or chunk.len == 0:
+    return ""
+  if sr.suppressed:
+    if '\n' in chunk:
+      let nl = chunk.find('\n')
+      sr.suppressed = false
+      sr.pending = ""
+      if nl + 1 < chunk.len:
+        return sr.feed(chunk[nl + 1 .. ^1])
+    return ""
+  sr.pending.add(chunk)
+  if sr.pending.len > StreamRedactMaxBuffer:
+    let redacted = redactSecrets(sr.pending).text
+    sr.pending = ""
+    sr.suppressed = true
+    if redacted.len <= StreamRedactMaxBuffer:
+      return redacted & "[REDACTED:stream-overflow]"
+    return "[REDACTED]"
+  let splitAt = potentialSecretTailStart(sr.pending)
+  if splitAt <= 0:
+    return ""
+  let ready = sr.pending[0 ..< splitAt]
+  sr.pending = sr.pending[splitAt .. ^1]
+  redactSecrets(ready).text
+
+proc flush*(sr: StreamRedactor): string =
+  ## Flush any remaining buffered bytes at end-of-stream.
+  if sr.isNil or sr.pending.len == 0:
+    return ""
+  result = redactSecrets(sr.pending).text
+  sr.pending = ""
+  sr.suppressed = false
 
 proc redactJsonStrings*(node: JsonNode): JsonNode =
   ## Redact string values recursively; useful for structured sub-agent reports.

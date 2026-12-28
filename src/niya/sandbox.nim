@@ -104,10 +104,15 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
       profile.add("(allow file-write-data (literal \"/dev/null\")) ")
       profile.add("(allow file-write* (subpath " & escapeJson(scratch) & ")) ")
       if mode == sandboxWorkspaceWrite:
+        profile.add("(allow file-read* file-write* (literal \"/dev/ptmx\") (regex #\"^/dev/ttys[0-9]+$\")) ")
         for wsRoot in allWorkspaces:
           profile.add("(allow file-write* (subpath " & escapeJson(wsRoot) & ")) ")
           profile.add("(deny file-write* (subpath " & escapeJson(wsRoot / ".git" / "hooks") & ")) ")
           profile.add("(deny file-write* (literal " & escapeJson(wsRoot / ".git" / "config") & ")) ")
+          profile.add("(deny file-write* (literal " & escapeJson(wsRoot / ".git" / "config.worktree") & ")) ")
+        if homeDir.len > 0:
+          profile.add("(deny file-write* (literal " & escapeJson(homeDir / ".gitconfig") & ")) ")
+          profile.add("(deny file-write* (subpath " & escapeJson(homeDir / ".config" / "git") & ")) ")
       if agentDir.len > 0:
         profile.add("(deny file-read* file-write* (subpath " & escapeJson(agentDir) & ")) ")
       if hasAgentSkills:

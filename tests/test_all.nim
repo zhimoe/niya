@@ -14,3 +14,4 @@ include ./test_sdk
 include ./test_properties
 include ./test_browser
 include ./test_harness_web_fetch
+include ./test_mote_ris_alignment
