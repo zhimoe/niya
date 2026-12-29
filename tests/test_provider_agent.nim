@@ -1709,3 +1709,12 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     for i in 0 ..< toolsBefore.len:
       check toolsAfter[i]["name"] == toolsBefore[i]["name"]
     check toolsAfter[toolsAfter.len - 1]["name"].getStr() == "mcp__ops__deploy_helper"
+
+suite "Session transaction recovery":
+  test "only the first matching result survives":
+    let call = AgentMessage(role: mrAssistant, assistantBlocks: @[toolCallBlock("a", "read", %*{})])
+    let good = newToolResultMessage("a", "read", ToolOutput(content: @[textBlock("first")]))
+    let orphan = newToolResultMessage("b", "read", ToolOutput(content: @[textBlock("orphan")]))
+    let repaired = repairIncompleteToolTransactions(@[call, orphan, good, good])
+    require repaired.messages.len == 2
+    check repaired.messages[1].toolCallId == "a"

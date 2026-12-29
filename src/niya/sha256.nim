@@ -104,7 +104,7 @@ proc sha256*(data: string): Sha256Digest =
     return sha256([])
   sha256(data.toOpenArrayByte(0, data.high))
 
-proc toHexLower*(digest: openArray[byte]): string =
+proc toHexLower(digest: openArray[byte]): string =
   result = newStringOfCap(digest.len * 2)
   for b in digest:
     result.add(HexDigits[int(b shr 4)])

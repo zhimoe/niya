@@ -404,7 +404,7 @@ proc totalLines*(t: Transcript): int =
 proc atBottom*(t: Transcript): bool =
   t.scrollUp <= 0
 
-proc lineAt*(t: Transcript, idx: int): string =
+proc lineAt(t: Transcript, idx: int): string =
   if idx < 0:
     return ""
   if idx < t.lines.len:
@@ -468,7 +468,7 @@ proc renderPinnedEcho(t: Transcript, prompt: string, above, width: int): string 
     row.add(hint)
   userBarRow(row, width)
 
-proc renderStickyHeader*(t: Transcript, segIdx, above, width: int): string =
+proc renderStickyHeader(t: Transcript, segIdx, above, width: int): string =
   ## Pin the turn's user message above the topmost visible row, in a gray bar.
   ## Fall back to the owning segment's label
   ## when the viewport starts above the first user message (boot banner, notes).

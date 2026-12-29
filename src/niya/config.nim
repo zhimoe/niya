@@ -90,8 +90,14 @@ type
     timeoutMs*: int
     servers*: OrderedTable[string, LspServerConfig]
 
+  BrowserMode* = enum
+    bmAutoConnect = "auto-connect"
+    bmProfile = "profile"
+    bmCdp = "cdp"
+    bmIsolated = "isolated"
+
   BrowserSettings* = object
-    mode*: string
+    mode*: BrowserMode
     headed*: bool
     cdp*: string
     profileDir*: string
@@ -171,7 +177,7 @@ type
     headers*: Table[string, string]
     compat*: OpenAICompat
     samplingParams*: JsonNode
-    ## Pi `thinkingLevelMap`: a missing level uses its own name, `none` marks a level the model rejects (JSON null).
+    ## `thinkingLevelMap`: a missing level uses its own name, `none` marks a level the model rejects (JSON null).
     thinkingLevelMap*: Table[ThinkingLevel, Option[string]]
 
   ProviderConfig* = object
@@ -261,7 +267,7 @@ proc resolveConfigValue*(
   allowCommands = true,
   allowHostEnv = true
 ): Option[string] =
-  ## Resolve a Pi config value: !command, $VAR / ${VAR} template, or literal.
+  ## Resolve a config value: !command, $VAR / ${VAR} template, or literal.
   if raw.len == 0:
     return none(string)
   if raw.startsWith("!"):
@@ -341,7 +347,7 @@ proc resolveConfigValue*(
 # Tool selection list merger (supports plain replacement or +tool / -tool delta syntax)
 
 proc applyToolListSpec*(current: seq[string], entries: openArray[string]): seq[string] =
-  ## Apply Pi's defaultTools / --tools selection semantics (+name, -name, or replacement).
+  ## Apply defaultTools / --tools selection semantics (+name, -name, or replacement).
   if entries.len == 0:
     return @[]
   var hasPlain = false
@@ -375,7 +381,7 @@ proc applyToolListSpec*(current: seq[string], entries: openArray[string]): seq[s
   active
 
 proc defaultSettings*(): NiyaSettings =
-  ## Built-in startup settings matching Pi defaults.
+  ## Built-in startup settings.
   NiyaSettings(
     defaultProvider: "",
     defaultModel: "",
@@ -391,7 +397,7 @@ proc defaultSettings*(): NiyaSettings =
       evidenceBytes: 32 * 1024, diffBytes: 12 * 1024),
     permissions: PermissionRules(allow: @[], ask: @[], deny: @[]),
     lsp: LspSettings(enabled: false, timeoutMs: 2500, servers: initOrderedTable[string, LspServerConfig]()),
-    browser: BrowserSettings(mode: "auto-connect", headed: false, cdp: "", profileDir: "", executablePath: ""),
+    browser: BrowserSettings(mode: bmAutoConnect, headed: false, cdp: "", profileDir: "", executablePath: ""),
     sessionDir: "",
     compaction: CompactionSettings(enabled: true, reserveTokens: 16384, keepRecentTokens: 20000,
       compactMaxTokens: 8192, maxOutputTokensBoost: 8192),
@@ -412,9 +418,6 @@ proc defaultSettings*(): NiyaSettings =
 
 proc normalizeBrowserSettings*(cfg: BrowserSettings): BrowserSettings =
   result = cfg
-  result.mode = cfg.mode.strip().toLowerAscii()
-  if result.mode notin BrowserModes:
-    result.mode = "auto-connect"
   result.cdp = cfg.cdp.strip()
   result.profileDir = cfg.profileDir.strip()
   result.executablePath = cfg.executablePath.strip()
@@ -483,7 +486,7 @@ proc mergeSettingsNode*(s: var NiyaSettings, node: JsonNode, baseDir: string, is
         s.modelThinkingLevels[k] = parseThinkingLevel(v.getStr(), s.defaultThinkingLevel)
   assignBool(node, "hideThinkingBlock", s.hideThinkingBlock)
 
-  # Per Pi security spec: defaultProjectTrust and httpProxy can ONLY be set in agent-directory settings.
+  # defaultProjectTrust and httpProxy can ONLY be set in agent-directory settings.
   if isUserScope:
     if node.hasKey("defaultProjectTrust") and node["defaultProjectTrust"].kind == JString:
       case node["defaultProjectTrust"].getStr().toLowerAscii()
@@ -572,7 +575,7 @@ proc mergeSettingsNode*(s: var NiyaSettings, node: JsonNode, baseDir: string, is
     let b = node["browser"]
     if b.hasKey("mode") and b["mode"].kind == JString:
       let rawMode = b["mode"].getStr().strip().toLowerAscii()
-      s.browser.mode = if rawMode in BrowserModes: rawMode else: "auto-connect"
+      s.browser.mode = parseEnum[BrowserMode](rawMode, bmAutoConnect)
     assignBool(b, "headed", s.browser.headed)
     if b.hasKey("cdp") and b["cdp"].kind == JString:
       s.browser.cdp = b["cdp"].getStr().strip()
@@ -683,7 +686,7 @@ proc loadAuthFile*(path: string, diagnostics: var seq[string]): Table[string, St
       if k.len > 0:
         result[providerId] = StoredCredential(kind: ckApiKey, rawKeyOrToken: k, env: envMap)
     of "oauth":
-      # Pi stores OAuth tokens under access / accessToken / token depending on provider flow.
+      # Providers store OAuth tokens under access / accessToken / token depending on provider flow.
       var tok = entry{"access"}.getStr("")
       if tok.len == 0: tok = entry{"accessToken"}.getStr("")
       if tok.len == 0: tok = entry{"token"}.getStr("")
@@ -791,7 +794,7 @@ proc saveBrowserSettings*(agentDir: string, cfg: BrowserSettings): bool =
   if parsed.isNone: return false
   let norm = normalizeBrowserSettings(cfg)
   var obj = newJObject()
-  obj["mode"] = %norm.mode
+  obj["mode"] = %($norm.mode)
   if norm.headed:
     obj["headed"] = %true
   if norm.cdp.len > 0:
@@ -883,7 +886,7 @@ proc parsePricing(node: JsonNode): ModelPricing =
   )
 
 proc parseThinkingLevelMap*(node: JsonNode): Table[ThinkingLevel, Option[string]] =
-  ## Parse Pi's `thinkingLevelMap` object (`"medium": null` marks an unsupported level).
+  ## Parse `thinkingLevelMap` object (`"medium": null` marks an unsupported level).
   result = initTable[ThinkingLevel, Option[string]]()
   if node.isNil or node.kind != JObject:
     return
@@ -896,7 +899,7 @@ proc parseThinkingLevelMap*(node: JsonNode): Table[ThinkingLevel, Option[string]
     of JString: result[lv] = some(v.getStr())
     else: discard
 
-proc parseModelEntry*(providerId, providerApi, providerBaseUrl: string, providerCompat: OpenAICompat, node: JsonNode): Option[ModelConfig] =
+proc parseModelEntry(providerId, providerApi, providerBaseUrl: string, providerCompat: OpenAICompat, node: JsonNode): Option[ModelConfig] =
   ## Parse a single model definition under models.json providers.<id>.models[].
   if node.isNil or node.kind != JObject:
     return none(ModelConfig)
@@ -935,7 +938,7 @@ proc parseModelEntry*(providerId, providerApi, providerBaseUrl: string, provider
     thinkingLevelMap: parseThinkingLevelMap(node{"thinkingLevelMap"})
   ))
 
-proc loadModelsJson*(path: string, diagnostics: var seq[string]): Table[string, ProviderConfig] =
+proc loadModelsJson(path: string, diagnostics: var seq[string]): Table[string, ProviderConfig] =
   ## Load custom and overridden providers from ~/.niya/agent/models.json.
   result = initTable[string, ProviderConfig]()
   let parsed = readJsonFileSafe(path, diagnostics)
@@ -998,7 +1001,7 @@ proc findContextFileInDir(dir: string): Option[ContextFile] =
           discard
   none(ContextFile)
 
-proc discoverContextFiles*(cwd, agentDir: string, projectTrusted = false): seq[ContextFile] =
+proc discoverContextFiles(cwd, agentDir: string, projectTrusted = false): seq[ContextFile] =
   ## Load context files from user agentDir and, when projectTrusted is true,
   ## the ancestor chain down to cwd.
   var seenPaths = initHashSet[string]()
@@ -1072,7 +1075,7 @@ proc loadConfigBundle*(
 
   let auth = loadAuthFile(agentDir / "auth.json", diagnostics)
   let customProviders = loadModelsJson(agentDir / "models.json", diagnostics)
-  # Load Pi's cached models-store.json separately so refreshed catalog entries replace built-in static lists cleanly
+  # Load cached models-store.json separately so refreshed catalog entries replace built-in static lists cleanly
   var storeProviders = initTable[string, ProviderConfig]()
   let storeOpt = readJsonFileSafe(agentDir / "models-store.json", diagnostics)
   if storeOpt.isSome and storeOpt.get.kind == JObject:

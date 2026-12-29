@@ -27,13 +27,13 @@ type
     writable*: bool
     state*: PlanState
 
-proc planSidecarPath*(sm: SessionManager): string =
+proc planSidecarPath(sm: SessionManager): string =
   if not sm.isNil and sm.filePath.len > 0:
     sm.filePath & ".plan"
   else:
     ""
 
-proc emptyPlanState*(): PlanState =
+proc emptyPlanState(): PlanState =
   PlanState(version: PlanSidecarVersion, status: psIdle)
 
 proc planStatusFromString(value: string): PlanStatus =
@@ -79,7 +79,7 @@ proc openPlanStore*(sm: SessionManager): PlanStore =
   except CatchableError:
     result.state = emptyPlanState()
 
-proc savePlanStore*(store: PlanStore) =
+proc savePlanStore(store: PlanStore) =
   if store.isNil or not store.writable or store.path.len == 0:
     return
   let hasContent = store.state.active or store.state.draftText.len > 0 or

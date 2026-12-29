@@ -1,7 +1,7 @@
 import std/[asyncdispatch, deques, net, os, selectors, strutils, uri]
 when defined(windows): import std/winlean
 
-proc shouldBypassProxy*(url: string): bool =
+proc shouldBypassProxy(url: string): bool =
   ## Check NO_PROXY / no_proxy rules (exact host, .domain suffix, optional :port, or *).
   let noProxyRaw =
     if getEnv("NO_PROXY").strip().len > 0: getEnv("NO_PROXY")

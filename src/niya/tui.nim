@@ -13,9 +13,9 @@ type
     chosenModel: ModelConfig
     saveAsDefault: bool
 
-# Interactive Searchable `/model` Selector (aligned with Pi's ModelSelectorComponent)
+# Interactive Searchable `/model` Selector
 
-proc promptModelSelector*(rt: AgentRuntime, initialQuery = ""): ModelPickResult =
+proc promptModelSelector(rt: AgentRuntime, initialQuery = ""): ModelPickResult =
   ## Open an interactive searchable `/model` picker showing configured providers by default (with Ctrl+A all-models toggle & Ctrl+S save default).
   if not isInteractiveTerminal():
     return ModelPickResult(cancelled: true)
@@ -265,7 +265,7 @@ proc styleHelpKey*(key: string): string =
 proc slashSpecKey(spec: BuiltinSlashSpec): string =
   "/" & spec.name & (if spec.argumentHint.len > 0: " " & spec.argumentHint else: "")
 
-proc findBuiltinSlashSpec*(query: string): Option[BuiltinSlashSpec] =
+proc findBuiltinSlashSpec(query: string): Option[BuiltinSlashSpec] =
   let norm = query.strip().toLowerAscii().strip(leading = true, trailing = false, chars = {'/'})
   if norm.len == 0:
     return none(BuiltinSlashSpec)
@@ -274,7 +274,7 @@ proc findBuiltinSlashSpec*(query: string): Option[BuiltinSlashSpec] =
       return some(spec)
   none(BuiltinSlashSpec)
 
-proc findHelpGroup*(query: string): Option[SlashCommandGroup] =
+proc findHelpGroup(query: string): Option[SlashCommandGroup] =
   case query.strip().toLowerAscii()
   of "sessions": some(scgSession)
   of "coding", "work": some(scgWork)
@@ -314,7 +314,7 @@ proc renderHelpSections(heading: string, sections: openArray[HelpSection], cols:
       result.add(wrapAnsiText(styleMuted(line), width, firstIndent = "  ", contIndent = "  "))
   result.add("")
 
-proc renderHotkeyHelp*(cols = 80): seq[string] =
+proc renderHotkeyHelp(cols = 80): seq[string] =
   renderHelpSections("Editor shortcuts", hotkeySections, cols)
 
 proc renderCommandDetailHelp(spec: BuiltinSlashSpec, cols: int): seq[string] =
@@ -606,7 +606,7 @@ proc renderStatusPanel*(rt: AgentRuntime, vp: DockViewport = nil, cols = 80): se
   result.add(rule)
   result.add("")
 
-proc handleCopyCommand*(rt: AgentRuntime, argStr: string, vp: DockViewport = nil) =
+proc handleCopyCommand(rt: AgentRuntime, argStr: string, vp: DockViewport = nil) =
   proc say(s: string) =
     if not vp.isNil: vp.printAboveDock(s) else: stdout.writeLine(s)
 
@@ -2167,7 +2167,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
             promptQuestionWidget(AskQuestionItem(
               id: "rewind_recover",
               header: "Rewind Recovery",
-              question: "Pending rewind journal (" & journal.status & ", target " & journal.targetEntryId & "). How would you like to reconcile?",
+              question: "Pending rewind journal (" & $journal.status & ", target " & journal.targetEntryId & "). How would you like to reconcile?",
               options: @[
                 QuestionOption(label: "Resume", description: "Retry remaining files and move branch to " & journal.targetEntryId),
                 QuestionOption(label: "Rollback", description: "Restore partially moved files back to pre-rewind state"),
@@ -2247,7 +2247,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
               promptQuestionWidget(AskQuestionItem(
                 id: "rewind_pending",
                 header: "Pending Rewind",
-                question: "A previous rewind did not finish (" & pending.status & ", target " & pending.targetEntryId & ").",
+                question: "A previous rewind did not finish (" & $pending.status & ", target " & pending.targetEntryId & ").",
                 options: @[
                   QuestionOption(label: "Resume", description: "Finish the interrupted rewind"),
                   QuestionOption(label: "Rollback", description: "Undo partially moved files"),
@@ -2293,7 +2293,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
         let journal = opGetRewindJournal(rt)
         if journal.pending:
           vp.printAboveDock("  " & styleWarning(
-            "! A previous rewind did not finish (" & journal.status & "): " & journal.path))
+            "! A previous rewind did not finish (" & $journal.status & "): " & journal.path))
         let plan = planRes.value
         let pvRes = opPreviewRewind(rt, targetId)
         vp.printAboveDock("  " & styleBold("Rewind to [" & targetId & "]") &

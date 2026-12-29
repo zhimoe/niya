@@ -35,12 +35,6 @@ proc recordChange(sm: SessionManager, store: FileSnapshotStore, policy: Security
   store.commit(entryId, prepared)
   entryId
 
-proc firstUserId(sm: SessionManager): string =
-  for entry in sm.entries:
-    if entry.kind == sekMessage and entry.message.role == mrUser:
-      return entry.id
-  ""
-
 proc fileStatuses(res: RewindResult): seq[string] =
   for file in res.files:
     result.add($file.status & ":" & file.displayPath)
@@ -217,7 +211,7 @@ suite "File snapshots and rewind":
 
     let journal = inspectRewindJournal(sm)
     check journal.pending
-    check journal.status == "partial_failure"
+    check journal.status == rjsPartialFailure
     check journal.targetEntryId == startId
     check clearPendingRewindJournal(sm)
     check not inspectRewindJournal(sm).pending

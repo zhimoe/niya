@@ -323,7 +323,7 @@ proc matchesRestriction(rule, kind, target, cwd: string, depth = 0): bool =
     for sub in extractEmbeddedShellSubcommands(target):
       if sub != target and matchesRestriction(rule, kind, sub, cwd, depth + 1): return true
 
-proc evaluatePermissionRules*(policy: SecurityPolicy, toolKind, target: string):
+proc evaluatePermissionRules(policy: SecurityPolicy, toolKind, target: string):
     tuple[decision: PermissionRuleDecision, matchedRule: string] =
   ## Evaluate user-scoped permission rules with precedence: deny > ask > allow.
   if policy.isNil:
@@ -392,7 +392,7 @@ proc niyaOutputTempDirs*(): seq[string] =
     if slashTmp != primary:
       result.add(slashTmp)
 
-proc isSpillReadablePath*(path: string): bool =
+proc isSpillReadablePath(path: string): bool =
   for dir in niyaOutputTempDirs():
     if dir.len > 0 and isPathWithinDir(dir, path):
       return true
@@ -578,7 +578,7 @@ proc hasProtectedProjectResources*(cwd: string): bool =
     cur = parent
   false
 
-proc readTrustStore*(agentDir: string, strict = false): Table[string, Option[bool]] =
+proc readTrustStore(agentDir: string, strict = false): Table[string, Option[bool]] =
   ## Load ~/.niya/agent/trust.json mapping canonical paths to true, false, or null.
   result = initTable[string, Option[bool]]()
   let path = agentDir / "trust.json"

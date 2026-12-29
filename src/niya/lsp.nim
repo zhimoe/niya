@@ -33,7 +33,7 @@ type
     policy*: SecurityPolicy
     sessions: OrderedTable[string, LspServerSession]
 
-proc filePathToUri*(path: string): string =
+proc filePathToUri(path: string): string =
   ## Convert a local filesystem path into a standards-compliant file:// URI.
   let canon = normalizedPath(if path.isAbsolute: path else: getCurrentDir() / path)
   var p = canon.replace('\\', '/')

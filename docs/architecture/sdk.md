@@ -47,6 +47,11 @@ main()
 
 ## Events
 
+`NiyaEvent` is now a variant object. Check `ev.kind` before reading branch fields.
+Only tool events expose `toolName` and `toolArgs`. Only `nieUsage` and `nieRunEnd`
+expose `usage`, `stopReason` and `turns`. Reading an inactive field can raise
+`FieldDefect`. All events expose `text` and `isError`.
+
 `prompt` is blocking and runs on the calling thread. `onEvent` receives:
 
 - `nieTextDelta`, `nieThinkingDelta`

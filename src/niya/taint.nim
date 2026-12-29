@@ -49,7 +49,7 @@ proc redactToolText*(text: string, safety: SafetySettings): string =
   else:
     text
 
-proc redactBlocks*(blocks: seq[ContentBlock], safety: SafetySettings): seq[ContentBlock] =
+proc redactBlocks(blocks: seq[ContentBlock], safety: SafetySettings): seq[ContentBlock] =
   result = @[]
   for blockItem in blocks:
     var copy = blockItem
@@ -65,7 +65,7 @@ proc redactToolOutput*(output: ToolOutput, safety: SafetySettings): ToolOutput =
   if output.diff.len > 0:
     result.diff = redactSecrets(output.diff).text
 
-proc taintToolResult*(msg: AgentMessage, safety: SafetySettings): AgentMessage =
+proc taintToolResult(msg: AgentMessage, safety: SafetySettings): AgentMessage =
   result = msg
   if not safety.taintData:
     return

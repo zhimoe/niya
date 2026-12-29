@@ -98,7 +98,8 @@ type
     pending: string
     turns: int
     usage: Usage
-    resultText, stopReason, error, schemaError: string
+    resultText, error, schemaError: string
+    stopReason: Option[StopReason]
     structured: JsonNode
     receivedResult, ready: bool
     runsOutstanding, followupCount: int
@@ -158,7 +159,7 @@ proc newSubagentManager*(cwd, agentDir, sessionId: string,
 proc toolReply(node: JsonNode): ToolOutput =
   ToolOutput(content: @[textBlock(encodeJsonUtf8(node))])
 
-proc subagentToolError*(message: string): ToolOutput =
+proc subagentToolError(message: string): ToolOutput =
   ToolOutput(content: @[textBlock(message)], isError: true)
 
 proc subagentJobJson(m: SubagentManager, id: string, job: SubagentJob,
@@ -188,7 +189,7 @@ proc subagentJobJson(m: SubagentManager, id: string, job: SubagentJob,
       questions.add(%*{"id": item.id, "question": item.question})
     result["questions"] = questions
   if job.description.len > 0: result["description"] = %job.description
-  if job.stopReason.len > 0: result["stopReason"] = %job.stopReason
+  if job.stopReason.isSome: result["stopReason"] = %($job.stopReason.get)
   if job.error.len > 0: result["error"] = %job.error
   if job.schemaError.len > 0: result["schemaError"] = %job.schemaError
   if job.childSessionId.len > 0: result["sessionId"] = %job.childSessionId
@@ -296,7 +297,7 @@ proc queueReport(m: SubagentManager, job: SubagentJob) =
     profile: job.profile,
     description: job.description,
     text: text,
-    stopReason: job.stopReason,
+    stopReason: (if job.stopReason.isSome: $job.stopReason.get else: ""),
     error: job.error,
     turns: job.turns,
     usage: usage,
@@ -423,7 +424,7 @@ proc finishRun(m: SubagentManager, job: SubagentJob) =
     job.results.delete(0)
     job.receivedResult = true
     job.resultText = res.output
-    job.stopReason = res.stopReason
+    job.stopReason = some(parseEnum[StopReason](res.stopReason, srError))
     job.error = res.error
     job.schemaError = res.schemaError
     job.structured = res.structured
@@ -438,16 +439,16 @@ proc finishRun(m: SubagentManager, job: SubagentJob) =
       inc job.runGeneration
       job.receivedResult = false
       job.resultText = ""
-      job.stopReason = ""
+      job.stopReason = none(StopReason)
       job.error = ""
       job.schemaError = ""
       job.structured = newJNull()
       job.started = getMonoTime()
       job.resetQuestionWait()
       continue
-    job.state = case job.stopReason
-      of $srStop: saCompleted
-      of "timeout": saTimedOut
+    job.state = case job.stopReason.get(srError)
+      of srStop: saCompleted
+      of srTimeout: saTimedOut
       else: saFailed
     job.completedAt = getMonoTime()
     if job.schemaError.len > 0 and job.error.len == 0:
@@ -856,7 +857,7 @@ proc sendFollowup*(m: SubagentManager, id, task: string): ToolOutput =
     job.resultText = ""
     job.error = ""
     job.schemaError = ""
-    job.stopReason = ""
+    job.stopReason = none(StopReason)
     job.structured = newJNull()
     job.turns = 0
     job.reportQueued = false

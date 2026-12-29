@@ -20,13 +20,13 @@ type
     errorKind*: SessionOpErrorKind
     error*: string
 
-proc opOk*[T](val: T): SessionOpResult[T] =
+proc opOk[T](val: T): SessionOpResult[T] =
   SessionOpResult[T](ok: true, value: val, errorKind: soekNone)
 
-proc opErr*[T](kind: SessionOpErrorKind, msg: string): SessionOpResult[T] =
+proc opErr[T](kind: SessionOpErrorKind, msg: string): SessionOpResult[T] =
   SessionOpResult[T](ok: false, errorKind: kind, error: msg)
 
-proc opListModels*(rt: AgentRuntime, includeUnconfigured = false):
+proc opListModels(rt: AgentRuntime, includeUnconfigured = false):
     seq[tuple[model: ModelConfig, configured: bool]] =
   rt.providerRegistry.listSelectableModels(rt.cfg, rt.cliApiKey,
     includeUnconfigured = includeUnconfigured)
@@ -453,7 +453,7 @@ proc opGetPlan*(rt: AgentRuntime): JsonNode =
     state.draftVersion = rt.planDraftVersion
   planToJson(state)
 
-proc buildPlanHandoffPrompt*(planText: string, parentSessionId: string,
+proc buildPlanHandoffPrompt(planText: string, parentSessionId: string,
                              readFiles, modifiedFiles: seq[string],
                              extraNotes = ""): string =
   result = "Implement the approved plan below in this fresh session (write tools are enabled).\n" &
@@ -522,7 +522,7 @@ proc opApprovePlan*(rt: AgentRuntime):
     "--- Approved Plan ---\n" & planText
   opOk((planText: planText, version: planVersion, prompt: prompt))
 
-proc shellTaskInfoToJson*(task: ShellTaskInfo): JsonNode =
+proc shellTaskInfoToJson(task: ShellTaskInfo): JsonNode =
   result = %*{
     "id": task.id,
     "command": task.command,
@@ -661,7 +661,7 @@ proc opBrowser*(cfg: ConfigBundle, action: BrowserAction, payload: JsonNode = ni
     let res = connectChrome(cfg.agentDir, cfg.settings.browser)
     if not res.ok: return opErr[JsonNode](soekConflict, res.error)
     var next = cfg.settings.browser
-    next.mode = "auto-connect"
+    next.mode = bmAutoConnect
     cfg.settings.browser = normalizeBrowserSettings(next)
     let saved = saveBrowserSettings(cfg.agentDir, cfg.settings.browser)
     let data = status()

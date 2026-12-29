@@ -2,12 +2,14 @@
 from pathlib import Path
 import re
 import sys
+import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "niya"
-CI = (ROOT / ".github/workflows/ci.yml").read_text()
-DOC = (ROOT / "docs/architecture/README.md").read_text()
-MODULES = {p.stem: p.read_text() for p in SRC.glob("*.nim")}
+CI = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+DOC = (ROOT / "docs/architecture/README.md").read_text(encoding="utf-8")
+MODULES = {p.stem: p.read_text(encoding="utf-8") for p in SRC.glob("*.nim")}
 errors = []
 
 
@@ -26,7 +28,7 @@ entries = ["src/niya.nim", "src/niya/sdk.nim", "examples/embed_niya.nim", "tests
 pending = ["sdk"]
 for entry in entries:
     check("--styleCheck:error " + entry in CI, "Missing CI style check for " + entry)
-    pending.extend(imports((ROOT / entry).read_text()))
+    pending.extend(imports((ROOT / entry).read_text(encoding="utf-8")))
 visited = set()
 while pending:
     name = pending.pop()
@@ -48,11 +50,14 @@ for name, text in MODULES.items():
     if name == "remote":
         check(not deps & {"agent", "tools", "tui"}, "Remote client imports local entry points")
     lines = text.splitlines()
+    in_kill_helper = False
     for i, line in enumerate(lines):
-        if re.search(r"\.((terminate)|(kill))\(", line):
-            # killProcessTree callers reap after draining process pipes.
-            if name != "process_io":
-                check("waitForExit(timeout" in "\n".join(lines[i+1:i+7]), f"{name}:{i+1} must reap child")
+        if line.startswith("proc "):
+            in_kill_helper = name == "process_io" and line.startswith("proc killProcessTree*(")
+        if re.search(r"\.(terminate|kill)\(|^\s*killProcessTree\(", line):
+            # The helper only signals. Its callers own the pipe drain and reap.
+            if not in_kill_helper:
+                check("waitForExit(timeout" in "\n".join(lines[i+1:i+9]), f"{name}:{i+1} must reap child")
         match = re.match(r"( *)proc (\w+)\*?\(.*\{\.thread\b", line)
         if match:
             indent, proc = match.groups()
@@ -66,11 +71,16 @@ for name, text in MODULES.items():
                 check("cleanupThreadAsyncDispatcher()" in body, f"{proc} needs dispatcher teardown")
 
 tests = ROOT / "tests"
-suite = (tests / "test_all.nim").read_text()
+with tempfile.TemporaryDirectory() as tmp:
+    for script in ("check_browser.py", "check_cross_process_tasks.py"):
+        run = subprocess.run([sys.executable, str(tests / script), str(Path(tmp) / "missing")],
+                             capture_output=True, timeout=10)
+        check(run.returncode == 2, f"{script} must report a missing executable")
+suite = (tests / "test_all.nim").read_text(encoding="utf-8")
 for file in tests.glob("test_*.nim"):
     if file.stem != "test_all":
         check("include ./" + file.stem in suite, f"Unregistered suite {file.name}")
-registration = CI + (tests / "test_cli_e2e.nim").read_text()
+registration = CI + (tests / "test_cli_e2e.nim").read_text(encoding="utf-8")
 for file in tests.glob("check_*.py"):
     if file.stem not in {"check_rex_program_status", "check_pi_web_access"}:
         check(file.name in registration, f"Unregistered regression {file.name}")

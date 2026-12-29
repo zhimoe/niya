@@ -132,7 +132,7 @@ when defined(windows):
     lpBytesLeftThisMessage: ptr int32
   ): WINBOOL {.stdcall, dynlib: "kernel32", importc: "PeekNamedPipe".}
 
-# Naming & pattern rules (matching Pi's mcp__<server>__<tool> specification)
+# Naming & pattern rules
 
 proc `=destroy`(x: McpServerSessionObj) =
   if x.lockInit:
@@ -147,7 +147,7 @@ proc newMcpServerSession*(config: McpServerConfig, state = mcsIdle): McpServerSe
   initRLock(result.connectionLock)
   result.lockInit = true
 
-proc sanitizeMcpIdent*(raw: string): string =
+proc sanitizeMcpIdent(raw: string): string =
   ## Replace any character outside [A-Za-z0-9_] with '_'.
   result = newStringOfCap(raw.len)
   for ch in raw:
@@ -156,7 +156,7 @@ proc sanitizeMcpIdent*(raw: string): string =
     else:
       result.add('_')
 
-proc canonicalServerKey*(name: string): string =
+proc canonicalServerKey(name: string): string =
   name.toLowerAscii().replace('-', '_')
 
 proc isValidServerName*(name: string): bool =
@@ -167,7 +167,7 @@ proc isValidServerName*(name: string): bool =
       return false
   true
 
-proc resolveEffectiveExposure*(srv: McpServerConfig, rawToolName: string): ToolExposure =
+proc resolveEffectiveExposure(srv: McpServerConfig, rawToolName: string): ToolExposure =
   ## Resolve toolExposure overrides (exact match wins over first wildcard match, then server exposure).
   if srv.toolExposure.hasKey(rawToolName):
     return srv.toolExposure[rawToolName]
@@ -528,7 +528,7 @@ proc sendStdioJson(sess: McpServerSession, payload: JsonNode) =
   sess.process.inputStream.write(encodeJsonUtf8(payload) & "\n")
   sess.process.inputStream.flush()
 
-proc pollStdioNotifications*(sess: McpServerSession, workspaceRoot: string) =
+proc pollStdioNotifications(sess: McpServerSession, workspaceRoot: string) =
   ## Non-blocking drain of server notifications and requests between MCP calls.
   if sess.isNil or sess.config.transportKind != mtkStdio or sess.process.isNil:
     return
@@ -1007,7 +1007,7 @@ proc sendNotification(sess: McpServerSession, meth: string, params: JsonNode = n
 proc qualifyServerTools*(serverName: string,
     rawTools: seq[tuple[name, desc: string, schema, outputSchema: JsonNode, readOnly: bool]],
     cfg: McpServerConfig): seq[McpRemoteTool] =
-  ## Name tools `mcp__<server>__<tool>` and disambiguate collisions with a short hash suffix per Pi spec.
+  ## Name tools `mcp__<server>__<tool>` and disambiguate collisions with a short hash suffix.
   let srvPart = sanitizeMcpIdent(serverName)
   var counts = initCountTable[string]()
   var baseNames: seq[string] = @[]
@@ -1221,7 +1221,7 @@ proc closeServer*(sess: McpServerSession) =
     sess.state = mcsIdle
 
 proc middleTruncateMcpText*(text, serverName: string, tempDir = ""): tuple[output: string, savedPath: string] =
-  ## Match Pi's 20KB MCP middle-truncation behavior with full text saved to a temp file.
+  ## Truncate long MCP responses in the middle with full text saved to a temp file.
   if text.len <= McpToolMaxTextBytes:
     return (text, "")
   let saved = saveFullOutputTemp("mcp-" & sanitizeMcpIdent(serverName), text, tempDir = tempDir)
@@ -1327,8 +1327,8 @@ proc callMcpTool*(sess: McpServerSession, rawToolName: string, args: JsonNode, w
 
 # Manager: connect servers, register tools & resource tools into ToolRegistry, build <mcp_servers> prompt section
 
-proc ensureLazyConnected*(mgr: McpManager)
-proc ensureServerConnected*(mgr: McpManager, serverName: string): bool
+proc ensureLazyConnected(mgr: McpManager)
+proc ensureServerConnected(mgr: McpManager, serverName: string): bool
 proc refreshDynamicTools*(mgr: McpManager)
 
 proc mcpServerSummary(sess: McpServerSession): string =
@@ -1760,7 +1760,7 @@ proc connectLazyServer(mgr: McpManager, srvName: string): bool =
   applyRegisteredToolOverrides(mgr)
   true
 
-proc ensureLazyConnected*(mgr: McpManager) =
+proc ensureLazyConnected(mgr: McpManager) =
   ## Connect enabled lazy servers on first use (tool search or resource listing).
   if mgr.isNil:
     return
@@ -1768,7 +1768,7 @@ proc ensureLazyConnected*(mgr: McpManager) =
     if sess.config.enabled and sess.config.lazy and sess.state == mcsIdle:
       discard connectLazyServer(mgr, name)
 
-proc ensureServerConnected*(mgr: McpManager, serverName: string): bool =
+proc ensureServerConnected(mgr: McpManager, serverName: string): bool =
   if mgr.isNil or not mgr.servers.hasKey(serverName):
     return false
   let sess = mgr.servers[serverName]

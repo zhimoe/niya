@@ -83,7 +83,7 @@ proc parseSkillFrontmatter*(markdown: string): tuple[hasFrontmatter: bool, field
     ""
   (true, fields, body)
 
-proc validateSkillName*(name: string): seq[string] =
+proc validateSkillName(name: string): seq[string] =
   ## Validate skill name against the Agent Skills specification.
   if name.len == 0:
     result.add("name is empty")
@@ -99,7 +99,7 @@ proc validateSkillName*(name: string): seq[string] =
   if "--" in name:
     result.add("name must not contain consecutive hyphens")
 
-proc parseSkillFile*(filePath: string, source: string, diagnostics: var seq[string]): Option[Skill] =
+proc parseSkillFile(filePath: string, source: string, diagnostics: var seq[string]): Option[Skill] =
   ## Parse and validate one SKILL.md file.
   if not fileExists(filePath):
     return none(Skill)
@@ -139,7 +139,10 @@ proc parseSkillFile*(filePath: string, source: string, diagnostics: var seq[stri
     body: body
   ))
 
-proc scanSkillDirectory(rootDir, source: string, outSkills: var seq[Skill], diagnostics: var seq[string]) =
+proc scanSkillDirectory(rootDir, source: string, outSkills: var seq[Skill], diagnostics: var seq[string], depth = 0) =
+  if depth >= 64:
+    diagnostics.add("Skipping deeply nested skill directory: " & rootDir)
+    return
   if not dirExists(rootDir):
     return
   let directSkill = rootDir / "SKILL.md"
@@ -167,7 +170,7 @@ proc scanSkillDirectory(rootDir, source: string, outSkills: var seq[Skill], diag
       if parsed.isSome:
         outSkills.add(parsed.get)
     else:
-      scanSkillDirectory(sub, source, outSkills, diagnostics)
+      scanSkillDirectory(sub, source, outSkills, diagnostics, depth + 1)
 
 proc discoverSkills*(
   cwd, agentDir: string,
@@ -250,7 +253,7 @@ proc escapeXmlText(s: string): string =
     else: result.add(ch)
 
 proc formatSkillsForPrompt*(skills: openArray[Skill], readerTool = "read"): string =
-  ## Render Pi-compatible <available_skills> XML block for model-invocable skills.
+  ## Render <available_skills> XML block for model-invocable skills.
   var visible: seq[Skill] = @[]
   for sk in skills:
     if not sk.disableModelInvocation:
@@ -304,10 +307,10 @@ proc expandSkillCommand*(input: string, skills: openArray[Skill]): Option[string
       return some(expanded)
   none(string)
 
-# Pi Prompt Templates (`~/.niya/agent/prompts/*.md` and `.niya/prompts/*.md`)
+# Prompt Templates (`~/.niya/agent/prompts/*.md` and `.niya/prompts/*.md`)
 
-proc parseTemplateCommandArgs*(argsString: string): seq[string] =
-  ## Parse slash-command arguments respecting bash-style single and double quotes (matching Pi's parseCommandArgs).
+proc parseTemplateCommandArgs(argsString: string): seq[string] =
+  ## Parse slash-command arguments respecting bash-style single and double quotes.
   var current = ""
   var hasToken = false
   var inQuote = '\0'
@@ -347,7 +350,7 @@ proc parseTemplateCommandArgs*(argsString: string): seq[string] =
   if hasToken:
     result.add(current)
 
-proc substituteTemplateArgs*(content: string, args: openArray[string]): string =
+proc substituteTemplateArgs(content: string, args: openArray[string]): string =
   ## Substitute `$1`, `$@`, `$ARGUMENTS`, `${N:-default}`, `${@:-default}`, `${@:N}`, `${@:N:L}` in a single pass.
   let allArgs = args.join(" ")
   result = newStringOfCap(content.len + allArgs.len)
@@ -424,7 +427,7 @@ proc substituteTemplateArgs*(content: string, args: openArray[string]): string =
     result.add('$')
     inc i
 
-proc parsePromptTemplateFile*(filePath, source: string, diagnostics: var seq[string]): Option[PromptTemplate] =
+proc parsePromptTemplateFile(filePath, source: string, diagnostics: var seq[string]): Option[PromptTemplate] =
   ## Load a single `.md` prompt template file with optional YAML frontmatter (`description`, `argument-hint`).
   if not fileExists(filePath):
     return none(PromptTemplate)

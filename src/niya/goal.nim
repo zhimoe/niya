@@ -178,7 +178,7 @@ proc openGoalStore*(sm: SessionManager): GoalStore =
   except CatchableError:
     result.state = emptyGoalState()
 
-proc saveGoalStore*(store: GoalStore) =
+proc saveGoalStore(store: GoalStore) =
   if store.isNil or not store.writable or store.path.len == 0 or store.state.goal.len == 0:
     return
   store.state.updatedAt = nowUnixMs()

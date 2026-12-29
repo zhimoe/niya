@@ -2,7 +2,8 @@
 # Chrome/Edge discovery, remote-debugging detection, persistent profile and
 # CDP mode environment, connection handshake, and dedicated login window control.
 
-import std/[json, net, os, osproc, strtabs, strutils, uri]
+import std/[json, net, os, strtabs, strutils, uri]
+when defined(macosx): import std/osproc
 when not defined(windows):
   import std/posix
 import ./[types, config, process_io, clipboard, trust]
@@ -57,11 +58,11 @@ proc ensurePrivateDir(path: string): bool =
   except CatchableError:
     false
 
-proc defaultBrowserProfileDir*(agentDir: string): string =
+proc defaultBrowserProfileDir(agentDir: string): string =
   let base = if agentDir.strip.len > 0: agentDir else: getAgentDir()
   normalizedPath(base / BrowserProfileDirName)
 
-proc effectiveBrowserProfileDir*(agentDir: string, cfg: BrowserSettings): string =
+proc effectiveBrowserProfileDir(agentDir: string, cfg: BrowserSettings): string =
   let norm = normalizeBrowserSettings(cfg)
   if norm.profileDir.len > 0:
     return normalizedPath(norm.profileDir)
@@ -97,7 +98,7 @@ proc chromeCandidates(): seq[string] =
                    "microsoft-edge", "microsoft-edge-stable", "brave-browser"]:
         result.add(root / name)
 
-proc findChromeExecutable*(cfg: BrowserSettings): string =
+proc findChromeExecutable(cfg: BrowserSettings): string =
   ## Resolve the configured or detected Chrome/Chromium/Edge executable.
   let norm = normalizeBrowserSettings(cfg)
   if norm.executablePath.len > 0:
@@ -115,7 +116,7 @@ proc findChromeExecutable*(cfg: BrowserSettings): string =
       return candidate
   ""
 
-proc findAgentBrowserExecutable*(agentDir: string): string =
+proc findAgentBrowserExecutable(agentDir: string): string =
   let base = if agentDir.strip.len > 0: agentDir else: getAgentDir()
   let localBin = base / "bin" / addFileExt("agent-browser", ExeExt)
   if fileExists(localBin) and not dirExists(localBin):
@@ -166,7 +167,7 @@ proc parseDevToolsActivePort*(path: string): string =
   except CatchableError:
     ""
 
-proc chromeUserDataDirs*(): seq[ChromeUserDataDir] =
+proc chromeUserDataDirs(): seq[ChromeUserDataDir] =
   let home = getHomeDir()
   if home.len == 0:
     return @[]
@@ -223,7 +224,7 @@ proc browserEnvironment*(agentDir: string, cfg: BrowserSettings, dedicatedOpen: 
   if chrome.len > 0:
     result.add(("AGENT_BROWSER_EXECUTABLE_PATH", chrome))
   case norm.mode
-  of "profile":
+  of bmProfile:
     let profileDir = effectiveBrowserProfileDir(baseAgentDir, norm)
     if dedicatedOpen:
       # The dedicated login Chrome is already open on this profile; attach via
@@ -235,18 +236,16 @@ proc browserEnvironment*(agentDir: string, cfg: BrowserSettings, dedicatedOpen: 
       result.add(("AGENT_BROWSER_PROFILE", profileDir))
       if norm.headed:
         result.add(("AGENT_BROWSER_HEADED", "1"))
-  of "auto-connect":
+  of bmAutoConnect:
     result.add(("AGENT_BROWSER_AUTO_CONNECT", "1"))
     result.add(("AGENT_BROWSER_PIN_TAB", "1"))
-  of "cdp":
+  of bmCdp:
     let target = if norm.cdp.len > 0: norm.cdp else: DefaultCdpPort
     result.add(("AGENT_BROWSER_CDP", target))
     result.add(("AGENT_BROWSER_PIN_TAB", "1"))
-  of "isolated":
+  of bmIsolated:
     if norm.headed:
       result.add(("AGENT_BROWSER_HEADED", "1"))
-  else:
-    discard
   let skillsDir = normalizedPath(baseAgentDir / "agent-browser" / "skill-data")
   if dirExists(skillsDir):
     result.add(("AGENT_BROWSER_SKILLS_DIR", skillsDir))
@@ -287,7 +286,7 @@ proc applyBrowserEnv*(env: StringTableRef, agentDir: string, cfg: BrowserSetting
         break
   for stale in staleKeys:
     env.del(stale)
-  let dedicatedOpen = norm.mode == "profile" and isLocalPortOpen(DedicatedBrowserPort)
+  let dedicatedOpen = norm.mode == bmProfile and isLocalPortOpen(DedicatedBrowserPort)
   for (key, value) in browserEnvironment(baseAgentDir, norm, dedicatedOpen):
     env[key] = value
 
@@ -297,7 +296,7 @@ proc browserStatus*(agentDir: string, cfg: BrowserSettings): BrowserStatus =
   let debug = detectChromeRemoteDebug()
   let profileDir = effectiveBrowserProfileDir(baseAgentDir, norm)
   BrowserStatus(
-    mode: norm.mode,
+    mode: $norm.mode,
     headed: norm.headed,
     cdp: (if norm.cdp.len > 0: norm.cdp else: DefaultCdpPort),
     profileDir: profileDir,
@@ -356,7 +355,7 @@ proc applyBrowserConfigJson*(base: BrowserSettings, node: JsonNode,
       return (false, result.cfg,
         "Invalid browser mode: " & node["mode"].getStr() &
         " (expected auto-connect, profile, cdp, or isolated)")
-    result.cfg.mode = mode
+    result.cfg.mode = parseEnum[BrowserMode](mode)
   if node.hasKey("headed") and node["headed"].kind != JNull:
     if node["headed"].kind != JBool:
       return (false, result.cfg, "browser.headed must be a boolean")
@@ -413,7 +412,7 @@ proc buildProcessEnv(agentDir: string, cfg: BrowserSettings): StringTableRef =
     result[key] = value
   applyBrowserEnv(result, agentDir, cfg)
 
-proc stopAgentBrowserDaemons*(agentDir: string, cfg: BrowserSettings) =
+proc stopAgentBrowserDaemons(agentDir: string, cfg: BrowserSettings) =
   let bin = findAgentBrowserExecutable(agentDir)
   if bin.len == 0:
     return
@@ -441,7 +440,7 @@ proc connectChrome*(agentDir: string, cfg: BrowserSettings, timeoutSec = 30.0):
         normalizedPath(baseAgentDir / "bin" / addFileExt("agent-browser", ExeExt)) &
         " or on PATH.")
   var connectCfg = norm
-  connectCfg.mode = "auto-connect"
+  connectCfg.mode = bmAutoConnect
   let env = buildProcessEnv(baseAgentDir, connectCfg)
   try:
     let res = runProcessCapture(bin, @["--auto-connect", "--pin-tab", "tab", "list"],
@@ -478,7 +477,7 @@ proc openBrowserForLogin*(agentDir: string, cfg: BrowserSettings, startURL = "")
     return BrowserActionResult(ok: false,
       error: "Failed to create browser profile directory: " & profileDir)
   if not isLocalPortOpen(DedicatedBrowserPort):
-    stopAgentBrowserDaemons(baseAgentDir, BrowserSettings(mode: "auto-connect"))
+    stopAgentBrowserDaemons(baseAgentDir, BrowserSettings(mode: bmAutoConnect))
   var args = @[
     "--user-data-dir=" & profileDir,
     "--remote-debugging-port=" & DedicatedBrowserPort,

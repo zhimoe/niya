@@ -141,6 +141,16 @@ suite "Goal verifier loop":
     check notices.anyIt("satisfied" in it)
     check rt.goalStore.state.checks.len == 2
     check bodies.len == 4
+    mainCalls = 0
+    verifierCalls = 0
+    check rt.setGoal("one check only", maxCycles = 1)
+    discard rt.runPrompt("verify once")
+    check mainCalls == 1
+    check verifierCalls == 1
+    check rt.goalStore.state.cyclesDone == 1
+    discard rt.runPrompt("another prompt")
+    check verifierCalls == 1
+    rt.close()
 
   test "compaction, goal verifier, and auxiliary usage persist across session reloads":
     let tmp = getTempDir() / ("niya_usage_persist_" & $nowUnixMs())

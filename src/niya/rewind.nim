@@ -4,6 +4,14 @@ import std/[json, options, os, sets, strutils, tables]
 import ./[types, config, session, file_snapshots, trust, sha256, utf8, storage_paths, tools]
 
 type
+  RewindJournalStatus* = enum
+    rjsInProgress = "in_progress"
+    rjsPartialFailure = "partial_failure"
+    rjsBranchMoveFailed = "branch_move_failed"
+    rjsRollbackPartialFailure = "rollback_partial_failure"
+    rjsRollbackBranchFailed = "rollback_branch_failed"
+    rjsUnreadable = "unreadable"
+
   RewindActionKind* = enum
     raRestore = "restore"
     raDelete = "delete"
@@ -200,7 +208,7 @@ proc hasBlockingFailure(res: RewindResult): bool =
 
 proc writeJournal(store: FileSnapshotStore, plan: RewindPlan,
                   outcomes: openArray[RewindFileResult] = [],
-                  status = "in_progress", sourceLeafId = ""): bool =
+                  status = rjsInProgress, sourceLeafId = ""): bool =
   try:
     createStorageDir(store.root)
     var actions = newJArray()
@@ -227,7 +235,7 @@ proc writeJournal(store: FileSnapshotStore, plan: RewindPlan,
       })
     let node = %*{
       "version": 1,
-      "status": status,
+      "status": $status,
       "sourceLeafId": sourceLeafId,
       "targetEntryId": plan.targetEntryId,
       "startedAt": nowIsoUtc(),
@@ -361,7 +369,7 @@ proc applyRewind*(sm: SessionManager, store: FileSnapshotStore, plan: RewindPlan
     result.filesMoved = movedAny
     result.branchMoved = false
     result.journalPath = store.journalPath
-    if not writeJournal(store, plan, result.files, status = "partial_failure", sourceLeafId = sm.leafId):
+    if not writeJournal(store, plan, result.files, status = rjsPartialFailure, sourceLeafId = sm.leafId):
       result.errorMessage = "Rewind failed and recovery journal could not be updated: " & store.journalPath
       return
     result.errorMessage = "Rewind failed for " & $failedPaths.len & " file(s) (" &
@@ -384,7 +392,7 @@ proc applyRewind*(sm: SessionManager, store: FileSnapshotStore, plan: RewindPlan
   else:
     if moveFiles and plan.actions.len > 0:
       result.journalPath = store.journalPath
-      if not writeJournal(store, plan, result.files, status = "branch_move_failed", sourceLeafId = sm.leafId):
+      if not writeJournal(store, plan, result.files, status = rjsBranchMoveFailed, sourceLeafId = sm.leafId):
         result.errorMessage = "Rewind failed and recovery journal could not be updated: " & store.journalPath
         return
     result.errorMessage = "Could not move the session branch to " & plan.targetEntryId
@@ -453,7 +461,7 @@ type
     path*: string
     sourceLeafId*: string
     targetEntryId*: string
-    status*: string
+    status*: RewindJournalStatus
     startedAt*: string
     raw*: JsonNode
 
@@ -469,10 +477,10 @@ proc inspectRewindJournal*(sm: SessionManager): RewindJournalInfo =
     result.raw = rawOpt.get
     result.sourceLeafId = result.raw{"sourceLeafId"}.getStr("")
     result.targetEntryId = result.raw{"targetEntryId"}.getStr("")
-    result.status = result.raw{"status"}.getStr("in_progress")
+    result.status = parseEnum[RewindJournalStatus](result.raw{"status"}.getStr("in_progress"), rjsUnreadable)
     result.startedAt = result.raw{"startedAt"}.getStr("")
   else:
-    result.status = "unreadable"
+    result.status = rjsUnreadable
 
 proc journalInfoToJson*(info: RewindJournalInfo): JsonNode =
   result = %*{
@@ -480,7 +488,7 @@ proc journalInfoToJson*(info: RewindJournalInfo): JsonNode =
     "path": info.path,
     "sourceLeafId": info.sourceLeafId,
     "targetEntryId": info.targetEntryId,
-    "status": info.status,
+    "status": $info.status,
     "startedAt": info.startedAt
   }
   if not info.raw.isNil:
@@ -605,7 +613,7 @@ proc recoverRewindJournal*(sm: SessionManager, mode: RewindRecoveryMode,
         if file.status == rfsFailed: failedPaths.add(file.displayPath)
         elif file.status in {rfsRestored, rfsDeleted}: result.filesMoved = true
       result.journalPath = store.journalPath
-      if not writeJournal(store, plan, result.files, status = "partial_failure", sourceLeafId = sourceLeafId):
+      if not writeJournal(store, plan, result.files, status = rjsPartialFailure, sourceLeafId = sourceLeafId):
         result.errorMessage = "Rewind failed and recovery journal could not be updated: " & store.journalPath
         return
       result.errorMessage = "Resume failed for " & $failedPaths.len & " file(s) (" &
@@ -621,7 +629,7 @@ proc recoverRewindJournal*(sm: SessionManager, mode: RewindRecoveryMode,
       store.clearRewindJournal()
     else:
       result.journalPath = store.journalPath
-      if not writeJournal(store, plan, result.files, status = "branch_move_failed", sourceLeafId = sourceLeafId):
+      if not writeJournal(store, plan, result.files, status = rjsBranchMoveFailed, sourceLeafId = sourceLeafId):
         result.errorMessage = "Rewind failed and recovery journal could not be updated: " & store.journalPath
         return
       result.errorMessage = "Could not move the session branch to " & plan.targetEntryId
@@ -682,7 +690,7 @@ proc recoverRewindJournal*(sm: SessionManager, mode: RewindRecoveryMode,
       for file in result.files:
         if file.status == rfsFailed: failedPaths.add(file.displayPath)
       result.journalPath = store.journalPath
-      if not writeJournal(store, plan, result.files, status = "rollback_partial_failure", sourceLeafId = sourceLeafId):
+      if not writeJournal(store, plan, result.files, status = rjsRollbackPartialFailure, sourceLeafId = sourceLeafId):
         result.errorMessage = "Rewind failed and recovery journal could not be updated: " & store.journalPath
         return
       result.errorMessage = "Rollback failed for " & $failedPaths.len & " file(s) (" &
@@ -692,7 +700,7 @@ proc recoverRewindJournal*(sm: SessionManager, mode: RewindRecoveryMode,
     if sourceLeafId.len > 0 and sm.leafId != sourceLeafId:
       if not sm.indexById.hasKey(sourceLeafId) or not sm.branchTo(sourceLeafId):
         result.journalPath = store.journalPath
-        if not writeJournal(store, plan, result.files, status = "rollback_branch_failed", sourceLeafId = sourceLeafId):
+        if not writeJournal(store, plan, result.files, status = rjsRollbackBranchFailed, sourceLeafId = sourceLeafId):
           result.errorMessage = "Rewind failed and recovery journal could not be updated: " & store.journalPath
           return
         result.errorMessage = "Files were rolled back, but the session branch could not return to " & sourceLeafId

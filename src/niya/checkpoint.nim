@@ -24,7 +24,7 @@ type
     originalSessionId*: string
     renamed*: bool
 
-proc looksLikeSecret*(text: string): bool =
+proc looksLikeSecret(text: string): bool =
   containsKnownSecret(text)
 
 proc redactKnownSecrets*(text: string): tuple[text: string, changed: bool] =

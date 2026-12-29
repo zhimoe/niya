@@ -76,7 +76,7 @@ proc parseLineSuffix(text: string): tuple[pathText: string, line, col: int] =
   elif numbers.len == 1:
     result.line = numbers[0]
 
-proc resolveReferencePath*(pathText: string; cwd = ""): string =
+proc resolveReferencePath(pathText: string; cwd = ""): string =
   var path = pathText
   if path == "~":
     path = getHomeDir()
@@ -197,7 +197,7 @@ proc looksLikeFilePath(pathText: string, line: int, cwd: string): bool =
   let base = pathText.split({'/', '\\'})[^1]
   base.len > 0 and base != "." and base != ".." and '.' in base and not base.endsWith(".")
 
-proc displayLabel*(target: FileLinkTarget, cwd = ""): string =
+proc displayLabel(target: FileLinkTarget, cwd = ""): string =
   if target.raw.len > 0:
     return target.raw
   var path = target.pathText
@@ -263,7 +263,7 @@ proc sanitizePreviewLine(line: string): string =
   if result.len > 8192:
     result = result[0 ..< utf8BoundaryBefore(result, 8192)]
 
-proc loadPreview*(state: FilePreviewState, target: FileLinkTarget, cwd = "") =
+proc loadPreview(state: FilePreviewState, target: FileLinkTarget, cwd = "") =
   if state.isNil:
     return
   state.open = true

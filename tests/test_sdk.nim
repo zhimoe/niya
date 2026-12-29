@@ -44,7 +44,10 @@ suite "Embedding SDK":
     let reply = first.prompt("say hello", onEvent = proc(ev: NiyaEvent) =
       case ev.kind
       of nieTextDelta: text.add(ev.text)
-      of nieRunEnd: sawRunEnd = true
+      of nieRunEnd:
+        sawRunEnd = true
+        expect IOError: discard first.sessionId()
+        expect IOError: discard first.searchSessions("sample")
       else: discard)
     check collectText(reply.assistantBlocks) == "hello from sdk"
     check text == "hello from sdk"

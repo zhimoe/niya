@@ -1,4 +1,4 @@
-# Pi-compatible JSON event encoding shared by JSONL, RPC, TUI, ACP, and HTTP.
+# JSON event encoding shared by JSONL, RPC, TUI, ACP, and HTTP.
 
 import std/[json, tables]
 import ./[types, agent_events, utf8]
@@ -31,7 +31,7 @@ proc writeAgentJson*(record: JsonNode) =
   stdout.flushFile()
 
 proc makeJsonEventPrinter*(emit: proc(record: JsonNode) {.closure.} = nil): AgentEventCallback =
-  ## Emit Pi's message and tool lifecycle while retaining Niya's legacy delta records.
+  ## Emit message and tool lifecycle while retaining Niya's legacy delta records.
   var nextIndex = 0
   var textIndex = -1
   var thinkingIndex = -1

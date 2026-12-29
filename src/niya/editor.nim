@@ -110,7 +110,7 @@ type
 
 # UTF-8 & word boundary helpers
 
-proc nextUtf8Index*(s: string, byteIdx: int): int =
+proc nextUtf8Index(s: string, byteIdx: int): int =
   ## Return next UTF-8 codepoint boundary after byteIdx.
   if byteIdx >= s.len:
     return s.len
@@ -133,7 +133,7 @@ proc isWordRune(r: Rune): bool =
     return c in {'A'..'Z', 'a'..'z', '0'..'9', '_'}
   not (r == Rune(ord(' '))) and runeDisplayWidth(r) > 0
 
-proc stepWordLeft*(s: string, byteIdx: int): int =
+proc stepWordLeft(s: string, byteIdx: int): int =
   ## Move backward over whitespace/punctuation and then over one word or CJK run.
   var p = clamp(byteIdx, 0, s.len)
   while p > 0:
@@ -150,7 +150,7 @@ proc stepWordLeft*(s: string, byteIdx: int): int =
     p = prev
   p
 
-proc stepWordRight*(s: string, byteIdx: int): int =
+proc stepWordRight(s: string, byteIdx: int): int =
   ## Move forward over non-word characters and then to the end of the next word.
   var p = clamp(byteIdx, 0, s.len)
   while p < s.len:
@@ -212,7 +212,7 @@ proc findPasteMarkerEndingAt(line: string, endCol: int, pastes: Table[int, strin
     return startPos
   -1
 
-proc expandPasteMarkers*(text: string, pastes: Table[int, string]): string =
+proc expandPasteMarkers(text: string, pastes: Table[int, string]): string =
   ## Replace all valid `[paste #N ...]` placeholders with their stored pasted contents.
   if pastes.len == 0 or "[paste #" notin text:
     return text
@@ -343,7 +343,7 @@ proc setText*(ed: InputEditor, text: string) =
   ed.acKind = ackNone
   ed.acItems.setLen(0)
 
-proc resetBuffer*(ed: InputEditor) =
+proc resetBuffer(ed: InputEditor) =
   ## Clear lines, paste table, undo stack, and autocomplete state for the next prompt turn.
   ed.lines = @[""]
   ed.cursorLine = 0
@@ -378,7 +378,7 @@ proc saveUndoSnapshot(ed: InputEditor) =
     ed.undoStack.delete(0)
   ed.undoStack.add(snap)
 
-proc undoLastEdit*(ed: InputEditor): bool =
+proc undoLastEdit(ed: InputEditor): bool =
   if ed.undoStack.len == 0:
     return false
   let snap = ed.undoStack.pop()
@@ -574,7 +574,7 @@ proc refreshAutocomplete*(ed: InputEditor) =
       ed.acItems = matches[0 ..< min(24, matches.len)]
       ed.acTokenStart = atPos
 
-proc applySelectedAutocomplete*(ed: InputEditor): bool =
+proc applySelectedAutocomplete(ed: InputEditor): bool =
   ## Replace the active `/command` or `@file` token with the highlighted suggestion.
   if ed.acKind == ackNone or ed.acItems.len == 0:
     return false
@@ -626,7 +626,7 @@ proc insertTextAtCursor*(ed: InputEditor, text: string, recordUndo = true) =
     ed.cursorCol = lastPart.len
   ed.refreshAutocomplete()
 
-proc pasteIntoEditor*(ed: InputEditor, pasted: string) =
+proc pasteIntoEditor(ed: InputEditor, pasted: string) =
   ## Insert pasted text; collapse large multi-line pastes into an atomic `[paste #N +M lines]` marker.
   if pasted.len == 0:
     return

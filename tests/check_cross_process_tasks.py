@@ -69,8 +69,8 @@ def main():
         return 2
     binary = Path(sys.argv[1]).resolve()
     if not binary.exists():
-        print("SKIP: niya binary not found: " + str(binary))
-        return 0
+        print("niya binary not found: " + str(binary), file=sys.stderr)
+        return 2
     with tempfile.TemporaryDirectory(prefix="niya-xproc-tasks-") as tmp:
         root = Path(tmp)
         workspace = root / "workspace"
@@ -139,6 +139,15 @@ def main():
             lambda task, _log: task["state"] in {"cancelled", "exited", "failed"})
         assert task["state"] == "cancelled", task
 
+        # A stale supervisor record must not occupy a permanent running slot.
+        meta_path = Path(task["logPath"]).with_suffix(".json")
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta.update(state="running", supervisorPid=2147483647)
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        records = rpc_run(binary, workspace, agent_dir, [{"id": "lost", "type": "list_tasks"}])
+        tasks = response_for(records, "lost")["data"]["tasks"]
+        assert next(t for t in tasks if t["id"] == long_id)["state"] == "failed", tasks
+
         # The store is keyed by workspace, so another workspace cannot see these tasks.
         other_workspace = root / "other-workspace"
         other_workspace.mkdir()
@@ -152,4 +161,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

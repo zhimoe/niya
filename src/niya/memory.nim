@@ -18,7 +18,7 @@ type
     tags*: seq[string]
     createdAt*: int64
 
-proc memoryStorePath*(agentDir: string): string =
+proc memoryStorePath(agentDir: string): string =
   agentDir / "memories.json"
 
 proc loadMemories*(agentDir: string): seq[MemoryItem] =

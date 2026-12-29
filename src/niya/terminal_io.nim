@@ -284,10 +284,6 @@ proc readTerminalLine*(line: var string, echoInput = true): bool =
         return line != "\x1a"
   stdin.readLine(line)
 
-proc fullScreenEnabled*(): bool =
-  ## Return true while the alternate screen buffer is active.
-  fullScreenActive
-
 proc writeTerminalSeq(seqText: string) =
   when defined(windows):
     if writeWindowsConsole(seqText):
@@ -400,7 +396,7 @@ proc styleUnderline*(s: string): string = ansiWrap("4", s)
 proc styleStrike*(s: string): string = ansiWrap("9", s)
 proc styleGreen*(s: string): string = ansiWrap("32", s)
 proc styleYellow*(s: string): string = ansiWrap("33", s)
-proc styleMagenta*(s: string): string = ansiWrap("35", s)
+proc styleMagenta(s: string): string = ansiWrap("35", s)
 proc styleCyan*(s: string): string = ansiWrap("36", s)
 proc styleBrand*(s: string): string = ansiWrap(fg(AmberToken.accent), s)
 proc styleSuccess*(s: string): string = ansiWrap(fg(AmberToken.success), s)
@@ -432,7 +428,7 @@ proc styleHyperlink*(url, label: string): string =
 
 # Unicode / CJK display width and ANSI-aware wrapping
 
-proc isCjkOrWideRune*(r: Rune): bool =
+proc isCjkOrWideRune(r: Rune): bool =
   ## Return true when Unicode codepoint occupies 2 terminal cells (East Asian Wide / Fullwidth / Emoji).
   let cp = int32(r)
   (cp >= 0x1100 and cp <= 0x115F) or
@@ -1282,7 +1278,7 @@ proc setRawInputMode(): bool =
     let flags = ENABLE_LINE_INPUT or ENABLE_ECHO_INPUT or ENABLE_PROCESSED_INPUT or
                 ENABLE_MOUSE_INPUT or ENABLE_VIRTUAL_TERMINAL_INPUT
     var raw = (savedConsoleMode and not DWORD(flags)) or DWORD(ENABLE_WINDOW_INPUT)
-    if fullScreenEnabled():
+    if fullScreenActive:
       const EnableExtendedFlags = DWORD(0x0080)
       raw = (raw or DWORD(ENABLE_MOUSE_INPUT) or EnableExtendedFlags) and not DWORD(ENABLE_QUICK_EDIT_MODE)
     consoleLeftDown = false
@@ -1544,7 +1540,7 @@ when defined(windows):
         if timeoutMs >= 0:
           return -1
         continue
-      if record.key.eventType == 2 and fullScreenEnabled():
+      if record.key.eventType == 2 and fullScreenActive:
         consoleBytes = consoleMouseBytes(record.mouse)
         if consoleBytes.len > 0: consoleRepeats = 1
         continue

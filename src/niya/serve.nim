@@ -1718,6 +1718,13 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
     of "agents":
       if (parts.len == 5 and req.reqMethod == HttpGet) or
           (parts.len == 7 and parts[6] in ["steer","cancel"] and req.reqMethod == HttpPost):
+        let payload = try: (if req.body.strip.len > 0: parseJson(req.body) else: newJObject())
+          except CatchableError:
+            await respondError(req, Http400, "Invalid JSON body")
+            return
+        if payload.kind != JObject:
+          await respondError(req, Http400, "Expected a JSON object")
+          return
         let mgr = session.bundle.rt.getSubagentManager()
         if mgr.isNil:
           if parts.len == 5: await respondJson(req, Http200, %*{"agents":[]})
@@ -1725,10 +1732,6 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
           return
         let op = if parts.len == 5: "list_agents" elif parts[6] == "cancel": "cancel_agent" else: "send_agent"
         let id = if parts.len == 5: "" else: parts[5]
-        let payload = try: (if req.body.strip.len > 0: parseJson(req.body) else: newJObject())
-          except CatchableError:
-            await respondError(req, Http400, "Invalid JSON body")
-            return
         let job = AgentHttpJob(manager: mgr, op: op, id: id, task: payload{"text"}.getStr)
         await runAgentJob(session, job)
         if job.failed: await respondError(req, Http400, "Agent operation failed")
@@ -1813,7 +1816,14 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
       if action == "close" and header(req, "x-niya-idle-only") == "1" and session.busy.load():
         await respondError(req, Http409, "Session is busy")
         return
-      let deleteFile = try: action == "delete" and req.body.strip.len > 0 and parseJson(req.body){"deleteFile"}.getBool
+      var deleteFile = false
+      if action == "delete" and req.body.strip.len > 0:
+        try:
+          let body = parseJson(req.body)
+          if body.kind != JObject or (body.hasKey("deleteFile") and body["deleteFile"].kind != JBool):
+            await respondError(req, Http400, "Invalid delete request")
+            return
+          deleteFile = body{"deleteFile"}.getBool
         except CatchableError:
           await respondError(req, Http400, "Invalid JSON body")
           return
@@ -1823,11 +1833,7 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
       let path = session.metadata().sessionPath
       await closeHttpSession(state, session)
       if deleteFile and path.len > 0 and session.threadJoined.load():
-        for suffix in ["", ".leaf", ".goal", ".plan", ".lock"]:
-          if fileExists(path & suffix): removeFile(path & suffix)
-        let files = path & ".files"
-        if symlinkExists(files): removeFile(files)
-        elif dirExists(files): removeDir(files)
+        deleteClosedSession(path)
       await respondJson(req, Http202, %*{"closed": true})
     of "rewind":
       if parts.len == 5:
@@ -1998,7 +2004,7 @@ proc monitorHost(state: ServeState) {.async.} =
       state.server.close()
       break
 
-proc runServer*(opts: ServeOptions): int =
+proc runServer(opts: ServeOptions): int =
   if not dirExists(opts.workspace): raise newException(CliArgumentError, "Invalid workspace")
   terminationRequested.store(false)
   when not defined(windows):

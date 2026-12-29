@@ -133,6 +133,19 @@ proc lockFile(path, busyMessage: string, waitMs = 0): SessionLock =
       raise newException(IOError, busyMessage)
     sleep(20)
 
+proc deleteClosedSession*(path: string) =
+  ## A different process may have reopened the log during HTTP shutdown.
+  let lockPath = path & ".lock"
+  block:
+    let writer {.used.} = lockFile(lockPath, "Session reopened for writing: " & path)
+    let files = storagePath(path & ".files")
+    if symlinkExists(files): removeFile(files)
+    elif dirExists(files): removeDir(files)
+    for suffix in [".leaf", ".goal", ".plan", ".usage", ""]:
+      let item = storagePath(path & suffix)
+      if fileExists(item) or symlinkExists(item): removeFile(item)
+  removeFile(storagePath(lockPath))
+
 proc acquireWriter(sm: SessionManager) =
   if sm.closed:
     raise newException(IOError, "Session is closed: " & sm.filePath)
@@ -318,7 +331,7 @@ proc sessionHeaderToJson*(sm: SessionManager): JsonNode =
   if sm.parentSessionPath.len > 0:
     result["parentSession"] = %sm.parentSessionPath
 
-proc auxUsagePath*(sm: SessionManager): string =
+proc auxUsagePath(sm: SessionManager): string =
   ## Sidecar path storing auxiliary session usage (goal verifier, subagents, failed compactions).
   if sm.isNil or sm.filePath.len == 0: "" else: sm.filePath & ".usage"
 
@@ -1498,7 +1511,7 @@ proc exportSessionMarkdown*(sm: SessionManager): string =
 
   lines.join("\n")
 
-proc exportSessionHtml*(sm: SessionManager): string =
+proc exportSessionHtml(sm: SessionManager): string =
   ## Export the active conversation branch as a self-contained HTML file (matching Pi's `/export` HTML mode).
   let title = if sm.displayName.len > 0: sm.displayName else: "niya Session " & sm.id
   var bodyParts: seq[string] = @[]

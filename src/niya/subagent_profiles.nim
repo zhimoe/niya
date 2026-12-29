@@ -68,13 +68,13 @@ proc parseProfileMode(raw: string): Option[ProfileMode] =
   of "yolo", "permissive": some(pmYolo)
   else: none(ProfileMode)
 
-proc parseContextMode*(raw: string): Option[SubagentContext] =
+proc parseContextMode(raw: string): Option[SubagentContext] =
   case raw.strip().toLowerAscii()
   of "", "fresh": some(scFresh)
   of "fork": some(scFork)
   else: none(SubagentContext)
 
-proc parseIsolation*(raw: string): Option[SubagentIsolation] =
+proc parseIsolation(raw: string): Option[SubagentIsolation] =
   case raw.strip().toLowerAscii()
   of "", "none": some(siNone)
   of "worktree": some(siWorktree)
@@ -370,7 +370,7 @@ proc modeRank(mode: SecurityMode): int =
   of smAuto: 2
   of smYolo: 1
 
-proc stricterMode*(a, b: SecurityMode): SecurityMode =
+proc stricterMode(a, b: SecurityMode): SecurityMode =
   if modeRank(a) >= modeRank(b): a else: b
 
 proc effectiveSecurityMode*(profile: AgentProfile, parent: SecurityMode): SecurityMode =

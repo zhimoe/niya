@@ -647,7 +647,7 @@ proc runRewindSubcommand(args: seq[string]): int =
           stdout.writeLine("No pending rewind journal.")
         else:
           stdout.writeLine("Pending rewind journal: " & info.path)
-          stdout.writeLine("  Status : " & info.status)
+          stdout.writeLine("  Status : " & $info.status)
           if info.targetEntryId.len > 0:
             stdout.writeLine("  Target : " & info.targetEntryId)
           if info.startedAt.len > 0:
@@ -702,7 +702,7 @@ proc runRewindSubcommand(args: seq[string]): int =
       force = force, dryRun = dryRun)
     if outcome.pendingJournal.pending:
       stderr.writeLine("Warning: a previous rewind did not finish (" &
-        outcome.pendingJournal.status & "). Journal: " & outcome.pendingJournal.path)
+        $outcome.pendingJournal.status & "). Journal: " & outcome.pendingJournal.path)
     let rw = outcome.result
     let plan = outcome.plan
     let hasPlan = outcome.hasPlan

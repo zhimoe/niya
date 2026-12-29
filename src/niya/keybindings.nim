@@ -1,4 +1,4 @@
-# Configurable Pi app shortcuts supported by Niya's terminal decoder.
+# Configurable app shortcuts supported by Niya's terminal decoder.
 
 import std/[json, os, strutils]
 import ./terminal_io
@@ -30,7 +30,7 @@ proc decodeBinding(key: string): set[KeyKind] =
   else: {}
 
 proc loadFollowUpKeys*(agentDir: string): set[KeyKind] =
-  ## Read the Pi follow-up shortcut from keybindings.json, retaining the platform default for unsupported values.
+  ## Read the follow-up shortcut from keybindings.json, retaining the platform default for unsupported values.
   let path = agentDir / "keybindings.json"
   if not fileExists(path):
     return DEFAULT_APP_KEYBINDINGS

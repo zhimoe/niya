@@ -279,6 +279,17 @@ proc parseTaskState(raw: string): ShellTaskState =
   of "failed": stsFailed
   else: stsFailed
 
+proc supervisorGone(meta: JsonNode): bool =
+  let pid = meta{"supervisorPid"}.getInt()
+  if pid <= 0 or pid > high(int32).int: return false
+  when defined(windows):
+    let handle = openProcess(0x00100000, 0, DWORD(pid))
+    if handle == 0: return getLastError() == 87
+    defer: discard closeHandle(handle)
+    waitForSingleObject(handle, 0) == 0
+  else:
+    kill(Pid(pid), 0) != 0 and errno == ESRCH
+
 proc readTaskMeta(path: string): Option[JsonNode] =
   if not fileExists(path):
     return none(JsonNode)
@@ -288,6 +299,12 @@ proc readTaskMeta(path: string): Option[JsonNode] =
       raw = raw[3 .. ^1]
     let node = parseJson(raw)
     if node.kind == JObject:
+      if parseTaskState(node{"state"}.getStr()) in {stsRunning, stsStopping} and
+          (supervisorGone(node) or (node{"supervisorPid"}.getInt() == 0 and
+          epochTime() - getLastModificationTime(path).toUnixFloat > 30.0)):
+        node["state"] = %"failed"
+        node["error"] = %"Task supervisor exited without a final result"
+        node["exitCode"] = %(-1)
       some(node)
     else:
       none(JsonNode)
@@ -346,17 +363,6 @@ proc readNextIdLocked(storeDir: string): int =
         maxId = id
   maxId + 1
 
-proc supervisorGone(meta: JsonNode): bool =
-  let pid = meta{"supervisorPid"}.getInt()
-  if pid <= 0 or pid > high(int32).int: return false
-  when defined(windows):
-    let handle = openProcess(0x00100000, 0, DWORD(pid))
-    if handle == 0: return getLastError() == 87
-    defer: discard closeHandle(handle)
-    waitForSingleObject(handle, 0) == 0
-  else:
-    kill(Pid(pid), 0) != 0 and errno == ESRCH
-
 proc persistentRunningCountLocked(storeDir: string): int =
   if not dirExists(tasksDir(storeDir)):
     return 0
@@ -370,7 +376,7 @@ proc persistentRunningCountLocked(storeDir: string): int =
     if meta.isNone:
       continue
     let state = parseTaskState(meta.get{"state"}.getStr("failed"))
-    if state in {stsRunning, stsStopping} and not supervisorGone(meta.get):
+    if state in {stsRunning, stsStopping}:
       inc result
 
 proc pruneFinishedLocked(storeDir: string) =
@@ -512,8 +518,6 @@ proc listPersistent(m: ShellTaskManager): seq[ShellTaskInfo] =
     if meta.isNone:
       continue
     var task = metaToInfo(meta.get)
-    if task.state in {stsRunning, stsStopping} and supervisorGone(meta.get):
-      task.state = stsFailed
     if task.id <= 0:
       task.id = id
     if task.logPath.len == 0:

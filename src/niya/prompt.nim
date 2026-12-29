@@ -1,4 +1,4 @@
-# Structured system prompt builder compatible with Pi's section layout.
+# Structured system prompt builder for model requests.
 # Splits static cacheable core prefix from dynamic session/workspace context.
 
 import std/[options, sets, strutils, tables, times]

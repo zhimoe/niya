@@ -1475,3 +1475,49 @@ while True:
     # Prefix must remain 100% identical; newly activated MCP tool is appended at the tail!
     check afterNames == @["read", "grep", "ls", "tool_search", "mcp__beta__direct_op", "mcp__alpha__deferred_op"]
     check "mcp__alpha__deferred_op" notin reg.basePromptTools
+
+suite "Audit tool boundaries":
+  test "patch preflight precedes mutation and grep honors read restrictions":
+    let root = createTempDir("niya-preflight-", "")
+    defer: removeDir(root)
+    let policy = newSecurityPolicy(root, root / "agent", smYolo)
+    let ctx = ToolContext(cwd: root, agentDir: root / "agent", settings: defaultSettings(), security: policy)
+    let reg = newToolRegistry(DefaultBuiltInTools)
+    policy.rules.deny = @["read(secret.txt)"]
+    writeFile(root / "secret.txt", "MARKER_PRIVATE\n")
+    let patch = "*** Begin Patch\n*** Add File: new.txt\n+ok\n*** Update File: secret.txt\n@@\n-old\n+new\n*** End Patch"
+    let denied = reg.invokeTool("apply_patch", %*{"patch": patch}, ctx)
+    check denied.isError
+    check "deny rule" in collectText(denied.content)
+    check not fileExists(root / "new.txt")
+    check "MARKER_PRIVATE" notin collectText(reg.invokeTool("grep", %*{"pattern": "MARKER"}, ctx).content)
+    policy.workspaceReadsOnly = true
+    check reg.invokeTool("memory", %*{"action":"add", "text":"blocked"}, ctx).isError
+    check not fileExists(ctx.agentDir / "memories.json")
+
+  test "shell spill preserves credential boundaries":
+    let root = createTempDir("niya-spill-", "")
+    defer: removeDir(root)
+    let spill = newShellSpillCapture("boundary", SafetySettings(redactSecrets: true), tempDir = root)
+    spill.feedShellSpill(repeat(" ", 62000) & "Authorization: Bearer " & repeat("Q", 64) & repeat(" ", 4064))
+    let captured = spill.finishShellSpill()
+    let data = if captured.fullPath.len > 0: readFile(captured.fullPath) else: captured.content
+    check "QQQQQQQQ" notin data
+    check "REDACTED" in data
+
+  test "MCP updates fail closed on malformed files":
+    let root = createTempDir("niya-mcp-store-", "")
+    defer: removeDir(root)
+    let path = root / "mcp.json"
+    writeFile(path, "{")
+    expect CatchableError:
+      saveMcpServerEntry(path, McpServerConfig(name: "sample"))
+    check readFile(path) == "{"
+
+  when defined(posix):
+    test "cyclic skill directories terminate":
+      let root = createTempDir("niya-skills-loop-", "")
+      defer: removeDir(root)
+      createDir(root / "nested")
+      createSymlink(root, root / "nested" / "loop")
+      check discoverSkills(root, root, [root], includeDefaults = false).skills.len == 0

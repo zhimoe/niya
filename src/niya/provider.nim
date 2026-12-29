@@ -284,7 +284,7 @@ proc streamHttpAsync(
 
   return HttpStreamResponse(statusCode: code, headers: respHeaders, errorBody: "")
 
-proc defaultHttpStreamTransport*(
+proc defaultHttpStreamTransport(
   url: string,
   httpMethod: string,
   headers: Table[string, string],
@@ -300,7 +300,7 @@ proc defaultHttpStreamTransport*(
 
 # Cost calculation
 
-proc computeCost*(pricing: ModelPricing, usage: var Usage) =
+proc computeCost(pricing: ModelPricing, usage: var Usage) =
   ## Compute total USD cost from per-million-token pricing.
   usage.costTotal =
     (usage.inputTokens.float * pricing.input +
@@ -310,7 +310,7 @@ proc computeCost*(pricing: ModelPricing, usage: var Usage) =
 
 # Endpoint URL builder
 
-proc joinEndpoint*(baseUrl, suffix: string): string =
+proc joinEndpoint(baseUrl, suffix: string): string =
   ## Append API endpoint suffix (/chat/completions or /responses) cleanly.
   let cleanBase = baseUrl.strip(chars = {'/'}, leading = false, trailing = true)
   if cleanBase.endsWith(suffix):
@@ -398,7 +398,7 @@ const
   ContextSafetyTokens = 4096
   MinOutputWithRatioMargin = 32_768
 
-proc clampMaxTokens*(model: ModelConfig, inputTokens: int): int =
+proc clampMaxTokens(model: ModelConfig, inputTokens: int): int =
   ## Fit maxTokens into the context window.
   if model.contextWindow <= 0:
     return max(1, model.maxTokens)
@@ -567,7 +567,7 @@ proc applyReasoningParams(body: JsonNode, model: ModelConfig, level: ThinkingLev
     elif allowEffort and model.thinkingLevelMap.hasKey(tlOff) and model.thinkingLevelMap[tlOff].isSome:
       body["reasoning_effort"] = %model.thinkingLevelMap[tlOff].get
 
-proc buildCompletionsRequestBody*(req: ProviderRequest): JsonNode =
+proc buildCompletionsRequestBody(req: ProviderRequest): JsonNode =
   ## Build JSON payload for POST /v1/chat/completions.
   result = %*{
     "model": req.model.id,
@@ -1237,7 +1237,7 @@ proc appendAnthropicRoleTurn(arr: JsonNode, role: string, blocks: seq[JsonNode])
       cArr.add(b)
     arr.add(%*{ "role": role, "content": cArr })
 
-proc buildAnthropicMessages*(req: ProviderRequest, enableCache: bool): JsonNode =
+proc buildAnthropicMessages(req: ProviderRequest, enableCache: bool): JsonNode =
   ## Convert conversation history into Anthropic Messages wire format, merging consecutive same-role / tool_result turns.
   result = newJArray()
   for msg in req.messages:
@@ -2093,7 +2093,7 @@ const
                     (tlHigh, some("high")), (tlXHigh, NoLevel), (tlMax, some("max"))]
   KimiAlwaysThinking = [(tlOff, NoLevel)]
 
-proc builtInProviders*(): OrderedTable[string, ProviderConfig] =
+proc builtInProviders(): OrderedTable[string, ProviderConfig] =
   ## Built-in provider definitions: DeepSeek, OpenAI, Kimi Coding, and popular OpenAI-compatible endpoints.
   result = initOrderedTable[string, ProviderConfig]()
 
@@ -2370,7 +2370,7 @@ proc resolveProviderApiKey*(reg: ProviderRegistry, cfg: ConfigBundle, providerId
 
   none(string)
 
-proc resolveHeaders*(reg: ProviderRegistry, cfg: ConfigBundle, model: ModelConfig): Table[string, string] =
+proc resolveHeaders(reg: ProviderRegistry, cfg: ConfigBundle, model: ModelConfig): Table[string, string] =
   ## Merge and interpolate provider-level and model-level HTTP headers.
   result = initTable[string, string]()
   var extraEnv = initTable[string, string]()
@@ -2396,7 +2396,7 @@ proc synthesizeAdHocModel(p: ProviderConfig, modelId: string): ModelConfig =
                     low.startsWith("k3") or "thinking" in low
   makeBuiltInModel(p.id, modelId, modelId, api, p.baseUrl, isReasoning, 128_000, 32_768, 0.0, 0.0, p.compat)
 
-proc isProviderConfigured*(reg: ProviderRegistry, cfg: ConfigBundle, providerId: string, cliApiKey = ""): bool =
+proc isProviderConfigured(reg: ProviderRegistry, cfg: ConfigBundle, providerId: string, cliApiKey = ""): bool =
   ## Return true when providerId has usable credentials (auth.json, env, models.json, or --api-key) or explicit models.json entry.
   reg.resolveProviderApiKey(cfg, providerId, cliApiKey).isSome or cfg.customProviders.hasKey(providerId)
 
@@ -2543,7 +2543,7 @@ type
     pekContext     ## Context length exceeded; the harness must compact.
     pekRequest     ## Other non-retryable request error.
 
-proc httpStatusFromError*(msg: AgentMessage): int =
+proc httpStatusFromError(msg: AgentMessage): int =
   ## Prefer the structured status recorded by an adapter; fall back to the text.
   if msg.errorStatus > 0:
     return msg.errorStatus

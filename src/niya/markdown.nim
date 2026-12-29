@@ -117,7 +117,7 @@ proc highlightJsonLine(line: string): string =
       result.add(ch)
       inc i
 
-proc highlightCodeLine*(line: string, lang: string): string =
+proc highlightCodeLine(line: string, lang: string): string =
   ## Apply terminal syntax highlighting to a single line of fenced code.
   if not colorsActive() or line.len == 0:
     return line
@@ -259,7 +259,7 @@ proc findClosingDelim(s: string, delim: string, startPos: int): int =
     inc p
   -1
 
-proc renderInlineMarkdown*(text: string, cwd = ""): string =
+proc renderInlineMarkdown(text: string, cwd = ""): string =
   ## Convert inline Markdown spans into ANSI/OSC8 styled text while preserving escaped characters and code spans.
   if text.len == 0:
     return ""

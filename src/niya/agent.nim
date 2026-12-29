@@ -142,7 +142,7 @@ proc discoverRuntimeResources*(cfg: ConfigBundle, overrides: RuntimeConfigOverri
 
 const MaxAttachmentBytes* = 10 * 1024 * 1024
 
-proc buildUserPromptMessage*(
+proc buildUserPromptMessage(
   rt: AgentRuntime,
   rawPrompt: string,
   explicitFiles: openArray[string] = [],
@@ -231,7 +231,7 @@ proc buildLiteralUserMessage(text: string, extraImages: openArray[ContentBlock] 
 
 # Token estimation & automatic/manual context compaction
 
-proc estimateMessageTokens*(msg: AgentMessage): int =
+proc estimateMessageTokens(msg: AgentMessage): int =
   ## Fast heuristic (~4 chars per token) used for compaction threshold checks.
   var chars = 16
   case msg.role
@@ -630,7 +630,7 @@ proc setGoal*(rt: AgentRuntime, goalText: string, verifierModel = "",
   rt.refreshStatusSnapshot()
   true
 
-proc runGoalCheck*(rt: AgentRuntime, onEvent: AgentEventCallback = nil,
+proc runGoalCheck(rt: AgentRuntime, onEvent: AgentEventCallback = nil,
                    abort: AbortFlag = nil): GoalCheck =
   ## One zero-tool verifier call. The caller decides whether to continue the run.
   if rt.goalStore.isNil or not rt.goalStore.isArmed():
@@ -700,7 +700,7 @@ proc splitStaticDynamicPrompt(fullPrompt: string): tuple[staticPrefix, dynamicCo
     return (fullPrompt[0 ..< cutAt], fullPrompt[pos + splitMarker.len .. ^1])
   (fullPrompt, "")
 
-proc runtimeSystemPromptParts*(rt: AgentRuntime): tuple[staticPrefix, dynamicContext: string] =
+proc runtimeSystemPromptParts(rt: AgentRuntime): tuple[staticPrefix, dynamicContext: string] =
   if rt.exactSystemPrompt.len > 0:
     return splitStaticDynamicPrompt(rt.exactSystemPrompt)
   if not rt.mcpManager.isNil:
@@ -741,7 +741,7 @@ proc runtimeSystemPrompt*(rt: AgentRuntime): string =
     return dynamicContext
   staticPrefix & "\n\n" & dynamicContext
 
-proc consumePlanModeReminder*(rt: AgentRuntime): string =
+proc consumePlanModeReminder(rt: AgentRuntime): string =
   if rt.isNil:
     return ""
   if rt.planMode and not rt.lastRemindedPlanMode:
@@ -1278,9 +1278,10 @@ proc refreshStatusSnapshot*(rt: AgentRuntime) =
 
 proc statusSnapshot*(rt: AgentRuntime): RuntimeStatusSnapshot =
   ## Read the latest published runtime status without touching session internals.
+  if rt.isNil or rt.locksClosed.load(moAcquire): return
   acquire(rt.statusLock)
+  defer: release(rt.statusLock)
   result = rt.cachedStatus
-  release(rt.statusLock)
 
 proc setSecurityMode*(rt: AgentRuntime, mode: SecurityMode) =
   ## Update the active runtime security mode and cached status snapshot safely.
@@ -1297,14 +1298,16 @@ proc setSecurityMode*(rt: AgentRuntime, mode: SecurityMode) =
     release(rt.statusLock)
 
 proc enqueueSteering*(rt: AgentRuntime, prompt: QueuedPrompt) =
+  if rt.isNil or rt.locksClosed.load(moAcquire): return
   acquire(rt.queueLock)
+  defer: release(rt.queueLock)
   rt.steeringQueue.add(prompt)
-  release(rt.queueLock)
 
 proc enqueueFollowUp*(rt: AgentRuntime, prompt: QueuedPrompt) =
+  if rt.isNil or rt.locksClosed.load(moAcquire): return
   acquire(rt.queueLock)
+  defer: release(rt.queueLock)
   rt.followUpQueue.add(prompt)
-  release(rt.queueLock)
 
 proc promoteFollowUpToSteering*(rt: AgentRuntime): Option[string] =
   ## Promote the oldest queued follow-up prompt into the steering queue (triggered by Alt+M).
@@ -1320,41 +1323,47 @@ proc promoteFollowUpToSteering*(rt: AgentRuntime): Option[string] =
   some(item.text)
 
 proc clearQueuedPrompts*(rt: AgentRuntime): tuple[steering, followUp: seq[string]] =
+  if rt.isNil or rt.locksClosed.load(moAcquire): return
   acquire(rt.queueLock)
+  defer: release(rt.queueLock)
   for prompt in rt.steeringQueue: result.steering.add(prompt.text)
   for prompt in rt.followUpQueue: result.followUp.add(prompt.text)
   rt.steeringQueue.setLen(0)
   rt.followUpQueue.setLen(0)
-  release(rt.queueLock)
 
 proc queuedTexts*(rt: AgentRuntime): tuple[steering, followUp: seq[string]] =
+  if rt.isNil or rt.locksClosed.load(moAcquire): return
   acquire(rt.queueLock)
+  defer: release(rt.queueLock)
   for prompt in rt.steeringQueue: result.steering.add(prompt.text)
   for prompt in rt.followUpQueue: result.followUp.add(prompt.text)
-  release(rt.queueLock)
 
 proc pendingQueueCount*(rt: AgentRuntime): int =
+  if rt.isNil or rt.locksClosed.load(moAcquire): return
   acquire(rt.queueLock)
+  defer: release(rt.queueLock)
   result = rt.steeringQueue.len + rt.followUpQueue.len
-  release(rt.queueLock)
 
-proc hasQueuedPrompts*(rt: AgentRuntime): bool =
+proc hasQueuedPrompts(rt: AgentRuntime): bool =
   rt.pendingQueueCount() > 0
 
 proc setSteeringMode*(rt: AgentRuntime, mode: QueueMode) =
+  if rt.isNil or rt.locksClosed.load(moAcquire): return
   acquire(rt.queueLock)
+  defer: release(rt.queueLock)
   rt.steeringMode = mode
-  release(rt.queueLock)
 
 proc setFollowUpMode*(rt: AgentRuntime, mode: QueueMode) =
+  if rt.isNil or rt.locksClosed.load(moAcquire): return
   acquire(rt.queueLock)
+  defer: release(rt.queueLock)
   rt.followUpMode = mode
-  release(rt.queueLock)
 
 proc getQueueModes*(rt: AgentRuntime): tuple[steering, followUp: QueueMode] =
+  if rt.isNil or rt.locksClosed.load(moAcquire): return
   acquire(rt.queueLock)
+  defer: release(rt.queueLock)
   result = (rt.steeringMode, rt.followUpMode)
-  release(rt.queueLock)
 
 proc switchModel*(rt: AgentRuntime, newModel: ModelConfig) =
   ## Switch active model and record ModelChangeEntry in session history.
@@ -1855,12 +1864,13 @@ proc runPrompt*(
           emptyReplyRetries = 0
           continue
       let goalMaxChecks = rt.cfg.settings.goal.maxChecksPerRun
-      let cyclesLeft = rt.goalStore.isNil or rt.goalStore.state.maxCycles <= 0 or
-        rt.goalStore.state.cyclesDone < rt.goalStore.state.maxCycles
-      let goalBudgetOk = rt.goalStore.isNil or rt.goalStore.state.maxCostUsd <= 0.0 or
-        (rt.session.totalUsage.costTotal - costBefore) < rt.goalStore.state.maxCostUsd
+      template goalBudgetRemaining(): bool =
+        goalChecksThisRun < goalMaxChecks and
+          (rt.goalStore.state.maxCycles <= 0 or rt.goalStore.state.cyclesDone < rt.goalStore.state.maxCycles) and
+          (rt.goalStore.state.maxCostUsd <= 0.0 or
+            rt.session.totalUsage.costTotal - costBefore < rt.goalStore.state.maxCostUsd)
       if rt.goalStore.isArmed and rt.cfg.settings.goal.enabled and
-          cyclesLeft and goalChecksThisRun < goalMaxChecks and goalBudgetOk and
+          goalBudgetRemaining() and
           not rt.hasQueuedPrompts():
         rt.goalStore.recordGoalCycle()
         rt.refreshStatusSnapshot()
@@ -1884,6 +1894,7 @@ proc runPrompt*(
           if vOut.isError:
             inc goalChecksThisRun
             rt.goalStore.addDeadEnd("verify failed: " & verifyCmd)
+            if not goalBudgetRemaining(): break
             let fb = if rt.cfg.settings.safety.taintData: taintUntrusted("goal:verify", vText) else: vText
             if not onEvent.isNil:
               onEvent(AgentEvent(kind: aekNotice, text: "[goal] verify command failed ✗"))
@@ -1899,7 +1910,7 @@ proc runPrompt*(
               onEvent(AgentEvent(kind: aekNotice, text: "[goal] verify command passed ✓"))
         let check = rt.runGoalCheck(onEvent = onEvent, abort = turnAbort)
         inc goalChecksThisRun
-        if check.satisfied:
+        if check.satisfied or not goalBudgetRemaining():
           break
         if check.error.len == 0 and not turnAbort.aborted:
           var feedback = if check.feedback.len > 0: check.feedback
@@ -2014,8 +2025,7 @@ proc runPrompt*(
     proc isParallelReadOnly(name: string): bool =
       if not rt.toolRegistry.tools.hasKey(name):
         return false
-      # A permission dialog and an MCP transport each have one outstanding
-      # request slot. Keep those calls on the owning turn thread.
+      # Keep permission callbacks and MCP transport operations on the owning turn thread.
       if not rt.security.isNil and not rt.security.prompt.isNil:
         return false
       name in ParallelReadOnlyTools
@@ -2067,7 +2077,8 @@ proc runPrompt*(
       if outp.diff.len > 0:
         rt.lastDiff = outp.diff
       # Mark turn tainted on external data sources (web_fetch, web_search, MCP tools, browser).
-      if not rt.security.isNil and (tc.name in ["web_fetch", "web_search", "browser", "tool_search"] or tc.name.startsWith("mcp_")):
+      if not rt.security.isNil and (tc.name in ["web_fetch", "web_search", "browser", "tool_search",
+          "read_mcp_resource", "list_mcp_resources", "list_mcp_resource_templates"] or tc.name.startsWith("mcp_")):
         rt.security.turnTainted = true
       # Discover nested scoped AGENTS.md instructions when reading/listing subdirectories.
       if toolRan and not outp.isError and tc.name in ["read", "ls"] and not tc.arguments.isNil:

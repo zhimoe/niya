@@ -39,7 +39,7 @@ suite "Browser control configuration and environment":
       }
     }""")
     let cfg = loadConfigBundle(workspace, agentDir, projectTrusted = true, loadContext = false)
-    check cfg.settings.browser.mode == "profile"
+    check cfg.settings.browser.mode == bmProfile
     check cfg.settings.browser.headed
     check cfg.settings.browser.cdp == "9333"
     check cfg.settings.browser.profileDir == normalizedPath(agentDir / "profiles" / "browser")
@@ -48,7 +48,7 @@ suite "Browser control configuration and environment":
     # Invalid modes normalize to the safe auto-connect default.
     writeFile(agentDir / "settings.json", """{"browser":{"mode":"bogus"}}""")
     let invalid = loadConfigBundle(workspace, agentDir, projectTrusted = false, loadContext = false)
-    check invalid.settings.browser.mode == "auto-connect"
+    check invalid.settings.browser.mode == bmAutoConnect
 
   test "saveBrowserSettings preserves other settings keys":
     let root = makeBrowserTempDir("save")
@@ -57,7 +57,7 @@ suite "Browser control configuration and environment":
     createDir(agentDir)
     writeFile(agentDir / "settings.json", """{"theme":"dark","browser":{"mode":"isolated"}}""")
     let profileDir = root / "custom-profile"
-    let updated = BrowserSettings(mode: "profile", headed: true, cdp: "9444",
+    let updated = BrowserSettings(mode: bmProfile, headed: true, cdp: "9444",
       profileDir: profileDir, executablePath: root / "chrome")
     check saveBrowserSettings(agentDir, updated)
     let parsed = parseJson(readFile(agentDir / "settings.json"))
@@ -100,7 +100,7 @@ suite "Browser control configuration and environment":
 
     let expectedProfile = normalizedPath(agentDir / browser.BrowserProfileDirName)
     var profileCfg = baseCfg
-    profileCfg.mode = "profile"
+    profileCfg.mode = bmProfile
     profileCfg.headed = true
     let profileClosed = envTable(browserEnvironment(agentDir, profileCfg, dedicatedOpen = false))
     check profileClosed["AGENT_BROWSER_PROFILE"] == expectedProfile
@@ -116,7 +116,7 @@ suite "Browser control configuration and environment":
     check not profileOpen.hasKey("AGENT_BROWSER_HEADED")
 
     var cdpCfg = baseCfg
-    cdpCfg.mode = "cdp"
+    cdpCfg.mode = bmCdp
     cdpCfg.cdp = "9333"
     let cdp = envTable(browserEnvironment(agentDir, cdpCfg, dedicatedOpen = false))
     check cdp["AGENT_BROWSER_CDP"] == "9333"
@@ -128,7 +128,7 @@ suite "Browser control configuration and environment":
     check cdpDefault["AGENT_BROWSER_CDP"] == DefaultCdpPort
 
     var isolatedCfg = baseCfg
-    isolatedCfg.mode = "isolated"
+    isolatedCfg.mode = bmIsolated
     isolatedCfg.headed = true
     let isolated = envTable(browserEnvironment(agentDir, isolatedCfg, dedicatedOpen = false))
     check isolated["AGENT_BROWSER_HEADED"] == "1"
@@ -150,14 +150,14 @@ suite "Browser control configuration and environment":
     env["PATH"] = "/usr/bin"
     env["AGENT_BROWSER_CDP"] = "9999"
     env["AGENT_BROWSER_HEADED"] = "1"
-    applyBrowserEnv(env, agentDir, BrowserSettings(mode: "auto-connect"))
+    applyBrowserEnv(env, agentDir, BrowserSettings(mode: bmAutoConnect))
     let binDir = normalizedPath(agentDir / "bin")
     check env["PATH"] == binDir & $PathSep & "/usr/bin"
     check env["AGENT_BROWSER_AUTO_CONNECT"] == "1"
     check env["AGENT_BROWSER_PIN_TAB"] == "1"
     check not env.hasKey("AGENT_BROWSER_CDP")
     check not env.hasKey("AGENT_BROWSER_HEADED")
-    applyBrowserEnv(env, agentDir, BrowserSettings(mode: "auto-connect"))
+    applyBrowserEnv(env, agentDir, BrowserSettings(mode: bmAutoConnect))
     check env["PATH"] == binDir & $PathSep & "/usr/bin"
 
   test "parseDevToolsActivePort and detectChromeRemoteDebug":
@@ -215,7 +215,7 @@ suite "Browser control configuration and environment":
       %*{"mode":"cdp","headed":true,"cdp":" 9333 ","profileDir":"profiles/p",
           "executablePath":"bin/chrome"}, root)
     check parsed.ok
-    check parsed.cfg.mode == "cdp"
+    check parsed.cfg.mode == bmCdp
     check parsed.cfg.headed
     check parsed.cfg.cdp == "9333"
     check parsed.cfg.profileDir == resolvePathFrom("profiles/p", root)
@@ -242,7 +242,7 @@ suite "Browser control configuration and environment":
     let profileDir = root / "custom-profile"
     createDir(profileDir)
     writeFile(profileDir / "marker.txt", "login data")
-    let cfg = BrowserSettings(mode: "profile", profileDir: profileDir)
+    let cfg = BrowserSettings(mode: bmProfile, profileDir: profileDir)
     if isLocalPortOpen(DedicatedBrowserPort):
       skip()
     else:
@@ -252,7 +252,7 @@ suite "Browser control configuration and environment":
       check not fileExists(profileDir / "marker.txt")
 
       # Refuse to clear a parent of the agent directory or the home directory.
-      let unsafe = resetBrowserProfile(agentDir, BrowserSettings(mode: "profile", profileDir: root))
+      let unsafe = resetBrowserProfile(agentDir, BrowserSettings(mode: bmProfile, profileDir: root))
       check not unsafe.ok
       check "Refusing" in unsafe.error
       check dirExists(root)
@@ -264,7 +264,7 @@ suite "Browser control configuration and environment":
     createDir(agentDir)
     let chrome = root / "chrome"
     touchFile(chrome, "#!/bin/sh\nexit 0\n")
-    let cfg = BrowserSettings(mode: "profile", executablePath: chrome)
+    let cfg = BrowserSettings(mode: bmProfile, executablePath: chrome)
     let res = openBrowserForLogin(agentDir, cfg, "file:///etc/passwd")
     check not res.ok
     check "http(s)" in res.error

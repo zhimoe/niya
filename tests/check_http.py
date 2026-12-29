@@ -134,7 +134,7 @@ def request(port, method, path, token=None, body=None, headers=None):
         all_headers["Authorization"] = "Bearer " + token
     if headers:
         all_headers.update(headers)
-    payload = json.dumps(body).encode() if body is not None else None
+    payload = body if isinstance(body, bytes) else json.dumps(body).encode() if body is not None else None
     connection.request(method, path, body=payload, headers=all_headers)
     response = connection.getresponse()
     data = response.read()
@@ -347,6 +347,11 @@ def main():
             for enabled in (False, True):
                 resources = api(other + "resources", {"kind": "tools", "name": "read", "enabled": enabled})
                 assert ("read" in resources["activeTools"]) == enabled, resources
+            for route in ("agents/unknown/steer", "delete"):
+                for malformed in (b"{", []):
+                    status, _ = request(port, "POST", "/v1/" + other + route,
+                                        token="test-token", body=malformed)
+                    assert status == 400, (route, status)
             assert api(other + "agents")["agents"] == []
             assert api(other + "diff", expected=422)["code"] == "not_a_git_worktree"
             stored = created_two["sessionPath"]

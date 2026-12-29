@@ -94,7 +94,7 @@ proc summarizeWorktree*(path, baseCommit: string): WorktreeSummary =
   if result.commits.len > 0:
     result.changed = true
 
-proc removeWorktree*(repoCwd, path, branch: string): bool =
+proc removeWorktree(repoCwd, path, branch: string): bool =
   let existed = path.len > 0 and dirExists(path)
   let removedWt = if existed: runGit(repoCwd, @["worktree", "remove", "--force", path])
     else: (output: "", code: 0)

@@ -89,7 +89,7 @@ type
 proc truncateHead*(text: string, maxLines = DefaultMaxLines, maxBytes = DefaultMaxBytes): tuple[
   content: string, truncated: bool, shownLines: int, totalLines: int, totalBytes: int
 ] =
-  ## Keep leading lines up to maxLines and maxBytes, matching Pi's read/grep/find/ls truncation.
+  ## Keep leading lines up to maxLines and maxBytes.
   let totalBytes = text.len
   if totalBytes == 0:
     return ("", false, 0, 0, 0)
@@ -327,7 +327,11 @@ proc feedShellSpill*(cap: ShellSpillCapture, chunk: string) =
     var cut = utf8BoundaryBefore(cap.pending, targetCut)
     if cap.safety.redactSecrets:
       cut = utf8BoundaryBefore(cap.pending, potentialSecretTailStart(cap.pending[0..<cut]))
-      if cut == 0 and cap.pending.len < 2 * ShellSpillPendingBytes: return
+      if cut == 0:
+        if cap.pending.len < 2 * ShellSpillPendingBytes: return
+        cap.writeSpill("[REDACTED:oversized-token]")
+        cap.pending.setLen(0)
+        return
     cap.writeSpill(cap.pending[0 ..< cut])
     cap.pending = cap.pending[cut .. ^1]
 
@@ -424,7 +428,7 @@ proc finishShellSpill*(cap: ShellSpillCapture): ShellSpillResult =
   result.fullPath = cap.path
   result.shownLines = shownLines
 
-proc discardShellSpill*(cap: ShellSpillCapture) =
+proc discardShellSpill(cap: ShellSpillCapture) =
   if cap.isNil:
     return
   if not cap.file.isNil:
@@ -496,7 +500,7 @@ proc recordRead*(cache: FileStateCache, rawPath, content: string, isPartial: boo
       isPartial: effectivePartial
     )
 
-proc recordWrite*(cache: FileStateCache, rawPath, content: string, preservePartial = false) =
+proc recordWrite(cache: FileStateCache, rawPath, content: string, preservePartial = false) =
   if cache.isNil:
     return
   let key = canonicalCacheKey(rawPath)
@@ -513,7 +517,7 @@ proc recordWrite*(cache: FileStateCache, rawPath, content: string, preserveParti
       isPartial: partial
     )
 
-proc validateBeforeMutate*(cache: FileStateCache, fullPath, displayPath,
+proc validateBeforeMutate(cache: FileStateCache, fullPath, displayPath,
                            currentContent: string, isEdit: bool): string =
   if cache.isNil:
     return ""
@@ -856,7 +860,7 @@ proc normalizeFuzzyLine(line: string): string =
     ])
 
 proc findFuzzyLineMatchSpan(normContent, needle: string): tuple[count: int, startIdx: int, endIdx: int, trailingLf: bool] =
-  ## Line-aligned fuzzy fallback matching Pi's edit-diff semantics: matches normalized lines while keeping untouched lines byte-exact.
+  ## Line-aligned fuzzy fallback: matches normalized lines while keeping untouched lines byte-exact.
   var needleClean = needle
   let hadTrailingLf = needleClean.endsWith("\n")
   if hadTrailingLf and needleClean.len > 1:
@@ -1249,7 +1253,7 @@ proc execEditTool(args: JsonNode, ctx: ToolContext): ToolOutput =
 # 4. `bash` & `powershell` tools (cross-platform POSIX + native Windows Git Bash & PowerShell)
 
 proc resolveBashShell*(configuredShell: string): tuple[exe: string, baseArgs: seq[string]] =
-  ## Resolve Bash executable following Pi's Windows & POSIX rules.
+  ## Resolve Bash executable.
   if configuredShell.strip().len > 0:
     return (configuredShell.strip(), @["-c"])
   when defined(windows):
@@ -1272,8 +1276,8 @@ proc resolveBashShell*(configuredShell: string): tuple[exe: string, baseArgs: se
       return (bashExe, @["-c"])
     return ("/bin/sh", @["-c"])
 
-proc resolvePowerShellExe*(): tuple[exe: string, baseArgs: seq[string]] =
-  ## Resolve PowerShell executable in Pi's documented order (pwsh -> powershell).
+proc resolvePowerShellExe(): tuple[exe: string, baseArgs: seq[string]] =
+  ## Resolve PowerShell executable (pwsh -> powershell).
   let baseFlags = @["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"]
   let pwshOnPath = findExe("pwsh")
   if pwshOnPath.len > 0:
@@ -1850,14 +1854,14 @@ proc scoreToolMatch(queryTerms: seq[string], tool: AgentTool): float =
     if term in descLow:
       result += 2.5
 
-proc activateDeferredTool*(reg: ToolRegistry, name: string) =
+proc activateDeferredTool(reg: ToolRegistry, name: string) =
   ## Activate a discovered/lazy tool and append it to the tail of `toolOrder`
   ## so existing active tool schema indices never shift.
   reg.activeNames.incl(name)
   if name notin reg.toolOrder:
     reg.toolOrder.add(name)
 
-proc makeToolSearchTool*(reg: ToolRegistry): AgentTool =
+proc makeToolSearchTool(reg: ToolRegistry): AgentTool =
   AgentTool(
     name: "tool_search",
     description: "Search indirect/deferred tools (such as MCP server tools) by keyword and activate matches so you can call them directly in your next turn.",
@@ -1943,7 +1947,7 @@ proc execWebFetchWithTransport*(args: JsonNode, ctx: ToolContext,
 proc execWebFetchTool*(args: JsonNode, ctx: ToolContext): ToolOutput =
   execWebFetchWithTransport(args, ctx)
 
-proc execWebSearchTool*(args: JsonNode, ctx: ToolContext): ToolOutput =
+proc execWebSearchTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   if ctx.isNil: return searchWeb(args, nil, nil, "")
   searchWeb(args, ctx.security, ctx.abort, ctx.settings.httpProxy)
 
@@ -2402,7 +2406,7 @@ proc execSearchSessionsTool(args: JsonNode, ctx: ToolContext): ToolOutput =
       "\n   cwd: " & h.summary.cwd & "\n   " & h.snippet)
   okTextOutput(lines.join("\n\n"))
 
-proc registerBuiltInTools*(reg: ToolRegistry, includePowerShell = defined(windows)) =
+proc registerBuiltInTools(reg: ToolRegistry, includePowerShell = defined(windows)) =
   ## Register all built-in coding agent tools into reg.
   reg.tools["read"] = AgentTool(
     name: "read",

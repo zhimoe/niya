@@ -277,7 +277,7 @@ proc newProxiedHttpClient(url, configuredProxy: string, timeoutMs: int): HttpCli
     proxy = proxy
   )
 
-proc resolveRedirectTarget*(baseUrl, location: string): string =
+proc resolveRedirectTarget(baseUrl, location: string): string =
   let loc = location.strip()
   if loc.len == 0:
     return ""
@@ -300,7 +300,7 @@ proc validatePublicHttpUrl*(rawUrl: string): string =
     return "refusing to fetch private/loopback host: " & parsed.hostname
   ""
 
-proc httpGetWithSafeRedirects*(
+proc httpGetWithSafeRedirects(
   initialUrl: string,
   reqHeaders: HttpHeaders,
   timeoutMs: int,

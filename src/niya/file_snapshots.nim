@@ -124,7 +124,7 @@ proc openFileSnapshotStore*(sm: SessionManager): Option[FileSnapshotStore] =
     writable: sm.persist
   ))
 
-proc putBlob*(store: FileSnapshotStore, data: string): string =
+proc putBlob(store: FileSnapshotStore, data: string): string =
   ## Store bytes by SHA-256 and return the hex hash.
   result = sha256Hex(data)
   let path = storagePath(store.blobsDir / result)
@@ -216,7 +216,7 @@ proc prepare*(store: FileSnapshotStore, toolCallId, tool, cwd: string,
       continue
     result.changes.add(change)
 
-proc changeToJson*(entryId: string, toolCallId, tool: string,
+proc changeToJson(entryId: string, toolCallId, tool: string,
                    change: PreparedFileChange, timestamp: string): JsonNode =
   result = %*{
     "version": FileSnapshotFormatVersion,

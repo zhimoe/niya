@@ -1065,7 +1065,7 @@ proc resumeDock*(vp: DockViewport) =
   vp.flushPaint(immediate = true)
   vp.programStatus.resend()
 
-proc applyScrollKey*(vp: DockViewport, ev: KeyEvent): bool =
+proc applyScrollKey(vp: DockViewport, ev: KeyEvent): bool =
   ## Handle transcript scrolling keys; returns true when the key was consumed.
   if vp.isNil or not vp.fullScreen or vp.suspended:
     return false
@@ -1524,7 +1524,7 @@ proc formatColoredDiffLines*(diff: string, width = 0): seq[string] =
     else:
       result.add("  " & styled)
 
-proc renderColoredDiff*(diff: string) =
+proc renderColoredDiff(diff: string) =
   for l in formatColoredDiffLines(diff):
     stdout.writeLine(l)
 

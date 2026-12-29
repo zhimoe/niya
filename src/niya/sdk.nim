@@ -37,14 +37,17 @@ type
     nieError
 
   NiyaEvent* = object
-    kind*: NiyaEventKind
     text*: string
-    toolName*: string
-    toolArgs*: JsonNode
-    usage*: Usage
     isError*: bool
-    stopReason*: StopReason
-    turns*: int
+    case kind*: NiyaEventKind
+    of nieToolStart, nieToolUpdate, nieToolEnd:
+      toolName*: string
+      toolArgs*: JsonNode
+    of nieUsage, nieRunEnd:
+      usage*: Usage
+      stopReason*: StopReason
+      turns*: int
+    else: discard
 
   NiyaEventCallback* = proc(ev: NiyaEvent) {.closure.}
 
