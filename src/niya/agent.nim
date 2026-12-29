@@ -2055,6 +2055,8 @@ proc runPrompt*(
         slot: ptr ParallelToolResult
 
     proc runParallelReadTool(job: ParallelToolJob) {.thread, gcsafe.} =
+      defer:
+        {.cast(gcsafe).}: cleanupThreadAsyncDispatcher()
       let started = getMonoTime()
       let workerAbort = newAbortFlag()
       workerAbort.aborted = job.parentAbort.aborted
@@ -2095,7 +2097,11 @@ proc runPrompt*(
     proc isParallelReadOnly(name: string): bool =
       if not rt.toolRegistry.tools.hasKey(name):
         return false
-      name in ParallelReadOnlyTools or rt.toolRegistry.tools[name].readOnly
+      # A permission dialog and an MCP transport each have one outstanding
+      # request slot. Keep those calls on the owning turn thread.
+      if not rt.security.isNil and not rt.security.prompt.isNil:
+        return false
+      name in ParallelReadOnlyTools
 
     # Multi-URL fetch already owns a worker pool. Keep it out of the outer
     # read batch to bound worker count and avoid nested HTTP thread lifetimes.

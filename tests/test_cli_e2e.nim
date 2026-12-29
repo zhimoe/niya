@@ -232,6 +232,16 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       # 1. Test `niya auth login` & `niya auth check`
       let (_, loginCode) = execCmdEx(quoteShell(niyaBin) & " auth login mocklocal --api-key test-key-99 --agent-dir " & quoteShell(agentDir))
       check loginCode == 0
+      let login = quoteShellCommand([niyaBin, "auth", "login", "piped", "--api-key-stdin", "--agent-dir", agentDir])
+      let (pipedOut, pipedCode) = execCmdEx(login, input = "!secret-$KEY\n")
+      check pipedCode == 0
+      check "secret" notin pipedOut
+      check parseJson(readFile(agentDir / "auth.json"))["piped"]["key"].getStr == "$!secret-$$KEY"
+      check execCmdEx(login, input = "\n").exitCode != 0
+      check execCmdEx(login & " --api-key conflict", input = "ignored\n").exitCode != 0
+      let (statusOut, statusCode) = execCmdEx(quoteShellCommand([niyaBin, "auth", "status", "piped", "--json", "--agent-dir", agentDir]))
+      check statusCode == 0
+      check "secret" notin statusOut
       let (chkOut, chkCode) = execCmdEx(quoteShell(niyaBin) & " auth check --provider mocklocal --json --agent-dir " & quoteShell(agentDir))
       check chkCode == 0
       check parseJson(chkOut.strip())["status"].getStr() == "ready"
@@ -248,6 +258,20 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
 
       proc execInWorkspace(command: string): tuple[output: string, exitCode: int] =
         execCmdEx(command, workingDir = ws)
+
+      let fresh = ws / "fresh-agent"
+      let setup = quoteShellCommand([niyaBin, "login", "new-provider", "--model", "local-coder",
+        "--thinking", "high", "--agent-dir", fresh, "--api-key-stdin", "--base-url"])
+      check execCmdEx(setup & " http://example.com/v1", input = "secret\n").exitCode != 0
+      check not fileExists(fresh / "auth.json")
+      let endpoint = " http://127.0.0.1:" & port & "/v1"
+      check execCmdEx(setup & endpoint, input = "test-key-99\n").exitCode == 0
+      check parseJson(readFile(fresh / "settings.json"))["defaultThinkingLevel"].getStr == "high"
+      check execCmdEx(setup & endpoint, input = "replacement\n").exitCode != 0
+      let (freshOut, freshCode) = execInWorkspace(quoteShellCommand([niyaBin, "-p", "--no-session",
+        "--agent-dir", fresh, "Read note.txt and report its content"]))
+      check freshCode == 0
+      check "NIM_SECRET_NUMBER=777" in freshOut
 
       # 3. Test `niya --print` over real AsyncHttpClient SSE + `read` tool execution in workspace
       let (pOut, pCode) = execInWorkspace(
@@ -359,7 +383,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       check verifiedCode == 0
       check "History was loaded" in verifiedOut
 
-      let owner = startProcess(niyaBin, workingDir = ws, args = @["--mode", "rpc", "--session-id", "parallel-session",
+      let owner = startProcess(niyaBin, workingDir = ws, args = @["rpc", "--session-id", "parallel-session",
         "--no-mcp", "--model", "mocklocal/local-coder", "--agent-dir", agentDir, "--session-dir", sessions],
         options = {poStdErrToStdOut})
       defer:

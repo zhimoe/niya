@@ -78,6 +78,18 @@ class Provider(http.server.BaseHTTPRequestHandler):
                 self.stream(json.dumps(payload))
                 return
             STATE.main_calls += 1
+            if STATE.mode in ("cut", "partial", "recover"):
+                if STATE.mode == "recover" and STATE.main_calls == 2:
+                    self.stream("stream recovered")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                delta = {"content": "partial output"} if STATE.mode == "partial" else {"role": "assistant"}
+                self.wfile.write(("data: " + json.dumps({"choices": [{"delta": delta}]}) + "\n\n").encode())
+                self.wfile.flush()
+                return
             if STATE.mode in ("hook", "after", "secret"):
                 if not tool_results:
                     self.tool_call()
@@ -127,8 +139,34 @@ def main():
             assert result.returncode == 0, (result.stdout, result.stderr, STATE.errors)
             return result.stdout
 
+        (agent / "settings.json").write_text(json.dumps({"retry": {"enabled": True,
+            "maxRetries": 4, "baseDelayMs": 100}}), encoding="utf-8")
+        for mode, count in [("recover", 2), ("cut", 2), ("partial", 1)]:
+            STATE.reset(mode)
+            result = subprocess.run(common + ["test interrupted stream"], cwd=workspace, env=env,
+                                    capture_output=True, text=True, timeout=15)
+            assert STATE.main_calls == count, (mode, STATE.main_calls, result)
+            if mode == "recover":
+                assert result.returncode == 0 and "stream recovered" in result.stdout, result
+            else:
+                assert result.returncode != 0 and "Unexpected EOF" in result.stderr + result.stdout, result
         STATE.reset("goal")
         write_settings(agent)
+        commands = [
+            {"id": "set", "type": "set_goal", "goal": "verify",
+             "verifyCommand": "echo done", "maxCycles": 2, "maxCostUsd": 0.25},
+            {"id": "invalid", "type": "set_goal", "goal": "bad", "maxCycles": 31},
+            {"id": "get", "type": "get_goal"},
+        ]
+        rpc = subprocess.run([binary, "--mode", "rpc", *common[2:]], cwd=workspace,
+                             env=env, input="".join(json.dumps(c) + "\n" for c in commands),
+                             capture_output=True, text=True, timeout=15, check=True)
+        replies = {r["id"]: r for r in map(json.loads, rpc.stdout.splitlines())
+                   if r.get("type") == "response"}
+        assert replies["set"]["success"] and not replies["invalid"]["success"], replies
+        saved = replies["get"]["data"]
+        assert saved["maxCycles"] == 2 and saved["maxCostUsd"] == 0.25, saved
+        assert saved["verifyCommand"] == "echo done", saved
         out = run(["--goal", "make the tests pass"])
         assert "fixed after check" in out, out
         assert STATE.main_calls == 2, STATE.main_calls

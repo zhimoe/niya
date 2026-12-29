@@ -1,4 +1,4 @@
-# Pi-compatible configuration, auth.json, models.json, settings.json, and context file loader.
+# Niya configuration, auth.json, models.json, settings.json, and context file loader.
 
 import std/[json, options, os, osproc, strutils, tables, sets, tempfiles]
 when not defined(windows):
@@ -6,7 +6,7 @@ when not defined(windows):
 import ./types
 
 const
-  ProjectConfigDirName* = ".pi"
+  ProjectConfigDirName* = ".niya"
   DefaultBuiltInTools* = @[
     "read", "bash", "edit", "write", "apply_patch", "delete_file", "move_file",
     "grep", "find", "ls", "git_status", "git_diff", "git_log",
@@ -221,16 +221,13 @@ proc resolvePathFrom*(p: string, baseDir: string): string =
     normalizedPath(baseDir / expanded)
 
 proc getAgentDir*(overrideDir = ""): string =
-  ## Locate agent configuration directory (~/.pi/agent by default, matching Pi).
+  ## Locate agent configuration directory (~/.niya/agent by default).
   if overrideDir.strip().len > 0:
     return resolvePathFrom(overrideDir, getCurrentDir())
   let niyaEnv = getEnv("NIYA_AGENT_DIR").strip()
   if niyaEnv.len > 0:
     return resolvePathFrom(niyaEnv, getCurrentDir())
-  let piEnv = getEnv("PI_CODING_AGENT_DIR").strip()
-  if piEnv.len > 0:
-    return resolvePathFrom(piEnv, getCurrentDir())
-  normalizedPath(getHomeDir() / ".pi" / "agent")
+  normalizedPath(getHomeDir() / ".niya" / "agent")
 
 # Config value resolution: literal, $ENV / ${ENV}, $$ / $!, and !command
 
@@ -648,7 +645,8 @@ proc mergeSettingsNode*(s: var NiyaSettings, node: JsonNode, baseDir: string, is
 
   mergeResolvedPathList(node, "skills", baseDir, s.skills)
   mergeResolvedPathList(node, "prompts", baseDir, s.prompts)
-  mergeResolvedPathList(node, "additionalDirs", baseDir, s.additionalDirs)
+  if isUserScope:
+    mergeResolvedPathList(node, "additionalDirs", baseDir, s.additionalDirs)
   assignBool(node, "enableSkillCommands", s.enableSkillCommands)
 
   if isUserScope and node.hasKey("securityMode") and node["securityMode"].kind == JString:
@@ -659,7 +657,7 @@ proc mergeSettingsNode*(s: var NiyaSettings, node: JsonNode, baseDir: string, is
 # auth.json loading and saving
 
 proc loadAuthFile*(path: string, diagnostics: var seq[string]): Table[string, StoredCredential] =
-  ## Load credentials from ~/.pi/agent/auth.json (both api_key and oauth bearer tokens).
+  ## Load credentials from ~/.niya/agent/auth.json (both api_key and oauth bearer tokens).
   result = initTable[string, StoredCredential]()
   let parsed = readJsonFileSafe(path, diagnostics)
   if parsed.isNone or parsed.get.kind != JObject:
@@ -722,16 +720,16 @@ proc writeFileAtomic*(path, content: string, mode0600 = false) =
     if not moved and fileExists(tmpPath):
       try: removeFile(tmpPath) except CatchableError: discard
 
-proc loadJsonObjectStrict(path: string, allowInvalidFallback = false): Option[JsonNode] =
+proc loadJsonObjectStrict(path: string): Option[JsonNode] =
   if not fileExists(path):
     return some(newJObject())
   try:
     let existing = parseJson(stripUtf8Bom(readFile(path)))
     if existing.kind == JObject:
       return some(existing)
-    return if allowInvalidFallback: some(newJObject()) else: none(JsonNode)
+    return none(JsonNode)
   except CatchableError:
-    return if allowInvalidFallback: some(newJObject()) else: none(JsonNode)
+    return none(JsonNode)
 
 proc saveOAuthCredential*(agentDir, providerId, access, refresh: string, expiresMs: int64) =
   ## Update a provider's oauth entry in auth.json in place (other fields are kept) with owner-only permissions.
@@ -750,7 +748,10 @@ proc saveOAuthCredential*(agentDir, providerId, access, refresh: string, expires
 proc saveApiKeyCredential*(agentDir, providerId, apiKey: string) =
   ## Save or update a provider's api_key entry in auth.json with owner-only permissions (0600 on POSIX).
   let authPath = agentDir / "auth.json"
-  let root = loadJsonObjectStrict(authPath, allowInvalidFallback = true).get
+  let parsed = loadJsonObjectStrict(authPath)
+  if parsed.isNone:
+    raise newException(IOError, "Cannot update unreadable or invalid auth.json")
+  let root = parsed.get
   root[providerId] = %*{"type": "api_key", "key": apiKey}
   writeFileAtomic(authPath, root.pretty() & "\n", mode0600 = true)
 
@@ -759,22 +760,35 @@ proc removeStoredCredential*(agentDir, providerId: string): bool =
   let authPath = agentDir / "auth.json"
   if not fileExists(authPath): return false
   let parsed = loadJsonObjectStrict(authPath)
-  if parsed.isNone or not parsed.get.hasKey(providerId): return false
+  if parsed.isNone:
+    raise newException(IOError, "Cannot update unreadable or invalid auth.json")
+  if not parsed.get.hasKey(providerId): return false
   parsed.get.delete(providerId)
-  try:
-    writeFileAtomic(authPath, parsed.get.pretty() & "\n", mode0600 = true)
-    true
-  except CatchableError:
-    false
+  writeFileAtomic(authPath, parsed.get.pretty() & "\n", mode0600 = true)
+  true
 
-proc saveDefaultModelInSettings*(agentDir, providerId, modelId: string): bool =
-  ## Persist `defaultProvider` and `defaultModel` into ~/.pi/agent/settings.json while preserving existing keys.
+proc addCustomEndpoint*(agentDir, providerId, modelId, baseUrl: string) =
+  let path = agentDir / "models.json"
+  let parsed = loadJsonObjectStrict(path)
+  if parsed.isNone:
+    raise newException(IOError, "Cannot update invalid models.json")
+  let root = parsed.get
+  if not root.hasKey("providers"): root["providers"] = newJObject()
+  if root["providers"].kind != JObject or root["providers"].hasKey(providerId):
+    raise newException(IOError, "Cannot add provider to models.json")
+  root["providers"][providerId] = %*{"api": "openai-completions", "baseUrl": baseUrl,
+    "models": [{"id": modelId}]}
+  writeFileAtomic(path, root.pretty() & "\n", mode0600 = true)
+
+proc saveDefaultModelInSettings*(agentDir, providerId, modelId: string, thinking = ""): bool =
+  ## Persist `defaultProvider` and `defaultModel` into ~/.niya/agent/settings.json while preserving existing keys.
   let settingsPath = agentDir / "settings.json"
   let parsed = loadJsonObjectStrict(settingsPath)
   if parsed.isNone: return false
   let root = parsed.get
   root["defaultProvider"] = %providerId
   root["defaultModel"] = %modelId
+  if thinking.len > 0: root["defaultThinkingLevel"] = %thinking
   try:
     writeFileAtomic(settingsPath, root.pretty() & "\n")
     true
@@ -782,7 +796,7 @@ proc saveDefaultModelInSettings*(agentDir, providerId, modelId: string): bool =
     false
 
 proc saveBrowserSettings*(agentDir: string, cfg: BrowserSettings): bool =
-  ## Persist the user-scoped `browser` object into ~/.pi/agent/settings.json while preserving other keys.
+  ## Persist the user-scoped `browser` object into ~/.niya/agent/settings.json while preserving other keys.
   let settingsPath = agentDir / "settings.json"
   let parsed = loadJsonObjectStrict(settingsPath)
   if parsed.isNone: return false
@@ -933,7 +947,7 @@ proc parseModelEntry*(providerId, providerApi, providerBaseUrl: string, provider
   ))
 
 proc loadModelsJson*(path: string, diagnostics: var seq[string]): Table[string, ProviderConfig] =
-  ## Load custom and overridden providers from ~/.pi/agent/models.json.
+  ## Load custom and overridden providers from ~/.niya/agent/models.json.
   result = initTable[string, ProviderConfig]()
   let parsed = readJsonFileSafe(path, diagnostics)
   if parsed.isNone or parsed.get.kind != JObject:
@@ -1044,28 +1058,6 @@ proc readPromptOverrideFile(projectDir, agentDir, fileName: string, projectTrust
       discard
   ""
 
-proc peekProjectSessionDir*(cwd: string): string =
-  ## Pi reads only sessionDir from .pi/settings.json before project trust is resolved,
-  ## restricted to paths strictly within `cwd` (and outside `.git`) to prevent pre-trust redirection.
-  let settingsPath = cwd / ProjectConfigDirName / "settings.json"
-  if not fileExists(settingsPath):
-    return ""
-  try:
-    let node = parseJson(stripUtf8Bom(readFile(settingsPath)))
-    if node.kind == JObject and node.hasKey("sessionDir") and node["sessionDir"].kind == JString:
-      let raw = node["sessionDir"].getStr().strip()
-      if raw.len > 0:
-        let resolved = normalizedPath(resolvePathFrom(raw, cwd))
-        let base = normalizedPath(if cwd.isAbsolute: cwd else: getCurrentDir() / cwd)
-        let prefix = base & (if base.endsWith($DirSep): "" else: $DirSep)
-        let lowerPosix = resolved.replace('\\', '/').toLowerAscii()
-        if (resolved == base or resolved.startsWith(prefix)) and
-            "/.git/" notin lowerPosix and not lowerPosix.endsWith("/.git"):
-          return resolved
-  except CatchableError:
-    discard
-  ""
-
 proc loadConfigBundle*(
   cwd: string,
   agentDirOverride = "",
@@ -1075,7 +1067,7 @@ proc loadConfigBundle*(
   ## Load user and (if trusted) project configuration into a unified ConfigBundle.
   let resolvedCwd = normalizedPath(if cwd.len > 0: cwd else: getCurrentDir())
   let agentDir = getAgentDir(agentDirOverride)
-  let projPiDir = resolvedCwd / ProjectConfigDirName
+  let projectDir = resolvedCwd / ProjectConfigDirName
 
   var diagnostics: seq[string] = @[]
   var settings = defaultSettings()
@@ -1084,15 +1076,10 @@ proc loadConfigBundle*(
   if userSettingsOpt.isSome:
     mergeSettingsNode(settings, userSettingsOpt.get, agentDir, isUserScope = true)
 
-  # Pre-trust sessionDir lookup matches Pi's documented session discovery behavior.
-  let preSessionDir = peekProjectSessionDir(resolvedCwd)
-  if preSessionDir.len > 0:
-    settings.sessionDir = preSessionDir
-
   if projectTrusted:
-    let projSettingsOpt = readJsonFileSafe(projPiDir / "settings.json", diagnostics)
+    let projSettingsOpt = readJsonFileSafe(projectDir / "settings.json", diagnostics)
     if projSettingsOpt.isSome:
-      mergeSettingsNode(settings, projSettingsOpt.get, projPiDir, isUserScope = false)
+      mergeSettingsNode(settings, projSettingsOpt.get, projectDir, isUserScope = false)
 
   let auth = loadAuthFile(agentDir / "auth.json", diagnostics)
   let customProviders = loadModelsJson(agentDir / "models.json", diagnostics)
@@ -1127,8 +1114,8 @@ proc loadConfigBundle*(
       discoverContextFiles(resolvedCwd, agentDir, projectTrusted = projectTrusted)
     else:
       @[]
-  let customSystem = readPromptOverrideFile(projPiDir, agentDir, "SYSTEM.md", projectTrusted)
-  let appendSystem = readPromptOverrideFile(projPiDir, agentDir, "APPEND_SYSTEM.md", projectTrusted)
+  let customSystem = readPromptOverrideFile(projectDir, agentDir, "SYSTEM.md", projectTrusted)
+  let appendSystem = readPromptOverrideFile(projectDir, agentDir, "APPEND_SYSTEM.md", projectTrusted)
 
   ConfigBundle(
     cwd: resolvedCwd,

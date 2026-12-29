@@ -3,7 +3,7 @@
 # Build:
 #   nim c -r examples/embed_niya.nim
 #
-# Configure a provider/model first (normally ~/.pi/agent or --agent-dir) or
+# Configure a provider/model first (normally ~/.niya/agent or --agent-dir) or
 # set an API key environment variable. This example uses the current directory
 # and keeps the session in memory.
 

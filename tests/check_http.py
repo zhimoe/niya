@@ -316,6 +316,12 @@ def main():
                                       body={"cwd": str(workspace)})
             assert status == 201, (status, created)
             session_id = created["sessionId"]
+            assert created["instanceId"]
+            stale, _ = request(port, "POST", f"/v1/sessions/{session_id}/cancel", token="test-token",
+                               headers={"X-Niya-Instance": "stale"})
+            assert stale == 412
+            api(f"sessions/{session_id}/updates?after=-1", expected=400)
+            assert api(f"sessions/{session_id}/updates?after=999999")["resync"]
 
             # Multiple open sessions must not duplicate /v1/models entries.
             status, created_two = request(port, "POST", "/v1/sessions", token="test-token",
@@ -457,7 +463,11 @@ def main():
             assert (root / "denied-http.txt").read_text() == "keep\n"
 
             status, goal = request(port, "POST", f"/v1/sessions/{session_id}/goal",
-                                   token="test-token", body={"goal": "all checks pass"})
+                                   token="test-token", body={"goal": "all checks pass", "maxCycles": 3, "maxCostUsd": 0.5,
+                                                                "verifyCommand": "echo done"})
+            assert goal["goal"]["maxCostUsd"] == 0.5 and goal["goal"]["maxCycles"] == 3
+            api(base + "goal", {"goal": "bad", "maxCycles": 0}, 400)
+            api(base + "goal", {"goal": "bad", "maxCostUsd": "nan"}, 400)
             assert status == 200 and goal["goal"]["status"] == "armed", goal
             status, goal = request(port, "GET", f"/v1/sessions/{session_id}/goal",
                                    token="test-token")
@@ -560,9 +570,26 @@ def main():
                 for ev in stale_replay
             ), stale_replay[:5]
             assert stale_replay[1]["type"] == "snapshot", stale_replay[:2]
+            assert api(base + "updates?after=0")["resync"]
+            current = api(base + "snapshot")
+            assert current["lastRun"]["turnId"] == current["turnId"]
+            page = api(base + "updates?after=" + str(current["eventId"] - 150))
+            assert 0 < len(page["events"]) <= 128
+            assert page["cursor"] == current["eventId"] - 150 + len(page["events"])
 
             stop.set()
             reader.join(timeout=5)
+
+            # A shared agent directory must not leak other workspaces through search.
+            outside = root / "private"
+            outside.mkdir()
+            bucket = "--" + re.sub(r"[/\\:]", "-", str(outside).strip("/\\")) + "--"
+            foreign = agent / "sessions" / bucket / "foreign.jsonl"
+            foreign.parent.mkdir(parents=True, exist_ok=True)
+            foreign.write_text(json.dumps({"type": "session", "version": 3, "id": "foreign",
+                                           "cwd": str(outside), "timestamp": "2026-01-01T00:00:00Z"}) + "\n")
+            status, results = request(port, "GET", "/v1/sessions/search?all=true&q=foreign", token="test-token")
+            assert status == 200 and not results["sessions"], results
 
             # Multi-frontend parity: mode, plan, tasks, btw, cross-workspace search, image-only prompt.
             status, mode_resp = request(port, "POST", f"/v1/sessions/{session_id}/mode",

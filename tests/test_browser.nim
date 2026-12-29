@@ -19,7 +19,7 @@ suite "Browser control configuration and environment":
     let agentDir = root / "agent"
     let workspace = root / "repo"
     createDir(agentDir)
-    createDir(workspace / ".pi")
+    createDir(workspace / ".niya")
     writeFile(agentDir / "settings.json", """{
       "browser": {
         "mode": "profile",
@@ -29,7 +29,7 @@ suite "Browser control configuration and environment":
         "executablePath": "bin/chrome"
       }
     }""")
-    writeFile(workspace / ".pi" / "settings.json", """{
+    writeFile(workspace / ".niya" / "settings.json", """{
       "browser": {
         "mode": "isolated",
         "headed": false,

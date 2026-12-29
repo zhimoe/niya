@@ -101,6 +101,12 @@ jobs:
       - name: Build and run the test suite
         run: nimble test
 
+      - name: Independent agent and session directories
+        run: python3 tests/check_independent_home.py ${{ runner.os == 'Windows' && 'niya.exe' || 'niya' }}
+
+      - name: Remote CLI and terminal integration
+        run: python3 tests/check_connect.py ${{ runner.os == 'Windows' && 'niya.exe' || 'niya' }}
+
       - name: Compile embedding SDK example
         run: nim check --hints:off examples/embed_niya.nim
 

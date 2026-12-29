@@ -8,7 +8,13 @@ const
   MaxCollapsibleBlocks* = 64
 
 type
+  NestedActivity = object
+    # Rows relative to the expanded turn header, independent of scrollback pruning.
+    start, length: int
+    collapsed, details: seq[string]
+    expanded: bool
   CollapsibleBlock* = object
+    children: seq[NestedActivity]
     id*: string
     startLine*: int
     currentLen*: int
@@ -174,7 +180,7 @@ proc updateLastCollapsibleBlock*(t: Transcript, id: string, collapsedLines, expa
   t.pruneOldLines()
   true
 
-proc toggleCollapsibleBlock*(t: Transcript, idx = -1, setExpanded = none(bool)): bool =
+proc replaceBlock(t: Transcript, idx: int, setExpanded: Option[bool], refresh = false): bool =
   ## Toggle or set expansion state of a stored collapsible block (-1 = latest).
   if t.collapsibleBlocks.len == 0:
     return false
@@ -183,7 +189,7 @@ proc toggleCollapsibleBlock*(t: Transcript, idx = -1, setExpanded = none(bool)):
     return false
   let blk = t.collapsibleBlocks[targetIdx]
   let wantExpanded = if setExpanded.isSome: setExpanded.get else: not blk.expanded
-  if wantExpanded == blk.expanded:
+  if not refresh and wantExpanded == blk.expanded:
     return false
   if blk.startLine < 0 or blk.startLine + blk.currentLen > t.lines.len:
     return false
@@ -221,6 +227,24 @@ proc toggleCollapsibleBlock*(t: Transcript, idx = -1, setExpanded = none(bool)):
   t.pruneOldLines()
   true
 
+proc toggleCollapsibleBlock*(t: Transcript, idx = -1, setExpanded = none(bool)): bool =
+  t.replaceBlock(idx, setExpanded)
+
+proc toggleNested(t: Transcript, index, childIndex: int): bool =
+  let child = t.collapsibleBlocks[index].children[childIndex]
+  let rows = if child.expanded: child.collapsed else: child.details
+  let old = t.collapsibleBlocks[index].expandedLines
+  let past = child.start + child.length
+  var updated = old[0 ..< child.start]
+  for row in rows: updated.add("  │ " & row)
+  updated.add(old[past ..< old.len])
+  t.collapsibleBlocks[index].expandedLines = move(updated)
+  t.collapsibleBlocks[index].children[childIndex].expanded = not child.expanded
+  t.collapsibleBlocks[index].children[childIndex].length = rows.len
+  for j in childIndex + 1 ..< t.collapsibleBlocks[index].children.len:
+    t.collapsibleBlocks[index].children[j].start += rows.len - child.length
+  t.replaceBlock(index, some(true), refresh = true)
+
 proc toggleCollapsibleAtLine*(t: Transcript, absLine: int): bool =
   ## Toggle the collapsible block covering `absLine` (for mouse click-to-expand).
   if t.isNil or absLine < 0 or absLine >= t.lines.len:
@@ -228,6 +252,11 @@ proc toggleCollapsibleAtLine*(t: Transcript, absLine: int): bool =
   for i in countdown(t.collapsibleBlocks.high, 0):
     let blk = t.collapsibleBlocks[i]
     if absLine >= blk.startLine and absLine < blk.startLine + blk.currentLen:
+      if blk.expanded:
+        let offset = absLine - blk.startLine
+        for j, child in blk.children:
+          if offset >= child.start and offset < child.start + child.length:
+            return t.toggleNested(i, j)
       return t.toggleCollapsibleBlock(i)
   false
 
@@ -237,6 +266,14 @@ proc rollupLinesRange*(t: Transcript, id: string, startLine, endLine: int,
   ## Roll up a heavy completed turn's process rows (`[startLine ..< endLine)`) into one collapsible turn block.
   if t.isNil or startLine < 0 or endLine > t.lines.len or endLine - startLine < minLines:
     return false
+  var children: seq[NestedActivity]
+  for blk in t.collapsibleBlocks:
+    if blk.startLine >= endLine or blk.startLine + blk.currentLen <= startLine: continue
+    # Never swallow a manual expansion, a partially overlapping group, or another turn.
+    if blk.expanded or blk.children.len > 0 or blk.startLine < startLine or
+        blk.startLine + blk.currentLen > endLine: return false
+    children.add(NestedActivity(start: 1 + blk.startLine - startLine, length: blk.currentLen,
+      collapsed: blk.collapsedLines, details: blk.expandedLines))
   var innerExpanded: seq[string] = @[expandedHeader]
   for i in startLine ..< endLine:
     innerExpanded.add("  │ " & t.lines[i])
@@ -262,11 +299,11 @@ proc rollupLinesRange*(t: Transcript, id: string, startLine, endLine: int,
     elif t.segStart[sIdx] > startLine:
       t.segStart[sIdx] = startLine
 
-  # Drop inner collapsible blocks absorbed by the turn roll-up and adjust later blocks.
+  # Replace the inner blocks with one parent and shift later blocks.
   var keptBlocks: seq[CollapsibleBlock] = @[]
   var inserted = false
   let turnBlock = CollapsibleBlock(
-    id: id,
+    children: children, id: id,
     startLine: startLine,
     currentLen: 1,
     segIdx: seg,

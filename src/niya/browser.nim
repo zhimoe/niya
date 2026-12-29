@@ -418,18 +418,9 @@ proc validateBrowserStartURL*(raw: string): tuple[ok: bool, url, error: string] 
 proc launchDetached(exe: string, args: seq[string]): tuple[ok: bool, error: string] =
   try:
     when defined(windows):
-      var cmdArgs = @["/d", "/c", "start", "", "/b", quoteShell(exe)]
-      for arg in args:
-        cmdArgs.add(quoteShell(arg))
-      let p = startProcess("cmd.exe", args = cmdArgs, options = {poUsePath, poDaemon})
-      defer:
-        try: p.close() except CatchableError: discard
-      let code = p.waitForExit(timeout = 5000)
-      if code == -1 and p.peekExitCode() == -1:
-        try: p.terminate() except CatchableError: discard
-        return (false, "Timed out starting browser")
-      if code != 0:
-        return (false, "Failed to launch browser (exit " & $code & ")")
+      # Pass URLs as individual CreateProcess arguments, without cmd expansion.
+      let p = startProcess(exe, args = args, options = {poUsePath, poDaemon})
+      p.close()
       (true, "")
     else:
       let p = startProcess("/bin/sh",

@@ -768,11 +768,13 @@ proc openAICompletionsAdapter*(
   var thinkingFieldUsed = "reasoning_content"
   var partialCalls = initOrderedTable[int, PartialToolCall]()
   var finishReason = ""
+  var sawDone = false
   var usage = Usage()
   var sseAcc = SseEventAccumulator()
 
   proc handlePayload(dataStr: string) =
-    if dataStr == "[DONE]" or dataStr.len == 0:
+    if dataStr == "[DONE]": sawDone = true
+    if sawDone or dataStr.len == 0:
       return
     let chunk = try: parseJson(dataStr) except CatchableError: return
     if chunk.kind != JObject:
@@ -917,6 +919,13 @@ proc openAICompletionsAdapter*(
 
   # Flush any trailing multi-line SSE event or fall back when a proxy returns plain JSON
   sseAcc.finishSse(handlePayload, handlePayload)
+  if sseAcc.sawSseData and finishReason.len == 0 and not sawDone:
+    # Never authorize a partial tool call from an unterminated stream.
+    let reason = "Unexpected EOF before OpenAI stream completion"
+    if not onEvent.isNil: onEvent(StreamEvent(kind: sekError, errorMsg: reason))
+    return AgentMessage(role: mrAssistant, timestampMs: nowUnixMs(), api: req.model.api,
+      provider: req.model.provider, model: req.model.id, thinkingLevel: req.thinkingLevel,
+      usage: usage, stopReason: srError, errorMessage: reason)
 
   var blocks: seq[ContentBlock] = @[]
   if thinkingAccum.len > 0:
@@ -1570,6 +1579,7 @@ proc anthropicMessagesAdapter*(
 
   var streamBlocks = initOrderedTable[int, AnthStreamBlock]()
   var stopReasonRaw = ""
+  var sawMessageStop = false
   var usage = Usage()
   var streamErr = ""
   var sseAcc = SseEventAccumulator()
@@ -1581,6 +1591,7 @@ proc anthropicMessagesAdapter*(
     if ev.kind != JObject:
       return
     case ev{"type"}.getStr("")
+    of "message_stop": sawMessageStop = true
     of "message_start":
       let m = ev{"message"}
       if not m.isNil and m.kind == JObject and m.hasKey("usage"):
@@ -1704,6 +1715,8 @@ proc anthropicMessagesAdapter*(
 
   if streamErr.len == 0 and httpResp.statusCode >= 200 and httpResp.statusCode < 300:
     sseAcc.finishSse(handleAnthropicPayload, handleAnthropicPlainJson)
+    if sseAcc.sawSseData and streamErr.len == 0 and stopReasonRaw.len == 0 and not sawMessageStop:
+      streamErr = "Unexpected EOF before Anthropic stream completion"
 
   usage.totalTokens = usage.inputTokens + usage.outputTokens + usage.cacheReadTokens + usage.cacheWriteTokens
 
@@ -2283,7 +2296,7 @@ proc builtInProviders*(): OrderedTable[string, ProviderConfig] =
   )
 
   # Endpoint & protocol definitions for Anthropic, Google Gemini, and OpenAI-compatible gateways
-  # (models are hydrated on demand from ~/.pi/agent/models-store.json, models.json, or explicit --model IDs)
+  # (models are hydrated on demand from ~/.niya/agent/models-store.json, models.json, or explicit --model IDs)
   let anthEnvBase = getEnv("ANTHROPIC_BASE_URL").strip()
   let anthUrl = if anthEnvBase.len > 0: anthEnvBase else: "https://api.anthropic.com"
   result["anthropic"] = ProviderConfig(
@@ -2374,7 +2387,7 @@ proc newProviderRegistry*(cfg: ConfigBundle, customTransport: HttpStreamTranspor
       fresh.envVars = @[envGuess]
       provs[pid] = fresh
 
-  # 2. Apply explicit user overrides and custom providers from ~/.pi/agent/models.json
+  # 2. Apply explicit user overrides and custom providers from ~/.niya/agent/models.json
   for pid, custom in cfg.customProviders.pairs:
     if provs.hasKey(pid):
       var merged = provs[pid]
@@ -2631,7 +2644,7 @@ proc prepareProviderAccess*(reg: ProviderRegistry, cfg: ConfigBundle, model: Mod
   elif not (result.headers.hasKey("Authorization") or result.headers.hasKey("authorization")):
     result.error = "No API key configured for provider '" & model.provider &
       "'. Set $" & model.provider.toUpperAscii() & "_API_KEY, run `niya auth login " & model.provider &
-      "`, or configure ~/.pi/agent/auth.json or models.json."
+      "`, or configure ~/.niya/agent/auth.json or models.json."
 
 type
   ProviderErrorKind* = enum
@@ -2852,7 +2865,9 @@ proc streamCompletion*(
         onEvent(pendingError.get)
       return finishRetry(msg)
     let kind = classifyProviderError(msg)
-    if streamedContent or not retryableError(kind, patient) or attempt >= maxAttempts:
+    let incomplete = msg.errorMessage.startsWith("Unexpected EOF before ")
+    if streamedContent or (incomplete and attempt >= 2) or
+        not retryableError(kind, patient) or attempt >= maxAttempts:
       if pendingError.isSome and not onEvent.isNil:
         onEvent(pendingError.get)
       return finishRetry(msg)

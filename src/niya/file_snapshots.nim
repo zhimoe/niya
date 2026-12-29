@@ -362,7 +362,7 @@ type
     reason*: string
 
 const ShellSnapshotSkipDirs = [
-  ".git", ".pi", "node_modules", "target", ".venv", "venv",
+  ".git", ".niya", "node_modules", "target", ".venv", "venv",
   "dist", "build", ".cache", "vendor", "__pycache__", "zig-out", ".zig-cache"
 ]
 

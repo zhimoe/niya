@@ -85,7 +85,7 @@ when not defined(windows):
 
 proc shellTaskStoreDir*(agentDir, cwd: string): string =
   ## Shared per-workspace task store so other sessions/processes can take over.
-  let base = if agentDir.strip.len > 0: agentDir else: getHomeDir() / ".pi" / "agent"
+  let base = if agentDir.strip.len > 0: agentDir else: getHomeDir() / ".niya" / "agent"
   let ws = normalizedPath(if cwd.isAbsolute: cwd else: getCurrentDir() / cwd)
   normalizedPath(base / "shell-tasks" / sha256Hex(ws)[0 .. 15])
 

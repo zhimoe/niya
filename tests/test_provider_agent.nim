@@ -1362,6 +1362,18 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
       id: "gpt-4o", provider: "openai", api: "openai-completions",
       baseUrl: "https://api.openai.com/v1", maxTokens: 1024, cost: pricing
     )
+    let truncated: HttpStreamTransport = proc(
+      url, httpMethod: string, headers: Table[string, string],
+      body, proxyUrl: string, timeoutMs: int, abort: AbortFlag,
+      onLine: HttpLineChunkCallback
+    ): HttpStreamResponse =
+      onLine("""data: {"type":"message_start","choices":[{"delta":{"content":"partial"}}]}""")
+      HttpStreamResponse(statusCode: 200)
+    let cutReq = ProviderRequest(model: compModel, messages: @[newUserMessage("hi")])
+    for cut in [openAICompletionsAdapter(cutReq, truncated, nil, nil),
+                anthropicMessagesAdapter(cutReq, truncated, nil, nil)]:
+      check cut.stopReason == srError
+      check classifyProviderError(cut) == pekNetwork
     let compTransport: HttpStreamTransport = proc(
       url, httpMethod: string, headers: Table[string, string],
       body, proxyUrl: string, timeoutMs: int, abort: AbortFlag,

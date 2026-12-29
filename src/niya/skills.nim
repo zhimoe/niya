@@ -186,7 +186,7 @@ proc discoverSkills*(
   includeDefaults = true,
   userAgentsSkillsDir = ""
 ): tuple[skills: seq[Skill], diagnostics: seq[string]] =
-  ## Discover skills across user (~/.pi/agent/skills, ~/.agents/skills), trusted project (.pi/skills, .agents/skills), and CLI paths.
+  ## Discover skills across user (~/.niya/agent/skills, ~/.agents/skills), trusted project (.niya/skills, .agents/skills), and CLI paths.
   var diagnostics: seq[string] = @[]
   var candidates: seq[Skill] = @[]
   let effectiveHomeAgents = if userAgentsSkillsDir.len > 0: userAgentsSkillsDir else: (getHomeDir() / ".agents" / "skills")
@@ -314,7 +314,7 @@ proc expandSkillCommand*(input: string, skills: openArray[Skill]): Option[string
       return some(expanded)
   none(string)
 
-# Pi Prompt Templates (`~/.pi/agent/prompts/*.md` and `.pi/prompts/*.md`)
+# Pi Prompt Templates (`~/.niya/agent/prompts/*.md` and `.niya/prompts/*.md`)
 
 proc parseTemplateCommandArgs*(argsString: string): seq[string] =
   ## Parse slash-command arguments respecting bash-style single and double quotes (matching Pi's parseCommandArgs).
@@ -491,7 +491,7 @@ proc discoverPromptTemplates*(
   projectTrusted = false,
   includeDefaults = true
 ): tuple[templates: seq[PromptTemplate], diagnostics: seq[string]] =
-  ## Discover `.md` prompt templates from `~/.pi/agent/prompts`, trusted `.pi/prompts`, and configured paths.
+  ## Discover `.md` prompt templates from `~/.niya/agent/prompts`, trusted `.niya/prompts`, and configured paths.
   var diagnostics: seq[string] = @[]
   var candidates: seq[PromptTemplate] = @[]
 

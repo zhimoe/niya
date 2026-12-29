@@ -1319,13 +1319,10 @@ proc buildShellEnv(settings: NiyaSettings, policy: SecurityPolicy): StringTableR
 proc buildChildEnv(ctx: ToolContext): StringTableRef =
   result = buildShellEnv(ctx.settings, ctx.security)
   result["NIYA_CWD"] = ctx.cwd
-  result["PI_CWD"] = ctx.cwd
   if ctx.modelId.len > 0:
     result["NIYA_MODEL"] = ctx.modelId
-    result["PI_MODEL"] = ctx.modelId
   if ctx.sessionId.len > 0:
     result["NIYA_SESSION_ID"] = ctx.sessionId
-    result["PI_SESSION_ID"] = ctx.sessionId
 
 proc shellTaskResponse(task: ShellTaskInfo): JsonNode =
   result = %*{"id": task.id, "status": $task.state, "command": task.command}
@@ -1825,7 +1822,7 @@ proc execGrepTool(args: JsonNode, ctx: ToolContext): ToolOutput =
 
 # 8. `ask_question` tool (interactive option selector + custom answer support)
 
-proc parseAskQuestions(args: JsonNode): seq[AskQuestionItem] =
+proc parseAskQuestions*(args: JsonNode): seq[AskQuestionItem] =
   if args.isNil or args.kind != JObject:
     return @[]
   var qArr = args{"questions"}
@@ -3787,6 +3784,9 @@ proc invokeTool*(reg: ToolRegistry, name: string, args: JsonNode, ctx: ToolConte
   if name notin reg.activeNames:
     return errorOutput("Tool '" & name & "' is not enabled.")
   try:
+    if not ctx.isNil and tool.namespace.startsWith("mcp_"):
+      let denial = ctx.security.checkMcpAccess(name)
+      if denial.len > 0: return errorOutput(denial)
     return tool.execute(if args.isNil: newJObject() else: args, ctx)
   except CatchableError as e:
     return errorOutput("Tool '" & name & "' raised an exception: " & e.msg)

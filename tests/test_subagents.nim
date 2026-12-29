@@ -114,10 +114,10 @@ suite "Sub-agent profiles":
     let agentDir = root / "agent"
     let ws = root / "ws"
     createDir(agentDir / "agents")
-    createDir(ws / ".pi" / "agents")
+    createDir(ws / ".niya" / "agents")
     defer: removeDir(root)
     writeFile(agentDir / "agents" / "same.md", profileMarkdown("user body"))
-    writeFile(ws / ".pi" / "agents" / "same.md", profileMarkdown("project body"))
+    writeFile(ws / ".niya" / "agents" / "same.md", profileMarkdown("project body"))
     let untrusted = discoverSubagentProfiles(agentDir, ws, false)
     check findProfile(untrusted.profiles, "same").get().body == "user body"
     check hasProtectedProjectResources(ws)

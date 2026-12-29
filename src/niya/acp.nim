@@ -433,10 +433,10 @@ proc buildSession(state: AcpState, cwd: string, existing: SessionManager = nil):
     raise
 
 proc openSessionById(state: AcpState, sessionId, cwd: string): RuntimeBundle =
-  let preCfg = loadConfigBundle(cwd, state.opts.agentDir, projectTrusted = false, loadContext = false)
-  let sessionsRoot = resolveSessionsRoot(preCfg, "")
-  let found = findSessionByIdOrPath(sessionsRoot, cwd, sessionId)
-  if found.isNone:
+  let sessionsRoot = resolveSessionsRoot(sessionLookupConfig(cwd, state.opts.agentDir), "")
+  let found = findSessionByExactId(sessionsRoot, cwd, sessionId)
+  if found.isNone or not isPathWithinDir(sessionsRoot, found.get) or
+      not isPathWithinDir(sessionsRoot / sanitizeCwdBucket(cwd), found.get):
     raise newException(IOError, "Session not found: " & sessionId)
   let loaded = loadSessionFile(found.get, persist = true)
   buildSession(state, cwd, loaded)
@@ -784,9 +784,14 @@ proc handleSessionResume(state: AcpState, id: JsonNode, params: JsonNode, replay
   if cwd.len == 0:
     cwd = getCurrentDir()
   try:
+    if not state.session.isNil and state.session.rt.session.id == sessionId and
+        not pathsEqualPlatform(safeCanonicalPath(state.cwd), safeCanonicalPath(cwd)):
+      sendError(id, -32602, "Session workspace mismatch")
+      return
     if state.session.isNil or state.session.rt.session.id != sessionId:
+      let nextSession = openSessionById(state, sessionId, cwd)
       state.closeSession()
-      state.session = openSessionById(state, sessionId, cwd)
+      state.session = nextSession
       state.cwd = cwd
     if replayHistory:
       state.replaySessionHistory()
@@ -816,15 +821,18 @@ proc handleSessionList(state: AcpState, id: JsonNode, params: JsonNode) =
     cwd = state.cwd
   if cwd.len == 0:
     cwd = getCurrentDir()
-  let preCfg = loadConfigBundle(cwd, state.opts.agentDir, projectTrusted = false, loadContext = false)
-  let sessionsRoot = resolveSessionsRoot(preCfg, "")
+  let sessionsRoot = resolveSessionsRoot(sessionLookupConfig(cwd, state.opts.agentDir), "")
   var allItems: seq[JsonNode] = @[]
-  let activeId = if not state.session.isNil: state.session.rt.session.id else: ""
-  if not state.session.isNil:
+  let activeId = if not state.session.isNil and
+      pathsEqualPlatform(safeCanonicalPath(state.cwd), safeCanonicalPath(cwd)):
+    state.session.rt.session.id
+  else: ""
+  if activeId.len > 0:
     allItems.add(%*{"sessionId": activeId, "cwd": state.session.rt.session.cwd,
       "title": state.session.rt.session.displayName})
   for info in listSessions(sessionsRoot, cwd):
-    if activeId.len > 0 and info.id == activeId:
+    if not pathsEqualPlatform(safeCanonicalPath(info.cwd), safeCanonicalPath(cwd)) or
+        (activeId.len > 0 and info.id == activeId):
       continue
     allItems.add(%*{"sessionId": info.id, "cwd": info.cwd, "title": info.displayName,
       "updatedAt": info.timestamp})
@@ -954,12 +962,11 @@ proc handleGoal(state: AcpState, id: JsonNode, params: JsonNode) =
     sendError(id, -32603, "Goal store is unavailable")
     return
   let action = params{"action"}.getStr("get").toLowerAscii()
-  let text = params{"goal"}.getStr(params{"text"}.getStr(""))
   case action
   of "get":
     sendResult(id, %*{"goal": opGetGoal(rt)})
   of "set", "arm":
-    let res = opSetGoal(rt, text, params{"verifierModel"}.getStr(""))
+    let res = opSetGoalJson(rt, params)
     if not res.ok:
       sendError(id, -32602, res.error)
     else:
@@ -1058,8 +1065,7 @@ proc handleBtw(state: AcpState, id: JsonNode, params: JsonNode) =
 proc handleSearchSessions(state: AcpState, id: JsonNode, params: JsonNode) =
   var cwd = params{"cwd"}.getStr("")
   if cwd.len == 0: cwd = if state.cwd.len > 0: state.cwd else: getCurrentDir()
-  let preCfg = loadConfigBundle(cwd, state.opts.agentDir, projectTrusted = false, loadContext = false)
-  let sessionsRoot = resolveSessionsRoot(preCfg, "")
+  let sessionsRoot = resolveSessionsRoot(sessionLookupConfig(cwd, state.opts.agentDir), "")
   let allWs = params{"allWorkspaces"}.getBool(true)
   let hits = searchSessions(sessionsRoot, params{"query"}.getStr(""),
     cwdFilter = (if allWs: "" else: cwd), limit = params{"limit"}.getInt(50))

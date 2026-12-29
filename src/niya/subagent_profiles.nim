@@ -1,4 +1,4 @@
-# Sub-agent profiles: Markdown frontmatter under agentDir/agents and trusted project .pi/agents.
+# Sub-agent profiles: Markdown frontmatter under agentDir/agents and trusted project .niya/agents.
 
 import std/[algorithm, json, options, os, sets, strutils, tables]
 import ./[types, config, skills, jsonschema]

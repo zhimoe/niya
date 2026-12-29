@@ -81,6 +81,7 @@ type
     subscribers: seq[ptr SseSubscriber]
     subscribersLock: Lock
     eventSeq: int
+    instanceId, activeTurnId, lastRun: string
     eventHistory: Deque[tuple[id: int, payload: string]]
     dialogs: Table[string, DialogInfo]
     timeout: int
@@ -381,6 +382,10 @@ proc publishRecord(session: HttpSession, record: JsonNode) =
       session.thinking = ""
       {.cast(gcsafe).}: refreshSessionMeta(session)
     else: discard
+    if record["type"].getStr == "agent_end":
+      session.lastRun = encodeJsonUtf8(%*{"type":"agent_end", "turnId":session.activeTurnId,
+        "exitCode":record{"exitCode"}.getInt(1), "stopReason":record{"stopReason"}.getStr,
+        "errorMessage":record{"errorMessage"}.getStr, "turns":record{"turns"}.getInt})
     session.publishLocked(encodeJsonUtf8(record))
 
 proc sendWorkerReply(req: WorkerRequest, reply: WorkerReply) =
@@ -641,7 +646,7 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
       of "goal_set", "goal_action":
         {.cast(gcsafe).}:
           let res = if req.op == "goal_set":
-            opSetGoal(session.bundle.rt, payload{"goal"}.getStr(payload{"text"}.getStr("")), payload{"verifierModel"}.getStr(""))
+            opSetGoalJson(session.bundle.rt, payload)
           else:
             opUpdateGoal(session.bundle.rt, payload{"action"}.getStr(""))
           refreshSessionMeta(session)
@@ -790,7 +795,7 @@ proc buildHttpSession(state: ServeState, cwd: string, existingSessionPath = "", 
       opened
     else:
       newSessionManager(cwd, resolveSessionsRoot(cfg, ""), persist = true, customSessionId = genSessionUuid(), sessionName = name)
-  let httpSession = HttpSession(cwd: cwd, timeout: state.opts.timeout, abort: newAbortFlag())
+  let httpSession = HttpSession(cwd: cwd, instanceId: genSessionUuid(), timeout: state.opts.timeout, abort: newAbortFlag())
   httpSession.commands.open(32)
   initLock(httpSession.metaLock)
   initLock(httpSession.subscribersLock)
@@ -842,6 +847,7 @@ proc sessionState(session: HttpSession, descriptor = false): JsonNode =
   if descriptor:
     result["model"] = %m.modelId
     result["modelProvider"] = %m.modelProvider
+  result["instanceId"] = %session.instanceId
   result["cwd"] = %session.cwd
   result["name"] = %m.name
   result["createdAt"] = %m.created
@@ -863,6 +869,8 @@ proc snapshotLocked(session: HttpSession): string =
   let m = session.metadata()
   encodeJsonUtf8(%*{"type":"snapshot","eventId":session.eventSeq,
     "session":session.sessionDescriptor(), "state":session.sessionState(),
+    "turnId":session.activeTurnId,
+    "lastRun":(if session.lastRun.len > 0: parseJson(session.lastRun) else: newJNull()),
     "messages":parseJson(m.messages), "leafId":m.leaf, "dialogs":session.dialogsLocked(),
     "draft": {"text":session.draft, "thinking":session.thinking}})
 
@@ -1031,7 +1039,7 @@ proc capabilities(opts: ServeOptions): JsonNode =
     "additionalDirs":opts.roots,"subagentsEnabled":opts.subagentsEnabled,
     "features":["sessions.resume","sessions.rename","sessions.search","sessions.history",
       "sessions.delete","sessions.export","entries","state","snapshot","steer","followup","queue",
-      "dialogs.permissions","dialogs.questions","changes.workspace","changes.session",
+      "dialogs.permissions","dialogs.questions","updates","changes.workspace","changes.session",
       "rewind","usage","images","plan","tasks","subagents.partial","providers","resources","resources.toggle","events","browser"],
     "limits":{"maxSessions":opts.maxSessions,"sseHistory":SseHistoryLimit,
       "sseQueue":SseSubscriberQueueSize,"maxSubscribers":MaxSseSubscribersPerSession,
@@ -1242,14 +1250,18 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
           try: limit = max(1, min(200, parseInt(val)))
           except ValueError: discard
         else: discard
-      let preCfg = loadConfigBundle(state.opts.workspace, state.opts.agentDir,
-        projectTrusted = false, loadContext = false)
       if not state.opts.allowed(workspace):
         await respondError(req, Http403, "Outside workspace", "outside_workspace")
         return
-      let sessionsRoot = resolveSessionsRoot(preCfg, "")
+      let sessionsRoot = resolveSessionsRoot(sessionLookupConfig(workspace, state.opts.agentDir), "")
+      let acrossRoots = allWs and path.endsWith("/search")
       let hits = searchSessions(sessionsRoot, q,
-        cwdFilter = (if allWs and path.endsWith("/search"): "" else: workspace), limit = limit)
+        cwdFilter = (if acrossRoots: "" else: workspace), limit = limit,
+        includeSession = proc(info: SessionSummaryInfo): bool =
+          info.cwd.isAbsolute and state.opts.allowed(info.cwd) and
+            (acrossRoots or pathsEqualPlatform(workspace, safeCanonicalPath(info.cwd))) and
+            isPathWithinDir(sessionsRoot, info.filePath) and
+            isPathWithinDir(sessionsRoot / sanitizeCwdBucket(info.cwd), info.filePath))
       var arr = newJArray()
       for hit in hits:
         arr.add(searchHitToJson(hit))
@@ -1282,8 +1294,7 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
       if not state.opts.allowed(cwd):
         await respondError(req, Http403, "Outside workspace", "outside_workspace")
         return
-      let root = resolveSessionsRoot(loadConfigBundle(cwd, state.opts.agentDir,
-        projectTrusted = false, loadContext = false), "")
+      let root = resolveSessionsRoot(sessionLookupConfig(cwd, state.opts.agentDir), "")
       var existing = body{"sessionPath"}.getStr
       if body.hasKey("sessionId"):
         existing = findSessionByExactId(root, cwd, body{"sessionId"}.getStr).get("")
@@ -1352,6 +1363,10 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
     if session.isNil:
       await respondError(req, Http404, "Unknown session")
       return
+    let expectedInstance = header(req, "x-niya-instance")
+    if expectedInstance.len > 0 and expectedInstance != session.instanceId:
+      await respondError(req, Http412, "Session has been reopened", "stale_session")
+      return
     let action = if parts.len >= 5: parts[4] else: ""
 
     case action
@@ -1365,6 +1380,10 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
         await respondError(req, Http405, "Method not allowed")
       elif action == "state": await respondJson(req, Http200, session.sessionState())
       else:
+        for key, value in decodeQuery(req.url.query):
+          if key == "cwd" and not pathsEqualPlatform(safeCanonicalPath(value), session.cwd):
+            await respondError(req, Http403, "Session workspace mismatch", "outside_workspace")
+            return
         var data: string
         withLock session.subscribersLock: data = session.snapshotLocked()
         await respondRawJson(req, Http200, data)
@@ -1402,6 +1421,10 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
           return
       let reply = await callWorker(session, action, args, requireIdle = true)
       if action == "rename" and reply.status == 200:
+        # The worker can have exited while this coroutine awaited its reply.
+        if session.closing.load(moAcquire) or session.closed.load(moAcquire):
+          await respondError(req, Http410, "Session is closing")
+          return
         await respondJson(req, Http200, session.sessionDescriptor())
       else: await respondRawJson(req, HttpCode(reply.status), reply.body)
     of "steer", "followup", "queue":
@@ -1449,25 +1472,62 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
       if text.strip().len == 0 and images.len == 0:
         await respondError(req, Http400, "text or images is required")
         return
-      let turnId = $nowUnixMs()
+      let turnId = genSessionUuid()
       if session.busy.exchange(true, moAcquireRelease):
         await respondError(req, Http409, "Session is busy")
         return
       session.abort.aborted = false
       session.streaming.store(true)
+      var beforePrompt: int
+      withLock session.subscribersLock:
+        beforePrompt = session.eventSeq
+        session.activeTurnId = turnId
+        session.lastRun = ""
       let command = %*{"text": text, "images": images}
       if not session.commands.trySend(WorkerRequest(op: "prompt", payload: encodeJsonUtf8(command))):
         session.streaming.store(false)
         session.busy.store(false, moRelease)
         await respondError(req, Http503, "Session queue is full")
         return
-      await respondJson(req, Http202, %*{"turnId": turnId})
+      await respondJson(req, Http202, %*{"turnId": turnId, "eventId": beforePrompt})
     of "cancel":
       if req.reqMethod != HttpPost:
         await respondError(req, Http405, "Method not allowed")
         return
       session.abort.aborted = true
       await respondJson(req, Http202, %*{"cancelled": true})
+    of "updates":
+      # Bounded cursor reads share the SSE history. Never hold a lock across await.
+      if req.reqMethod != HttpGet:
+        await respondError(req, Http405, "Method not allowed")
+        return
+      var after = -1
+      for key, value in decodeQuery(req.url.query):
+        if key == "after":
+          after = try: parseInt(value) except ValueError: -1
+      if after < 0:
+        await respondError(req, Http400, "Expected nonnegative after cursor")
+        return
+      var cursor = after
+      var records: seq[string]
+      var latest, size = 0
+      var gap, busy: bool
+      withLock session.subscribersLock:
+        latest = session.eventSeq
+        busy = session.busy.load(moAcquire)
+        gap = after > latest or (after < latest and (session.eventHistory.len == 0 or
+          after < session.eventHistory[0].id - 1))
+        if not gap:
+          for item in session.eventHistory:
+            if item.id <= after: continue
+            if records.len >= 128 or (size > 0 and size + item.payload.len > 1024 * 1024): break
+            records.add(item.payload)
+            size += item.payload.len
+            cursor = item.id
+      var page = %*{"cursor":cursor, "latest":latest, "busy":busy, "resync":gap}
+      page["events"] = newJArray()
+      for record in records: page["events"].add(parseJson(record))
+      await respondJson(req, Http200, page)
     of "events":
       if req.reqMethod != HttpGet:
         await respondError(req, Http405, "Method not allowed")
@@ -1727,6 +1787,9 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
       if parts.len != 5:
         await respondError(req, Http404, "Unknown operation")
         return
+      if action == "close" and header(req, "x-niya-idle-only") == "1" and session.busy.load():
+        await respondError(req, Http409, "Session is busy")
+        return
       let deleteFile = action == "delete" and req.body.strip.len > 0 and parseJson(req.body){"deleteFile"}.getBool
       if deleteFile:
         if session.busy.load():
@@ -1856,7 +1919,7 @@ Host Integration:
 Runtime & Security:
       --workspace <dir>             Default workspace root (default: cwd)
       --add-dir <dir>               Authorize an additional workspace root (repeatable)
-      --agent-dir <dir>             Override ~/.pi/agent directory
+      --agent-dir <dir>             Override ~/.niya/agent directory
       --model <pattern>             Default model (`provider/id` or pattern)
       --provider <name>             Default provider override
       --api-key <key>               Runtime API key override
@@ -1960,4 +2023,6 @@ proc runServeSubcommand*(args: seq[string]): int =
   let opts = parseServeOptions(args, ok)
   if not ok:
     return 0
+  # Consume the transport secret before starting workers, tools, hooks or MCP.
+  delEnv("NIYA_HTTP_TOKEN")
   runServer(opts)

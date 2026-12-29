@@ -151,11 +151,7 @@ proc runDoctorChecks*(cwd, agentDir: string, projectTrusted: bool,
 
   # 6. Network & Proxy resolution
   let httpsProxy = resolveEffectiveProxy("https://api.openai.com/v1", cfg.settings.httpProxy)
-  let noProxy = if getEnv("NO_PROXY").strip().len > 0: getEnv("NO_PROXY").strip() else: getEnv("no_proxy").strip()
-  let proxyDetail = if httpsProxy.len > 0:
-      "HTTPS proxy: " & httpsProxy & (if noProxy.len > 0: " (NO_PROXY=" & noProxy & ")" else: "")
-    else:
-      "Direct connection (no proxy configured)" & (if noProxy.len > 0: " (NO_PROXY=" & noProxy & ")" else: "")
+  let proxyDetail = if httpsProxy.len > 0: "HTTPS proxy configured" else: "Direct connection"
   result.add(DoctorCheck(name: "network_proxy", status: "ok", detail: proxyDetail))
 
   # 7. Browser automation (agent-browser)

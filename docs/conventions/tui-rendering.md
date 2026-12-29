@@ -4,6 +4,8 @@
 
 入口与文件职责见 [架构文档](../architecture/README.md)。跨语言实现见 [TUI 渲染调研](../research/tui-rendering.md)，复现和回归数据见 [TUI 渲染踩坑记录](../lessons/tui-rendering.md)。
 
+活动呈现参考 [Mote / Ris TUI 规范快照](tui-activity-spec.md)（Mote `f1e275c`）。其中 Go、Rust 文件名与实施清单属于原项目。Niya 以 `tui.nim` 的事件聚合、`viewport.nim` 的视口和本文的终端约定为准。执行、生成、思考等活跃阶段共用 100 ms 八帧盲文动画，计时按单调时钟计算。中断时立即显示中断状态。达到 8 行的成功过程可折叠，保留最终回答。已有手动展开、失败项或部分重叠时不自动折叠。展开后子组使用相对父标题的行偏移，切换子组时同步移动后续兄弟组和外部块。聚合失败摘要保留最近两条，详细错误在展开态可见。并行工具按声明顺序显示 done/total，活动目标保持至少 550 ms，完成后立即更新。Shell 心跳使用累计输出的行数。远端和本地历史共用 restoreEntries。远端不启用本地文件预览、拖入图片或工作区文件补全。
+
 ## 帧与终端输出
 
 - 先用 `composeScreen` 合成完整帧，再用 `paintDiff` 与上一帧按行比较。正常滚动、流式输出和状态栏刷新只写变化行；非全量重绘时用 `paintRowDiff` 做行内单段差量，段首重新声明 SGR 样式并在段尾复位，宽字符整格重写，含 OSC 序列或无法确定安全边界时退回整行重绘，行变短时在段尾用 `CSI K` 擦掉旧行尾。连续两帧相同应产生空输出。`CSI 2 J` 留给尺寸变化或显式清屏。`CSI 3 J` 会擦除终端保存的历史。 [Ratatui 双缓冲与差量绘制](https://www.ratatui.rs/concepts/rendering/under-the-hood/) · [XTerm 控制序列](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html)

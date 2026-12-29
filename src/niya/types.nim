@@ -149,6 +149,7 @@ type
     paShellCommand = "shell_command"
     paShellAccess = "shell_access"
     paMcpTool = "mcp_tool"
+    paRuleAsk = "rule_ask"
 
   PermissionDecision* = enum
     pdAllow

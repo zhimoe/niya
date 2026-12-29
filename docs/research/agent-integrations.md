@@ -2,13 +2,13 @@
 
 ## 浏览器控制与 agent-browser 访问
 
-Niya 复用 Pi 共享的 `agent-browser` CLI 与技能（安装于 `~/.pi/agent/bin/agent-browser` 与 `~/.pi/agent/skills/agent-browser`）。访问控制参考 Pi Desk 最近提交的浏览器持久化与连接管理策略（`browser.go`），由 [`browser.nim`](../../src/niya/browser.nim) 统一实现：
+Niya 使用独立安装的 `agent-browser` CLI 与技能（安装于 `~/.niya/agent/bin/agent-browser` 与 `~/.niya/agent/skills/agent-browser`）。访问控制参考 Pi Desk 最近提交的浏览器持久化与连接管理策略（`browser.go`），由 [`browser.nim`](../../src/niya/browser.nim) 统一实现：
 
 - **环境注入**：模型 `bash`/`powershell` 工具、后台 Shell 任务与用户 `!` 命令在原有环境中追加 `AGENT_BROWSER_*`、`AGENT_BROWSER_SKILLS_DIR`（目录存在时），并将 `<agent-dir>/bin` 前置到 `PATH`。子 Agent 继承同一套 Shell 环境。
 - **模式**：默认 `auto-connect` 设置 `AGENT_BROWSER_AUTO_CONNECT=1` 与 `AGENT_BROWSER_PIN_TAB=1`，复用用户已登录的 Chrome/Edge 并用严格 tab pinning 避免干扰其他标签页；`profile` 在专用登录窗口关闭时设置 `AGENT_BROWSER_PROFILE`（默认 `<agent-dir>/browser-profile`），窗口打开时改用 `AGENT_BROWSER_CDP=19222` 与 `AGENT_BROWSER_PIN_TAB=1`，避免 Chrome SingletonLock 冲突；`cdp` 连接显式 target（默认端口 9222）；`isolated` 不设置持久化目标，可配合 `headed` 启动临时浏览器。
 - **发现与检查**：按 `browser.executablePath`、`AGENT_BROWSER_EXECUTABLE_PATH`/`CHROME_PATH`、系统 Chrome/Chromium/Edge/Brave 候选顺序查找浏览器；读取各平台 Chrome 用户数据目录下的 `DevToolsActivePort` 或探测 9222 判断远程调试是否就绪；检查 19222 上专用登录窗口状态。
 - **控制入口**：TUI 与 CLI 不再暴露 `/browser` 和 `niya browser` 顶层命令，保留内部环境注入、`settings.json` 配置、`niya doctor` 就绪检查，以及 RPC / HTTP 桌面宿主 API / SDK 的状态、配置、连接、登录窗口、重置与调试控制。`connect` 运行 `agent-browser --auto-connect --pin-tab tab list`（默认 30 秒超时），成功后切回 `auto-connect`；`login [url]` 以 `--user-data-dir=<profile> --remote-debugging-port=19222` 启动专用 Chrome；`reset` 在端口 19222 未监听时关闭 daemon 并清空 profile（拒绝根目录、主目录及其父目录）；`debug` 复制 `chrome://inspect/#remote-debugging` 并前置 Chrome。
-- **配置边界**：浏览器配置只接受用户级 `~/.pi/agent/settings.json` 的 `browser` 对象，项目 `.pi/settings.json` 无法指定可执行文件、profile 目录或 CDP 目标。`niya doctor` 输出 `browser` 检查项；RPC、HTTP 桌面宿主 API 与 SDK 暴露相同的状态/配置/连接操作。
+- **配置边界**：浏览器配置只接受用户级 `~/.niya/agent/settings.json` 的 `browser` 对象，项目 `.niya/settings.json` 无法指定可执行文件、profile 目录或 CDP 目标。`niya doctor` 输出 `browser` 检查项；RPC、HTTP 桌面宿主 API 与 SDK 暴露相同的状态/配置/连接操作。
 - **限制**：OS 沙箱（`--sandbox read-only|workspace-write`）拒绝网络并遮罩 `$HOME`/`agentDir`，因此浏览器自动化必须在默认 `--sandbox off` 下运行。ACP 尚未暴露专用浏览器配置命令，但其 Shell 子进程同样继承浏览器环境。
 
 回归覆盖见 [`tests/test_browser.nim`](../../tests/test_browser.nim) 与 [`tests/check_browser.py`](../../tests/check_browser.py)。
@@ -33,7 +33,7 @@ Niya 可以用本地辅助进程或 MCP 接入指定窗口的截图和动作，�
 
 ## pi-web-access MCP（网页检索与抓取）
 
-pi-web-access 以 stdio MCP server 形式提供 `web_search`、`fetch_content`、`get_search_content` 和 `source_check`，Niya 无需改代码即可接入。用户级配置写入 `~/.pi/agent/mcp.json`（受信任项目的 `.pi/mcp.json` 使用同一结构）：
+pi-web-access 以 stdio MCP server 形式提供 `web_search`、`fetch_content`、`get_search_content` 和 `source_check`，Niya 无需改代码即可接入。用户级配置写入 `~/.niya/agent/mcp.json`（受信任项目的 `.niya/mcp.json` 使用同一结构）：
 
 ```json
 {

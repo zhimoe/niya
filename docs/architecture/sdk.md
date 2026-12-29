@@ -31,8 +31,8 @@ main()
 
 | Field | Meaning |
 | --- | --- |
-| `cwd`, `agentDir` | Workspace and Pi-compatible config directory (defaults: current dir, `~/.pi/agent`). |
-| `projectTrusted` | Allow trusted project `.pi` configuration. |
+| `cwd`, `agentDir` | Workspace and Niya config directory (defaults: current dir, `~/.niya/agent`). |
+| `projectTrusted` | Allow trusted project `.niya` configuration. |
 | `model`, `provider`, `apiKey` | Model resolution and a runtime credential override. |
 | `thinking` | Reasoning effort. |
 | `tools` | Tool allowlist; empty means the configured defaults. |
@@ -54,7 +54,7 @@ main()
 - `nieRunEnd` (stop reason, turns, usage from the final assistant message)
 - `nieError`
 
-Only one turn or mutating session operation may be active per `NiyaAgent`; all public getters and mutating methods synchronize through `stateLock` against concurrent `prompt` and `close` calls. Call `interrupt` to stop an active turn, and `close` to release the session, MCP processes, sandbox temp directory, and subagent manager.
+Only one turn or mutating session operation may be active per `NiyaAgent`; all public getters and mutating methods synchronize through `stateLock` against concurrent `prompt` and `close` calls. During a turn, `goal`, `plan`, `planMode`, `securityMode`, `listModels` and `browserStatusJson` raise `IOError` to avoid reading changing state. Calling `close` from a callback immediately closes admission and signals cancellation. The active operation releases the runtime when it unwinds. Call `interrupt` to stop an active turn, and `close` to release the session, MCP processes, sandbox temp directory, and subagent manager.
 
 ## Sessions, models, and rewind
 
@@ -72,7 +72,8 @@ let result = agent.rewind(entryId, files = true, force = false)
 ## Goals
 
 ```nim
-discard agent.setGoal("make the test suite pass")
+discard agent.setGoal("make the test suite pass", verifyCommand = "nimble test",
+                      maxCycles = 4, maxCostUsd = 2.0)
 let state = agent.goal()          # JSON null when none is set
 # After prompt(), an armed goal runs its verifier and may continue the turn.
 agent.pauseGoal()

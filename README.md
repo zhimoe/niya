@@ -4,7 +4,7 @@
   <img src="brand/web/logo-transparent-512.png" alt="Niya fox logo" width="112" height="112" />
 </p>
 
-**A fast, single-binary coding agent written in Nim — with zero external Nimble dependencies, OS-level sandboxing, crash-safe file rewind, and support for [Pi](https://github.com/earendil-works/pi) settings and v3 JSONL sessions.**
+**A fast, single-binary coding agent written in Nim — with zero external Nimble dependencies, OS-level sandboxing, crash-safe file rewind, and a built-in headless HTTP/SSE server.**
 
 [![Nim](https://img.shields.io/badge/Nim-2.4%2B%20(--mm%3Ayrc)-FFE953?logo=nim&logoColor=111)](https://nim-lang.org/)
 [![Dependencies](https://img.shields.io/badge/Nimble%20deps-zero-2ea44f)](#build-from-source)
@@ -15,17 +15,18 @@
 
 ## Overview
 
-Niya is a multi-interface coding agent runtime built for terminal workflows, editor integrations, headless automation, and embedded Nim applications. It compiles to a single native executable using only the Nim standard library and system OpenSSL, reuses `~/.pi/agent` settings, credentials, models, skills, and Pi v3 JSONL sessions out of the box, and enforces strict security boundaries around tools, subprocesses, and untrusted tool output.
+Niya is a multi-interface coding agent runtime built for terminal workflows, editor integrations, headless automation, and embedded Nim applications. It compiles to a single native executable using only the Nim standard library and system OpenSSL, stores settings, credentials, models, skills and sessions under `~/.niya/agent`, and enforces strict security boundaries around tools, subprocesses, and untrusted tool output.
 
 ### Runtime Interfaces
 
 | Mode | Invocation | Use Case |
 | --- | --- | --- |
 | **Interactive TUI** | `niya` / `niya --no-alt-screen` | Diff-buffered fullscreen terminal UI with streaming Markdown, diffs, `/search`, `/rewind`, and mouse copy |
-| **Headless CLI** | `niya -p "..."` / `niya --mode json` | One-shot scripting and structured Pi v3 JSONL event streams with deterministic exit codes |
-| **JSONL RPC** | `niya --mode rpc` | Bidirectional stdin/stdout control protocol with live steering, follow-ups, tree inspection, and rewind |
-| **Editor ACP** | `niya --acp` | Native Agent Client Protocol v1/v2 server over stdio (tested with Zed) |
+| **Headless CLI** | `niya -p "..."` / `niya --mode json` | One-shot scripting and structured JSONL event streams with deterministic exit codes |
+| **JSONL RPC** | `niya rpc` | Bidirectional stdin/stdout control protocol with live steering, follow-ups, tree inspection, and rewind |
+| **Editor ACP** | `niya acp` | Native Agent Client Protocol v1/v2 server over stdio (tested with Zed) |
 | **HTTP + SSE API** | `niya serve --port 4096` | Authenticated local HTTP API with per-session worker threads, SSE replay (`Last-Event-ID`), and interactive approval dialogs |
+| **Remote terminal** | `niya connect http://127.0.0.1:4096` | Attach to the server in a fullscreen TUI or use `-p` / `--json` in scripts |
 | **Nim SDK** | `import niya/sdk` | In-process [embedding API](docs/architecture/sdk.md) driving the full runtime without a TTY |
 
 ---
@@ -53,11 +54,15 @@ nim c -d:release -o:niya src/niya.nim
 
 ### Configure Credentials & Run
 
-Niya reads configuration from `~/.pi/agent` by default (`%USERPROFILE%\.pi\agent` on Windows). Pass `--agent-dir <path>` to isolate configuration.
+Niya reads configuration from `~/.niya/agent` by default (`%USERPROFILE%\.niya\agent` on Windows). Use `NIYA_AGENT_DIR` or `--agent-dir <path>` to change it. Existing installations should review the [migration guide and server boundaries](docs/architecture/dual-mode.md) before upgrading. Project configuration now lives in `.niya/`.
 
 ```sh
 # Store a provider API key atomically with 0600 permissions (or use /login inside the TUI)
 ./niya auth login anthropic
+./niya auth status anthropic --json
+
+# Configure a new OpenAI-compatible endpoint and save the default model
+./niya login local --base-url http://127.0.0.1:8080/v1 --model coder --thinking high
 
 # Interactive session with explicit model & reasoning effort
 ./niya -m anthropic/claude-sonnet-5-5:high
@@ -110,13 +115,13 @@ Verify an extracted package with `./niya --version` (`.\niya.exe --version` in P
 - **Flicker-Free Rendering:** Full-frame diff compositor (`composeScreen` + `paintDiff`) wrapped in synchronized output (`CSI ? 2026 h/l`) with scroll-region reuse (`DECSTBM`) and `SIGTERM`/`SIGHUP` terminal state recovery. See [TUI rendering notes](docs/lessons/tui-rendering.md).
 - **Unicode-Accurate Layout:** Unified grapheme-cluster display width across `visibleWidth`, `truncateVisible`, `wrapAnsiText`, and mouse cell selection (CJK, combining marks, ZWJ sequences, skin-tone modifiers, `FE0F`, and flags).
 - **Streaming Markdown & Diffs:** Incremental Markdown, syntax-highlighted code blocks, GFM tables, and unified diffs without dropping mid-stream content in fullscreen mode.
-- **Rich Multiline Editor:** History search (`Ctrl+R`), slash-command & symlink-safe `@file` completion, `$VISUAL`/`$EDITOR` editing (`Ctrl+G`) via `0600` temporary files, bracketed paste collapsing, live steering (`Enter`), follow-up queueing (`Alt+Enter` / `Ctrl+Q` on Windows, configurable via `app.message.followUp` in `~/.pi/agent/keybindings.json`), and interrupt-without-losing-draft (`Esc`).
+- **Rich Multiline Editor:** History search (`Ctrl+R`), slash-command & symlink-safe `@file` completion, `$VISUAL`/`$EDITOR` editing (`Ctrl+G`) via `0600` temporary files, bracketed paste collapsing, live steering (`Enter`), follow-up queueing (`Alt+Enter` / `Ctrl+Q` on Windows, configurable via `app.message.followUp` in `~/.niya/agent/keybindings.json`), and interrupt-without-losing-draft (`Esc`).
 - **Plan Mode, Review & Collapsible Logs:** Use `/plan [task|approve|off]` to draft and approve a plan with read-only tools (plus `edit` restricted to `preview: true` dry runs). Drafts capture only clean final replies (`srStop` with no tool calls) and clear on session switch or exit, so a later `/review [base-ref]` or aborted turn cannot overwrite them. Use `/expand` to toggle truncated tool output.
 - **Image Attachments:** Drag PNG, JPEG, GIF or WebP files into the fullscreen prompt from a terminal that inserts the dropped paths as text. Use `Ctrl+V` or `/paste` to attach a clipboard PNG. Press `Ctrl+O` to expand the draft image list, move with the arrow keys, and remove the selected image with Delete or Backspace. Install `chafa` for thumbnails in color terminals. Without draft images, `Ctrl+O` toggles transcript details.
-- **Optional Post-Edit LSP Diagnostics:** Enable `"lsp": {"enabled": true}` in `~/.pi/agent/settings.json` to lazily start configured/detected stdio language servers (`nimlangserver`, `typescript-language-server`, `pyright-langserver`, `gopls`, `rust-analyzer`) and feed post-edit compiler/type diagnostics back to the model.
+- **Optional Post-Edit LSP Diagnostics:** Enable `"lsp": {"enabled": true}` in `~/.niya/agent/settings.json` to lazily start configured/detected stdio language servers (`nimlangserver`, `typescript-language-server`, `pyright-langserver`, `gopls`, `rust-analyzer`) and feed post-edit compiler/type diagnostics back to the model.
 - **Runtime status.** `/status` shows the session directory, context usage, token counts and process memory.
 - **Local Commands & Copy:** `!cmd` runs a shell command and attaches its output to context; `!!cmd` runs locally only. Use `/diff`, `/search [query]`, `/copy`, or fullscreen mouse drag-to-copy.
-- **Background shell tasks.** Enter `/tasks run <command>` to start a command and keep chatting. Use `/tasks` to browse jobs. Press Enter for live output and the exit status, X to stop a task, and P in the log view to copy the full log path. The inline interface supports `/tasks list`, `/tasks log <id>`, and `/tasks stop <id>`. In interactive sessions, models can start jobs with `background: true` on `bash` or `powershell`, then use `action: "list"`, `"log"`, or `"stop"` on the same tool. Log and stop take the returned `id`. Niya allows up to eight concurrent jobs and retains up to 32 task records per workspace. Tasks are supervised by a detached helper process and persisted under `~/.pi/agent/shell-tasks/<workspace-hash>/` (metadata plus redacted, size-capped logs), so they survive session switches and process exit and can be listed, tailed, or stopped from another Niya session/process for the same workspace. In RPC, `task_log` and `stop_task` accept a `taskId` field (falling back to `id` for older clients). Embedded SDK runtimes keep in-process task workers rather than re-executing the host binary.
+- **Background shell tasks.** Enter `/tasks run <command>` to start a command and keep chatting. Use `/tasks` to browse jobs. Press Enter for live output and the exit status, X to stop a task, and P in the log view to copy the full log path. The inline interface supports `/tasks list`, `/tasks log <id>`, and `/tasks stop <id>`. In interactive sessions, models can start jobs with `background: true` on `bash` or `powershell`, then use `action: "list"`, `"log"`, or `"stop"` on the same tool. Log and stop take the returned `id`. Niya allows up to eight concurrent jobs and retains up to 32 task records per workspace. Tasks are supervised by a detached helper process and persisted under `~/.niya/agent/shell-tasks/<workspace-hash>/` (metadata plus redacted, size-capped logs), so they survive session switches and process exit and can be listed, tailed, or stopped from another Niya session/process for the same workspace. In RPC, `task_log` and `stop_task` accept a `taskId` field (falling back to `id` for older clients). Embedded SDK runtimes keep in-process task workers rather than re-executing the host binary.
 - **Program Status Protocol (OSC 7501):** Niya reports work, approvals, questions, and results via OSC 7501 so compatible terminals can surface pane status. Auto-enabled in direct Rex panes; set `NIYA_PROGRAM_STATUS=1` to enable in other compatible terminals or `NIYA_PROGRAM_STATUS=0` to disable it. [Protocol notes and integration test](docs/research/program-status.md)
 - **Herdr Integration:** Automatically registers live agent status (idle, working, waiting for decision) in [Herdr](https://herdr.dev/tui/docs/configuration/#custom-command-keybindings). Optional launch keybinding in `~/.config/herdr/config.toml`:
 
@@ -130,9 +135,9 @@ command = "niya"
 
 ### 3. Security Boundaries, OS Sandboxing & Transcript Safety
 
-- **Permission mode.** `--security auto` is the default. Ordinary workspace edits can proceed even on uncommitted or non-Git files. New files in system temp directories are also allowed. Outside-workspace writes generally require approval. Protected credential, Git and agent metadata writes require a separate decision. In headless mode, a required approval blocks the operation.
+- **Permission mode.** `--security auto` is the default. Ordinary workspace edits can proceed even on uncommitted or non-Git files. New files in system temp directories are also allowed. Outside-workspace writes generally require approval. Protected credential, Git and agent metadata writes require a separate decision. Without an approval channel a required approval blocks the operation. HTTP, ACP and RPC hosts can answer approval requests.
 - **Model shell.** In auto mode, ordinary commands run directly. Commands classified as dangerous or matching an ask rule require approval. Large foreground output is streamed to a private temporary file with a bounded head+tail preview. Select `--sandbox read-only` or `--sandbox workspace-write` for OS process isolation. The default is `off`. Restricted subprocess execution is implemented on macOS and Linux.
-- **Changing permissions.** Use `/mode status`, `/mode auto`, `/mode yolo`, or Shift+Tab in the interactive editor. `--yolo` selects `--security yolo` at startup. YOLO skips ordinary file and Shell approval prompts. Explicit deny rules, protected file writes, credential-access Shell commands (`auth.json`, SSH keys, `.aws/credentials`, etc.), and an explicitly enabled sandbox still apply. Limit available tools with `--tools read,grep,find,ls` or `--no-tools`. User-scoped `permissions.allow`, `ask` and `deny` lists match tool/target patterns such as `write(docs/**)`. [Permission implementation](src/niya/trust.nim)
+- **Changing permissions.** Use `/mode status`, `/mode auto`, `/mode yolo`, or Shift+Tab in the interactive editor. `--yolo` selects `--security yolo` at startup. YOLO skips ordinary file and Shell approval prompts. Explicit ask and deny rules, protected file writes, credential-access Shell commands (`auth.json`, SSH keys, `.aws/credentials`, etc.), and an explicitly enabled sandbox still apply. Limit available tools with `--tools read,grep,find,ls` or `--no-tools`. User-scoped `permissions.allow`, `ask` and `deny` lists match tool/target patterns such as `write(docs/**)` and `mcp(mcp__github__*)`. MCP rules apply at invocation, including after deferred discovery. [Permission implementation](src/niya/trust.nim)
 - **OS Process Sandbox (`--sandbox read-only` | `--sandbox workspace-write`):**
   - **macOS (Seatbelt):** Denies `$HOME` reads broadly and denies all network access; selectively permits the workspace, private scratch directory, and read-only toolchain paths while explicitly blocking `agentDir`, `.ssh`, `.aws`, `.kube`, `.gnupg`, `.netrc`, and `.git/hooks`/`config` writes.
   - **Linux (`bubblewrap`):** Fails closed with strict `--unshare-user --unshare-ipc --unshare-pid --unshare-net`, masks `$HOME` behind a read-only tmpfs, and selectively binds only the workspace, scratch, and toolchain directories.
@@ -170,7 +175,7 @@ Inside the TUI, `/tree`, `/rewind`, `/fork`, `/resume`, and `/compact` expose th
 
 ### 5. Subagents, Goal Mode, Hooks & MCP
 
-- **Subagents (`--subagents`):** Run parallel or nested workers (up to depth 2, four at once) via `spawn_agent` (single `task` or a batch `tasks` array), `send_agent` (`mode: followup|steer`), `list_agents`, `wait_agent`, `answer_agent`, `cancel_agent`, and `/agents` (`send|steer|answer|stop|merge|discard|report`). Built-in profiles `scout`, `reviewer`, and `worker` complement `general`/`explore`; custom Markdown profiles live in `~/.pi/agent/agents/*.md` (and trusted `.pi/agents/*.md`). Supports `context: fork`, `output_schema` JSON Schema validation, and `isolation: worktree` (stored outside `agentDir` so worktree subagents compose cleanly with `--sandbox`). After review, `/agents merge <id>` closes the idle worker, verifies both trees are clean and on expected branches (refusing detached HEADs, active turns, and Plan Mode), and merges with `--no-ff`; `/agents discard <id>` closes the idle worker and removes the worktree and branch. A child can block on `ask_parent`; the parent answers with `answer_agent`, and `wait_agent` returns early when a question is pending (pausing the 120s run timer while waiting for an answer). Permissions strictly narrow (including propagating read-only restrictions to nested spawns), and idle completed workers are reclaimed by pool cap and TTL. When using an explicit `--tools` allowlist, include `wait_agent` and `answer_agent` so the parent can discover and answer questions.
+- **Subagents (`--subagents`):** Run parallel or nested workers (up to depth 2, four at once) via `spawn_agent` (single `task` or a batch `tasks` array), `send_agent` (`mode: followup|steer`), `list_agents`, `wait_agent`, `answer_agent`, `cancel_agent`, and `/agents` (`send|steer|answer|stop|merge|discard|report`). Built-in profiles `scout`, `reviewer`, and `worker` complement `general`/`explore`; custom Markdown profiles live in `~/.niya/agent/agents/*.md` (and trusted `.niya/agents/*.md`). Supports `context: fork`, `output_schema` JSON Schema validation, and `isolation: worktree` (stored outside `agentDir` so worktree subagents compose cleanly with `--sandbox`). After review, `/agents merge <id>` closes the idle worker, verifies both trees are clean and on expected branches (refusing detached HEADs, active turns, and Plan Mode), and merges with `--no-ff`; `/agents discard <id>` closes the idle worker and removes the worktree and branch. A child can block on `ask_parent`; the parent answers with `answer_agent`, and `wait_agent` returns early when a question is pending (pausing the 120s run timer while waiting for an answer). Permissions strictly narrow (including propagating read-only restrictions to nested spawns), and idle completed workers are reclaimed by pool cap and TTL. When using an explicit `--tools` allowlist, include `wait_agent` and `answer_agent` so the parent can discover and answer questions.
 
 ```markdown
 ---
@@ -189,7 +194,7 @@ You review; you never edit. Quote the lines you rely on.
 - **Goal Mode (`--goal "<condition>"` / `/goal`):** Runs a zero-tool verifier with recent tool/file evidence and workspace diffs before completing a run; failed checks feed structured feedback back into the loop until satisfied. Available in TUI, CLI, RPC, HTTP, ACP, and SDK. See [Goal mode](docs/architecture/goal-mode.md).
 - **Lifecycle Hooks:** Shell commands at `user_prompt`, `before_tool`, `after_tool`, and `stop` that receive JSON on stdin and `NIYA_HOOK_*` variables, execute under the active sandbox without inheriting API keys, and obey redaction/taint rules. Project hooks require user opt-in (`hooks.allowProject`). See [Hooks](docs/architecture/hooks.md).
 - **MCP (stdio & Streamable HTTP + OAuth):** Manage servers with `niya mcp list|add|remove|login|logout|reconnect|enable|disable` (and `/mcp` in the TUI). Supports OAuth discovery, dynamic client registration, per-tool enable/disable, deferred tool discovery (`tool_search`), resource reads and resource templates (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`), and lazy startup (`"lazy": true` in `mcp.json` or `niya mcp add --lazy`; connects on the first `tool_search` or resource request). Server `notifications/tools/list_changed` notifications refresh `tools/list` and update the tool registry for the next model turn, and MCP `structuredContent` results are preserved as JSON alongside text content. For example, `pi-web-access` (Node ≥ 22.19) exposes web search and page fetch through `npx -y pi-web-access` with `exposure: "direct"`; see the [integration note](docs/research/agent-integrations.md#pi-web-access-mcp网页检索与抓取). Stdio MCP servers inherit the active sandbox, so network-dependent servers need an unsandboxed run or an HTTP MCP endpoint.
-- **Browser automation (`agent-browser`):** Niya injects the `AGENT_BROWSER_*` environment, `AGENT_BROWSER_SKILLS_DIR` (when present), and `<agent-dir>/bin` on `PATH` into model `bash`/`powershell` calls, background shell tasks, and `!` shell commands so the shared `agent-browser` CLI and skill work without manual setup. Configure user-scoped `browser` in `~/.pi/agent/settings.json` (`mode`: `auto-connect` default, `profile`, `cdp`, or `isolated`; `headed`, `cdp`, `profileDir`, `executablePath`). `auto-connect` reuses the running Chrome/Edge login through remote debugging with strict tab pinning; `profile` uses `~/.pi/agent/browser-profile`, switching to CDP port `19222` while a dedicated login window is open; `isolated` runs an ephemeral browser. `niya doctor` reports browser readiness, and RPC/HTTP/SDK expose status, config, login, connect, reset, and debug controls. Browser automation requires an unsandboxed run (`--sandbox off`, the default) because OS sandboxes deny network access and mask `$HOME`. See [browser integration notes](docs/research/agent-integrations.md#浏览器控制与-agent-browser-访问).
+- **Browser automation (`agent-browser`):** Niya injects the `AGENT_BROWSER_*` environment, `AGENT_BROWSER_SKILLS_DIR` (when present), and `<agent-dir>/bin` on `PATH` into model `bash`/`powershell` calls, background shell tasks, and `!` shell commands so the shared `agent-browser` CLI and skill work without manual setup. Configure user-scoped `browser` in `~/.niya/agent/settings.json` (`mode`: `auto-connect` default, `profile`, `cdp`, or `isolated`; `headed`, `cdp`, `profileDir`, `executablePath`). `auto-connect` reuses the running Chrome/Edge login through remote debugging with strict tab pinning; `profile` uses `~/.niya/agent/browser-profile`, switching to CDP port `19222` while a dedicated login window is open; `isolated` runs an ephemeral browser. `niya doctor` reports browser readiness, and RPC/HTTP/SDK expose status, config, login, connect, reset, and debug controls. Browser automation requires an unsandboxed run (`--sandbox off`, the default) because OS sandboxes deny network access and mask `$HOME`. See [browser integration notes](docs/research/agent-integrations.md#浏览器控制与-agent-browser-访问).
 
 ### 6. Local HTTP + SSE Server & Editor ACP
 
@@ -199,6 +204,11 @@ See [Desktop Host API v1](docs/architecture/desktop-host-api.md) for `--print-re
 # Start local API server (binds 127.0.0.1 by default, prints random Bearer token)
 niya serve --port 4096
 
+# In another terminal, set NIYA_HTTP_TOKEN to the server token or use --token-file.
+niya connect http://127.0.0.1:4096
+niya connect http://127.0.0.1:4096 --list
+niya connect http://127.0.0.1:4096 --session <id> -p "Summarize this session"
+
 # Create session, run a prompt, and stream SSE events
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:4096/v1/sessions \
   -d '{"cwd":"/path/to/project"}'
@@ -207,6 +217,8 @@ curl -H "Authorization: Bearer $TOKEN" \
 curl -H "Authorization: Bearer $TOKEN" \
   http://127.0.0.1:4096/v1/sessions/<id>/events
 ```
+
+In the remote TUI, use `/detach` to leave a turn running and `/close` to release an idle session. Press Esc to cancel. Sending text while busy steers the turn. Use `/followup` to queue work. The server owns tool execution, the model, MCP connections and workspace. See the [remote guide](docs/architecture/dual-mode.md) for session ownership, images, approvals and recovery.
 
 - **Concurrency & Backpressure:** Session initialization (including MCP connections) runs off the HTTP event loop; each session serializes turns and mutations on its own worker thread (`409` while busy, `POST /cancel` to interrupt). SSE streams support `Last-Event-ID` replay (512-event window), bounded per-session subscriber caps, per-write timeouts, and `resync_required` signals.
 - **Endpoints:** `/v1/health`, `/v1/models`, `/v1/admin/shutdown`, and per-session `/prompt`, `/cancel`, `/events`, `/dialogs`, `/messages`, `/tree`, `/stats`, `/model`, `/thinking`, `/compact`, `/fork`, `/close`, `/rewind`, `/rewind/plan`, `/rewind/journal`, and `/goal`.

@@ -419,7 +419,7 @@ proc runRpcMode*(rt: AgentRuntime): int =
 
     of "set_goal":
       let text = cmdNode{"goal"}.getStr(cmdNode{"text"}.getStr(""))
-      let res = opSetGoal(rt, text, cmdNode{"verifierModel"}.getStr(""))
+      let res = opSetGoalJson(rt, cmdNode)
       if not res.ok:
         let msg = if text.strip().len == 0: "Missing `goal`" else: res.error
         writeRpcLine(rpcErr(reqId, "set_goal", msg))

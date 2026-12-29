@@ -200,10 +200,10 @@ proc sanitizeCwdBucket*(cwd: string): string =
   buf
 
 proc resolveSessionsRoot*(cfg: ConfigBundle, cliSessionDir = ""): string =
-  ## Resolve root sessions directory (--session-dir -> $PI_CODING_AGENT_SESSION_DIR -> settings.sessionDir -> ~/.pi/agent/sessions).
+  ## Resolve root sessions directory (--session-dir -> $NIYA_SESSION_DIR -> settings.sessionDir -> ~/.niya/agent/sessions).
   if cliSessionDir.strip().len > 0:
     return resolvePathFrom(cliSessionDir, cfg.cwd)
-  let envDir = getEnv("PI_CODING_AGENT_SESSION_DIR").strip()
+  let envDir = getEnv("NIYA_SESSION_DIR").strip()
   if envDir.len > 0:
     return resolvePathFrom(envDir, cfg.cwd)
   if cfg.settings.sessionDir.len > 0:
@@ -1101,7 +1101,8 @@ proc makeSearchSnippet(text, firstTerm: string, maxLen = 120): string =
   prefix & collapsed[alignedStart ..< max(alignedStart, alignedEnd)] & suffix
 
 proc searchSessions*(sessionsRoot, query: string, cwdFilter = "",
-                     limit = 50): seq[SessionSearchHit] =
+                     limit = 50,
+                     includeSession: proc(info: SessionSummaryInfo): bool {.closure.} = nil): seq[SessionSearchHit] =
   ## Search saved sessions across one workspace (`cwdFilter`) or all workspaces (`cwdFilter == ""`).
   let sessions = listSessions(sessionsRoot, cwdFilter)
   var terms: seq[string] = @[]
@@ -1111,6 +1112,7 @@ proc searchSessions*(sessionsRoot, query: string, cwdFilter = "",
   let maxResults = max(1, limit)
   if terms.len == 0:
     for info in sessions:
+      if includeSession != nil and not includeSession(info): continue
       result.add(SessionSearchHit(summary: info, snippet: info.displayName, matchedInBody: false))
       if result.len >= maxResults:
         break
@@ -1118,6 +1120,7 @@ proc searchSessions*(sessionsRoot, query: string, cwdFilter = "",
 
   const MaxBodyScanBytes = 512 * 1024
   for info in sessions:
+    if includeSession != nil and not includeSession(info): continue
     let metaLower = (info.displayName & " " & info.cwd & " " & info.id).toLowerAscii()
     var allInMeta = true
     for t in terms:

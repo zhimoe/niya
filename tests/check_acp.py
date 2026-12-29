@@ -147,7 +147,7 @@ def start_client(binary, agent, workspace):
     env = {key: value for key, value in os.environ.items()
            if key.upper() not in {"HTTPS_PROXY", "HTTP_PROXY"}}
     process = subprocess.Popen(
-        [binary, "--acp", "--agent-dir", str(agent), "--model", "local-test/acp",
+        [binary, "acp", "--agent-dir", str(agent), "--model", "local-test/acp",
          "--api-key", "test-key", "--no-mcp"],
         cwd=workspace, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, encoding="utf-8")
@@ -213,6 +213,10 @@ def main():
                          "params": {"cwd": str(workspace)}})
             list_resp, _ = wait_response(client, 11)
             assert any(s["sessionId"] == session_id for s in list_resp["result"]["sessions"]), list_resp
+            client.send({"jsonrpc": "2.0", "id": 112, "method": "session/resume",
+                         "params": {"sessionId": session_id, "cwd": str(root)}})
+            mismatch, _ = wait_response(client, 112)
+            assert mismatch["error"]["code"] == -32602, mismatch
             client.send({"jsonrpc": "2.0", "id": 12, "method": "session/set_mode",
                          "params": {"modeId": "auto"}})
             mode_resp, _ = wait_response(client, 12)
@@ -297,6 +301,14 @@ def main():
             response, _ = wait_response(client, 4)
             assert "result" in response, response
 
+            client.send({"jsonrpc": "2.0", "id": 130, "method": "_niya/goal",
+                         "params": {"action": "set", "goal": "confirmed", "maxCycles": 4}})
+            response, _ = wait_response(client, 130)
+            assert response["result"]["goal"]["maxCycles"] == 4, response
+            client.send({"jsonrpc": "2.0", "id": 131, "method": "_niya/goal", "params": {"action": "cancel"}})
+            response, _ = wait_response(client, 131)
+            assert response["result"]["goal"]["status"] == "cancelled", response
+
             # Multi-frontend parity: security_mode, plan_mode, _niya/mode, _niya/plan, _niya/tasks, _niya/btw, _niya/search_sessions.
             client.send({"jsonrpc": "2.0", "id": 40, "method": "session/set_config_option",
                          "params": {"optionId": "security_mode", "value": "yolo"}})
@@ -339,6 +351,21 @@ def main():
                          "params": {"sessionId": session_id}})
             response, _ = wait_response(client, 5)
             assert "result" in response, response
+        finally:
+            stop_client(process)
+
+        # ACP accepts an exact workspace session ID, never a filename or prefix.
+        process, client = start_client(binary, agent, workspace)
+        try:
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                         "params": {"protocolVersion": 1}})
+            wait_response(client, 1)
+            path = next((agent / "sessions").rglob(f"*{session_id}.jsonl"))
+            for i, spec in enumerate([str(path), session_id[:8], session_id], 2):
+                client.send({"jsonrpc": "2.0", "id": i, "method": "session/resume",
+                             "params": {"sessionId": spec, "cwd": str(workspace)}})
+                reply, _ = wait_response(client, i)
+                assert ("result" in reply) == (spec == session_id), reply
         finally:
             stop_client(process)
 

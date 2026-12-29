@@ -88,6 +88,31 @@ suite "Mote & Ris Alignment":
     check "✦ Worked for 1.2s" in t.lines[startIdx]
     check "  │   process line 1" in t.lines[startIdx + 1]
 
+  test "Turn roll-up preserves nested activities, manual choices and subsequent offsets":
+    let t = newTranscript()
+    discard t.beginSegment(segTool)
+    t.addCollapsibleBlock("one", @["read"], @["read files", "a", "b"])
+    t.addLines(@["progress"])
+    t.addCollapsibleBlock("two", @["edit"], @["edit files", "diff"])
+    t.addCollapsibleBlock("later", @["later"], @["later", "details"])
+    check t.toggleCollapsibleAtLine(0)
+    check not t.rollupLinesRange("turn", 0, 5, "closed", "open", minLines = 3)
+    check t.toggleCollapsibleAtLine(0)
+    check t.rollupLinesRange("turn", 0, 3, "closed", "open", minLines = 3)
+    check t.toggleCollapsibleAtLine(0)
+    check t.toggleCollapsibleAtLine(1)
+    check t.toggleCollapsibleAtLine(5)
+    check t.lines[6] == "  │ diff"
+    check t.toggleCollapsibleAtLine(2)
+    check t.lines[4] == "  │ diff"
+    check t.toggleCollapsibleAtLine(0)
+    check t.lines == @["closed", "later"]
+    check t.toggleCollapsibleAtLine(1)
+    check t.toggleCollapsibleAtLine(0)
+    check t.lines[4] == "  │ diff"
+    check t.lines[^1] == "details"
+    check t.lines.len == t.lineSeg.len
+
   test "StreamRedactor redacts chunk-boundary secrets, URL creds, and literal secrets":
     registerLiteralSecret("super-secret-literal-token-999")
     defer: clearLiteralSecrets()

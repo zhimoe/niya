@@ -111,7 +111,7 @@ Set-Location .\niya-windows
 
       <section class="doc-section" id="first-run">
         <h2>First session</h2>
-        <p>Niya can reuse credentials from your Pi configuration. To add an API key, run <code>niya auth login</code> with a provider and enter the key when prompted.</p>
+        <p>To add an API key, run <code>niya auth login</code> with a provider and enter the key when prompted.</p>
         <div class="code-block">
           <div class="code-bar"><span>Shell</span><button type="button" class="copy-button" hidden>Copy</button></div>
           <pre tabindex="0"><code>niya auth login anthropic
@@ -136,7 +136,7 @@ niya</code></pre>
 
       <section class="doc-section" id="configuration">
         <h2>Configuration</h2>
-        <p>Niya uses <code>~/.pi/agent</code> by default (<code>%USERPROFILE%\.pi\agent</code> on Windows). It reads Pi settings, credentials, custom model definitions, and skills. Pass <code>--agent-dir</code> to keep Niya’s configuration separate.</p>
+        <p>Niya uses <code>~/.niya/agent</code> by default (<code>%USERPROFILE%\.niya\agent</code> on Windows). It reads Niya settings, credentials, custom model definitions, and skills. Pass <code>--agent-dir</code> to keep Niya’s configuration separate.</p>
         <dl class="command-list">
           <div><dt><code>settings.json</code></dt><dd>Defaults, permissions, and optional integrations.</dd></div>
           <div><dt><code>models.json</code></dt><dd>Custom providers, endpoints, and model definitions.</dd></div>
@@ -153,7 +153,8 @@ niya</code></pre>
           <pre tabindex="0"><code>niya -p "Summarize @README.md"
 niya --mode json "List the project entry points"</code></pre>
         </div>
-        <p>Point an ACP-compatible editor at <code>niya --acp</code>, use <code>niya --mode rpc</code> for JSONL over stdio, or start a local HTTP and SSE API with <code>niya serve --port 4096</code>. Nim applications can use <code>import niya/sdk</code>.</p>
+        <p>Point an ACP-compatible editor at <code>niya acp</code>, use <code>niya rpc</code> for JSONL over stdio, or start a local HTTP and SSE API with <code>niya serve --port 4096</code>. Nim applications can use <code>import niya/sdk</code>.</p>
+        <p>Set <code>NIYA_HTTP_TOKEN</code> in a second terminal and run <code>niya connect http://127.0.0.1:4096</code>. Add <code>--list</code> to find a session, <code>--session ID</code> to reattach, or <code>-p "Review the current branch"</code> for a single response. Use <code>/detach</code> to keep a turn running on the server.</p>
       </section>
 
       <section class="doc-section" id="reference">

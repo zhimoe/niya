@@ -54,6 +54,10 @@ suite "Embedding SDK":
     let second = newNiyaAgent(opts)
     defer: second.close()
     check second.sessionId != first.sessionId
+    check first.setGoal("tests", verifyCommand = "echo done", maxCycles = 3, maxCostUsd = 0.5)
+    check first.goal()["maxCycles"].getInt == 3
+    check not first.setGoal("invalid", maxCycles = -1)
+    check first.goal()["verifyCommand"].getStr == "echo done"
     let secondReply = second.prompt("again")
     check collectText(secondReply.assistantBlocks) == "hello from sdk"
 
@@ -63,6 +67,14 @@ suite "Embedding SDK":
       if model{"id"}.getStr() == "sdk": found = true
     check found
 
+    var callbackClosed = false
+    discard second.prompt("close from callback", onEvent = proc(ev: NiyaEvent) =
+      if ev.kind == nieRunEnd:
+        expect IOError:
+          discard second.goal()
+        second.close()
+        callbackClosed = true)
+    check callbackClosed
     first.close()
     first.close()
     first.interrupt()

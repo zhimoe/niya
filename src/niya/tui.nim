@@ -16,12 +16,17 @@ type
 
   DockViewport* = ref object
     rt*: AgentRuntime
+    remoteStatus*: EditorStatusInfo
     ed*: InputEditor
     transcript*: Transcript
     followUpKeys: set[KeyKind]
     gitBranch*: string
     workingPhase: string
     workingDetail: string
+    delayedHint: string
+    hintUntil, batchStarted: MonoTime
+    commandLines: int
+    batchActive: bool
     workingStarted: MonoTime
     thoughtStarted: MonoTime
     drawnWorkingTick: int64
@@ -602,6 +607,9 @@ proc viewportCwd(vp: DockViewport): string =
 proc setWorkingStatus(vp: DockViewport, phase = "", detail = "") =
   vp.workingPhase = phase
   vp.workingDetail = detail
+  vp.batchActive = false
+  vp.delayedHint = ""
+  vp.commandLines = 0
 
 const FrameIntervalMs = 17
 
@@ -635,8 +643,7 @@ proc workingTick(vp: DockViewport): int64 =
   if vp.workingPhase == "Thought":
     return (getMonoTime() - vp.thoughtStarted).inMilliseconds div ThinkingFrameMs
   let elapsed = getMonoTime() - vp.workingStarted
-  if vp.workingPhase == "Thinking": elapsed.inMilliseconds div ThinkingFrameMs
-  else: elapsed.inSeconds
+  elapsed.inMilliseconds div ThinkingFrameMs
 
 proc formatWorkingStatus(vp: DockViewport, tick: int64, width: int): string =
   if vp.workingPhase.len == 0:
@@ -646,12 +653,22 @@ proc formatWorkingStatus(vp: DockViewport, tick: int64, width: int): string =
   if vp.workingPhase == "Thought":
     return thoughtCaption(vp.workingDetail, width, tick * ThinkingFrameMs,
       ThinkingFrames[tick mod ThinkingFrames.len])
-  let thinking = vp.workingPhase == "Thinking"
-  let seconds = if thinking: tick * ThinkingFrameMs div 1000 else: tick
-  let mark = if thinking: ThinkingFrames[tick mod ThinkingFrames.len] else: "·"
+  let now = getMonoTime()
+  let seconds = if vp.batchActive: (now - vp.batchStarted).inSeconds
+    else: tick * ThinkingFrameMs div 1000
+  if vp.delayedHint.len > 0 and now >= vp.hintUntil:
+    vp.workingDetail = move(vp.delayedHint)
+    vp.hintUntil = now + initDuration(milliseconds = 550)
+  let heartbeat = if seconds >= 2 and vp.commandLines > 0:
+      " · " & $vp.commandLines & (if vp.commandLines == 1: " line" else: " lines")
+    else: ""
+  let mark = ThinkingFrames[tick mod ThinkingFrames.len]
   let interruptHint = if not activeTurnRunning.load(moAcquire): "" else: " · Esc to interrupt"
-  styleBrand(mark & " " & vp.workingPhase) & styleMuted(" (" & $seconds & "s" & interruptHint & ")" &
+  styleBrand(mark & " " & vp.workingPhase) & styleMuted(" (" & $seconds & "s" & heartbeat & interruptHint & ")" &
     (if vp.workingDetail.len > 0: " · " & vp.workingDetail else: ""))
+
+proc currentWorkingStatus*(vp: DockViewport, width = 100): string =
+  vp.formatWorkingStatus(vp.workingTick(), width)
 
 proc printAboveDock*(vp: DockViewport, text: string)
 
@@ -955,10 +972,14 @@ proc paintScreen(vp: DockViewport) =
     vp.drawnShellTaskCount = rt.shellTasks.runningCount()
     vp.nextShellTaskPaint = getMonoTime() + initDuration(milliseconds = 150)
   else:
-    let snap = rt.statusSnapshot()
-    vp.contextPct = snap.contextPct
-    var status = buildEditorStatus(rt, vp.gitBranch, vp.formatWorkingStatus(tick, min(cols - 1, 300) - 2),
-      snap.contextPct)
+    let working = vp.formatWorkingStatus(tick, min(cols - 1, 300) - 2)
+    var status = vp.remoteStatus
+    if rt.isNil:
+      status.workingStatus = working
+    else:
+      let snap = rt.statusSnapshot()
+      vp.contextPct = snap.contextPct
+      status = buildEditorStatus(rt, vp.gitBranch, working, snap.contextPct)
     vp.drawnShellTaskCount = status.runningShellTasks
     status.attachmentRows = vp.draftAttachmentRows(min(cols - 1, 300), min(7, rows div 3))
     status.queuedMessages.add(vp.queuedShellCommands)
@@ -1027,7 +1048,7 @@ proc redrawDock*(vp: DockViewport, commitLinesFirst: openArray[string] = []) =
 proc refreshWorkingPaint(vp: DockViewport) =
   if terminalSize() != vp.drawnSize or
       (vp.workingPhase.len > 0 and vp.workingTick() != vp.drawnWorkingTick) or
-      vp.rt.shellTasks.runningCount() != vp.drawnShellTaskCount or
+      (not vp.rt.isNil and vp.rt.shellTasks.runningCount() != vp.drawnShellTaskCount) or
       (vp.shellTasksOpen and getMonoTime() >= vp.nextShellTaskPaint):
     vp.redrawDock()
   vp.flushPaint()
@@ -1048,7 +1069,7 @@ proc resumeDock*(vp: DockViewport) =
     return
   ensureWindowsVtOutput()
   vp.suspended = false
-  vp.gitBranch = detectGitBranch(vp.rt.cfg.cwd)
+  if not vp.rt.isNil: vp.gitBranch = detectGitBranch(vp.rt.cfg.cwd)
   vp.drawnFrame.setLen(0)
   vp.redrawDock()
   vp.flushPaint(immediate = true)
@@ -1167,7 +1188,7 @@ proc handleDockKey(vp: DockViewport, ev: KeyEvent,
       vp.preview.closePreview()
       vp.mouseSelection = none(ScreenSelection)
       return none(EditorOutcome)
-    if shellPrefixLen(vp.ed.currentText()) == 0:
+    if not vp.rt.isNil and shellPrefixLen(vp.ed.currentText()) == 0:
       let pathKeys = vp.collectDroppedPathKeys(ev)
       if ev.kind == kkPaste or pathKeys.len > 1:
         var pasted = ev.text
@@ -1238,7 +1259,7 @@ proc handleDockKey(vp: DockViewport, ev: KeyEvent,
             if clickCandidate:
               if vp.selectingHistory and pointRaw.row < vp.drawnFrame.len:
                 let urlOpt = hyperlinkAtColumn(vp.drawnFrame[pointRaw.row], pointRaw.col)
-                if urlOpt.isSome and urlOpt.get.startsWith("file://"):
+                if not vp.rt.isNil and urlOpt.isSome and urlOpt.get.startsWith("file://"):
                   let cwd = viewportCwd(vp)
                   if vp.preview.openPreviewUrl(urlOpt.get, cwd):
                     vp.paintPending = true
@@ -1288,6 +1309,42 @@ proc handleDockKey(vp: DockViewport, ev: KeyEvent,
     vp.drawnFrame.setLen(0)
     return none(EditorOutcome)
   vp.ed.handleKeyEvent(ev)
+
+proc startRemoteDock*(ed: InputEditor, status: EditorStatusInfo, fullScreen: bool): DockViewport =
+  ## A remote client has no local AgentRuntime, file picker, or shell.
+  installCtrlCHandler()
+  result = DockViewport(ed: ed, remoteStatus: status, transcript: newTranscript(),
+    preview: newFilePreviewState(), attachmentIndex: -1, fullScreen: fullScreen)
+  if fullScreen:
+    enterFullScreen()
+    enterRawTerminalMode()
+
+proc endRemoteDock*(vp: DockViewport) =
+  if vp.fullScreen:
+    vp.suspendDock()
+    exitFullScreen()
+    exitRawTerminalMode()
+
+proc remoteWorking*(vp: DockViewport, busy: bool) =
+  activeTurnRunning.store(busy, moRelease)
+  if busy:
+    vp.workingStarted = getMonoTime()
+    vp.setWorkingStatus("Thinking")
+  else:
+    vp.setWorkingStatus()
+  vp.redrawDock()
+
+proc remoteExitRequested*(): bool = sigintExitRequested.load(moAcquire)
+proc remoteAbortRequested*(): bool = sigintAbortRequested.exchange(false, moAcquireRelease)
+
+proc pollRemoteInput*(vp: DockViewport, timeoutMs: int, busy: bool): Option[EditorOutcome] =
+  vp.refreshWorkingPaint()
+  let key = vp.pollDockKey(timeoutMs)
+  if key.isNone: return
+  if busy and key.get.kind in {kkEscape, kkCtrlC}:
+    return some(EditorOutcome(kind: eokCancel))
+  result = vp.handleDockKey(key.get)
+  vp.redrawDock()
 
 proc printAboveDock*(vp: DockViewport, lines: openArray[string]) =
   ## Commit one or more rendered rows into the transcript as a notice block.
@@ -1535,7 +1592,7 @@ type
     kind: ToolActivityKind
     id: string
     calls: seq[ToolDisplay]
-    details: seq[string]
+    details, failures: seq[string]
     failedCount: int
 
 proc activityKind(name: string): ToolActivityKind =
@@ -1726,7 +1783,10 @@ proc addToolActivity(t: Transcript, group: var ToolActivityGroup, id, entryId: s
     if output.isError:
       let firstErr = oneLine(collectText(output.content))
       if firstErr.len > 0:
-        collapsedRows.add("    " & styleError("⎿ ✗ " & call.name & ": " & truncateVisible(firstErr, max(20, cols - 20))))
+        if group.failures.len >= 2: group.failures.delete(0)
+        group.failures.add("    " & styleError("⎿ " & oneLine(call.name) & ": " &
+          truncateVisible(firstErr, max(20, cols - 20))))
+    collapsedRows.add(group.failures)
     if t.updateLastCollapsibleBlock(group.id, collapsedRows,
         @[heading & styleHint(" (click / Ctrl+O to collapse)")] & group.details):
       return
@@ -1738,20 +1798,55 @@ proc addToolActivity(t: Transcript, group: var ToolActivityGroup, id, entryId: s
   t.addCollapsibleBlock(blockId, @[heading & styleHint(" (click / Ctrl+O to expand)")],
     @[heading & styleHint(" (click / Ctrl+O to collapse)")] & itemLines)
 
-proc restoreTranscript*(vp: DockViewport, banner: openArray[string] = []) =
+type TurnActivity = object
+  start, finalStart, failures: int
+  names: seq[string]
+
+proc rollupActivity(t: Transcript, activity: TurnActivity, elapsedMs = -1'i64) =
+  if activity.failures > 0 or activity.names.len == 0: return
+  let first = activity.start - t.prunedLines
+  let past = activity.finalStart - t.prunedLines
+  if first < 0 or past > t.lines.len or past - first < 8: return
+  var reads, searches, edits, commands, other = 0
+  for name in activity.names:
+    case name
+    of "read": inc reads
+    of "grep", "find", "ls": inc searches
+    of "edit", "write", "apply_patch", "delete_file", "move_file": inc edits
+    of "bash", "powershell": inc commands
+    else: inc other
+  var parts: seq[string]
+  if reads > 0: parts.add("read " & counted(reads, "file", "files"))
+  if searches > 0: parts.add(counted(searches, "search", "searches"))
+  if edits > 0: parts.add(counted(edits, "edit", "edits"))
+  if commands > 0: parts.add("ran " & counted(commands, "command", "commands"))
+  if other > 0: parts.add(counted(other, "tool call", "tool calls"))
+  var label = "Worked"
+  if elapsedMs >= 0:
+    let duration = if elapsedMs >= 60_000:
+        $(elapsedMs div 60_000) & "m " & $(elapsedMs div 1000 mod 60) & "s"
+      else: $(elapsedMs div 1000) & "." & $(elapsedMs div 100 mod 10) & "s"
+    label.add(" for " & duration)
+  label.add(" · " & parts.join(", "))
+  discard t.rollupLinesRange("turn:" & $activity.start, first, past,
+    "  " & styleMuted("✧ " & label) & styleHint(" (click / Ctrl+O)"),
+    "  " & styleBrand("✦ " & label) & styleHint(" (click to collapse)"))
+
+proc restoreEntries(vp: DockViewport, branchEntries: openArray[SessionEntry],
+                    banner: openArray[string], hideThinking: bool) =
   let (cols, _) = terminalSize()
   if not vp.preview.isNil:
     vp.preview.closePreview()
   vp.transcript = newTranscript()
   vp.activeTailLines.setLen(0)
   vp.clearDraftImages()
-  let branchEntries = vp.rt.session.activeBranchEntries()
+  var activity: TurnActivity
   vp.bannerActive = banner.len > 0 and branchEntries.len == 0
   if vp.bannerActive:
     vp.transcript.addLines(banner)
   var pending: OrderedTable[string, ToolDisplay]
   var group: ToolActivityGroup
-  let cwd = vp.rt.cfg.cwd
+  let cwd = viewportCwd(vp)
   for entry in branchEntries:
     if entry.kind == sekCompaction:
       discard vp.transcript.beginSegment(segNotice, "Context compacted", entry.id)
@@ -1771,9 +1866,11 @@ proc restoreTranscript*(vp: DockViewport, banner: openArray[string] = []) =
       discard vp.transcript.beginSegment(segUser, promptTitle(text), entry.id,
         prompt = promptEchoText(text))
       vp.transcript.addLines(renderUserPromptBlock(text, cols))
+      activity = TurnActivity(start: vp.transcript.prunedLines + vp.transcript.lines.len)
+      group = ToolActivityGroup()
     of mrAssistant:
       let thinking = stripAnsi(collectThinking(msg.assistantBlocks))
-      if thinking.strip().len > 0 and not vp.rt.cfg.settings.hideThinkingBlock:
+      if thinking.strip().len > 0 and not hideThinking:
         if vp.fullScreen:
           vp.transcript.addThought(thinking, cols, entryId = entry.id)
         else:
@@ -1781,6 +1878,10 @@ proc restoreTranscript*(vp: DockViewport, banner: openArray[string] = []) =
           vp.transcript.addLines(renderThinkingLines(thinking, cols) & @[""])
       let text = stripAnsi(collectText(msg.assistantBlocks))
       if text.len > 0:
+        if vp.fullScreen and msg.stopReason == srStop and collectToolCalls(msg.assistantBlocks).len == 0:
+          activity.finalStart = vp.transcript.prunedLines + vp.transcript.lines.len
+          vp.transcript.rollupActivity(activity)
+          activity = TurnActivity(start: vp.transcript.prunedLines + vp.transcript.lines.len)
         discard vp.transcript.beginSegment(segAssistant, msg.model, entry.id)
         vp.transcript.addLines(indentLines(renderMarkdown(text, max(20, cols - 4), cwd)) & @[""])
       for call in collectToolCalls(msg.assistantBlocks):
@@ -1791,6 +1892,8 @@ proc restoreTranscript*(vp: DockViewport, banner: openArray[string] = []) =
     of mrToolResult:
       let call = pending.getOrDefault(msg.toolCallId, ToolDisplay(name: msg.toolName))
       pending.del(msg.toolCallId)
+      activity.names.add(call.name)
+      if msg.isError: inc activity.failures
       vp.transcript.addToolActivity(group, msg.toolCallId, entry.id, call,
         ToolOutput(content: msg.resultBlocks, isError: msg.isError, diff: msg.diff), cols, vp.fullScreen)
     of mrSystem:
@@ -1800,6 +1903,16 @@ proc restoreTranscript*(vp: DockViewport, banner: openArray[string] = []) =
     vp.transcript.addLines(["  " & styleMuted("· ") & toolCaption(oneLine(call.name), oneLine(call.args))])
   if vp.fullScreen: vp.redrawDock()
   else: vp.redrawDock(vp.transcript.lines)
+
+proc restoreTranscript*(vp: DockViewport, banner: openArray[string] = []) =
+  vp.restoreEntries(vp.rt.session.activeBranchEntries(), banner, vp.rt.cfg.settings.hideThinkingBlock)
+
+proc restoreRemoteMessages*(vp: DockViewport, messages: JsonNode) =
+  var entries: seq[SessionEntry]
+  for node in messages:
+    let msg = parseAgentMessage(node)
+    if msg.isSome: entries.add(SessionEntry(kind: sekMessage, message: msg.get))
+  vp.restoreEntries(entries, [], false)
 
 type ConversationSearchItem* = object
   entryId*: string
@@ -1979,16 +2092,39 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
   # Docked TUI streaming printer: streams rendered Markdown & tool calls above the fixed bottom input bar
   var thinkingBuf = ""
   var inText = false
-  var pending: Table[string, ToolDisplay]
+  var pending: OrderedTable[string, ToolDisplay]
   var group: ToolActivityGroup
   var firstTurnSegment = 0
-  var runProcessStartAbs = -1
-  var runFinalAssistantAbs = -1
-  var runToolCallCount = 0
-  var runFailedToolCount = 0
+  var activity: TurnActivity
+  var batchTotal = 0
   var runWallStarted = getMonoTime()
   let streamCwd = viewportCwd(vp)
   var mdStream = newStreamMarkdownRenderer(0, streamCwd)
+
+  proc showBatch() =
+    if pending.len == 0:
+      vp.setWorkingStatus("Thinking")
+      return
+    var label, hint: string
+    for _, tool in pending.pairs:
+      label = runningToolLabel(tool.name)
+      hint = truncateVisible(oneLine(tool.args), 72)
+      break
+    if batchTotal > 1:
+      label.add(" (" & $(batchTotal - pending.len) & "/" & $batchTotal & " done)")
+    let now = getMonoTime()
+    if not vp.batchActive:
+      vp.batchActive = true
+      vp.batchStarted = now
+      vp.hintUntil = now
+      vp.commandLines = 0
+    vp.workingPhase = label
+    if now >= vp.hintUntil or vp.workingDetail.len == 0:
+      vp.workingDetail = hint
+      vp.delayedHint = ""
+      vp.hintUntil = now + initDuration(milliseconds = 550)
+    else:
+      vp.delayedHint = hint
 
   proc flushThinkingAboveDock(cols: int) =
     if thinkingBuf.len == 0: return
@@ -2016,16 +2152,14 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
 
     case ev.kind
     of aekRunStart:
-      runProcessStartAbs = vp.transcript.prunedLines + vp.transcript.lines.len
-      runFinalAssistantAbs = -1
-      runToolCallCount = 0
-      runFailedToolCount = 0
+      activity = TurnActivity(start: vp.transcript.prunedLines + vp.transcript.lines.len)
       runWallStarted = getMonoTime()
       vp.setWorkingStatus("Thinking")
 
     of aekMessage:
       let current = vp.transcript.currentSegment()
       if ev.observedMessage.role == mrUser:
+        activity = TurnActivity(start: vp.transcript.prunedLines + vp.transcript.lines.len)
         if vp.transcript.segments[current].kind == segUser and vp.transcript.segments[current].entryId.len == 0:
           vp.transcript.segments[current].entryId = ev.observedEntryId
         vp.redrawDock()
@@ -2059,8 +2193,9 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
       of sekTextDelta:
         flushThinkingAboveDock(cols)
         if not inText:
-          runFinalAssistantAbs = vp.transcript.prunedLines + vp.transcript.lines.len
-          discard vp.transcript.beginSegment(segAssistant, vp.rt.currentModel.id)
+          activity.finalStart = vp.transcript.prunedLines + vp.transcript.lines.len
+          discard vp.transcript.beginSegment(segAssistant,
+            if vp.rt.isNil: vp.remoteStatus.modelLabel else: vp.rt.currentModel.id)
         inText = true
         vp.setWorkingStatus("Generating")
         let (committed, activeTail) = mdStream.stepStreamMarkdown(sev.textDelta,
@@ -2107,28 +2242,27 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
         flushTextAboveDock()
       let cwd = if vp.rt.isNil: "" else: vp.rt.cfg.cwd
       let args = summarizeToolArgs(ev.toolName, ev.toolArgs, cwd)
+      if pending.len == 0: batchTotal = 0
+      if ev.toolCallId notin pending: inc batchTotal
       pending[ev.toolCallId] = ToolDisplay(name: ev.toolName, args: args)
-      let totalInFlight = pending.len
-      let label = if totalInFlight > 1:
-          runningToolLabel(ev.toolName) & " (" & $totalInFlight & " running)"
-        else:
-          runningToolLabel(ev.toolName)
-      vp.setWorkingStatus(label, truncateVisible(oneLine(args), 72))
+      showBatch()
       vp.redrawDock()
 
+    of aekToolUpdate:
+      if ev.updateToolCallId in pending and activityKind(ev.updateToolName) == activityCommand:
+        # Updates contain cumulative, bounded output. Never count the same line twice.
+        let lines = ev.partialOutput.count('\n') +
+          int(ev.partialOutput.len > 0 and not ev.partialOutput.endsWith("\n"))
+        vp.commandLines = max(vp.commandLines, lines)
+
     of aekToolEnd:
-      inc runToolCallCount
-      if ev.toolOutput.isError:
-        inc runFailedToolCount
-      runFinalAssistantAbs = -1
+      activity.names.add(ev.endToolName)
+      if ev.toolOutput.isError: inc activity.failures
+      activity.finalStart = -1
       let call = pending.getOrDefault(ev.endToolCallId, ToolDisplay(name: ev.endToolName))
       pending.del(ev.endToolCallId)
       vp.transcript.addToolActivity(group, ev.endToolCallId, "", call, ev.toolOutput, cols, expandable = true)
-      if pending.len > 0:
-        for _, rem in pending.pairs:
-          vp.setWorkingStatus(runningToolLabel(rem.name) & " (" & $pending.len & " running)",
-            truncateVisible(oneLine(rem.args), 72))
-          break
+      showBatch()
       vp.redrawDock()
 
     of aekCompaction:
@@ -2158,21 +2292,8 @@ proc makeInteractiveEventPrinter*(hideThinking: bool, vp: DockViewport = nil): A
       flushThinkingAboveDock(cols)
       vp.setWorkingStatus()
       vp.activeTailLines.setLen(0)
-      if vp.fullScreen and ev.finalMessage.stopReason == srStop and runToolCallCount > 0 and
-          runFailedToolCount == 0 and runProcessStartAbs >= 0 and runFinalAssistantAbs > runProcessStartAbs:
-        let sIdx = runProcessStartAbs - vp.transcript.prunedLines
-        let eIdx = runFinalAssistantAbs - vp.transcript.prunedLines
-        if sIdx >= 0 and eIdx <= vp.transcript.lines.len and eIdx - sIdx >= 8:
-          let elapsedMs = max(0'i64, (getMonoTime() - runWallStarted).inMilliseconds)
-          let durStr = if elapsedMs >= 60_000:
-              $(elapsedMs div 60_000) & "m " & $(elapsedMs div 1000 mod 60) & "s"
-            else:
-              $(elapsedMs div 1000) & "." & $(elapsedMs div 100 mod 10) & "s"
-          let summary = "Worked for " & durStr & " · " & counted(runToolCallCount, "tool call", "tool calls")
-          let collapsed = "  " & styleMuted("✧ " & summary) & styleHint(" (click / Ctrl+O)")
-          let expanded = "  " & styleBrand("✦ " & summary) & styleHint(" (click to collapse)")
-          discard vp.transcript.rollupLinesRange("turn:" & $runProcessStartAbs, sIdx, eIdx,
-            collapsed, expanded, minLines = 8)
+      if vp.fullScreen and ev.finalMessage.stopReason == srStop:
+        vp.transcript.rollupActivity(activity, (getMonoTime() - runWallStarted).inMilliseconds)
       if ev.finalMessage.stopReason in {srLength, srTurnLimit, srToolUse, srBudgetLimit, srTimeout, srSchemaError}:
         discard vp.transcript.beginSegment(segNotice)
         vp.redrawDock(@["  " & styleWarning(runStopMessage(ev.finalMessage, ev.totalTurns))])
@@ -2340,9 +2461,9 @@ proc interactiveProjectTrustPrompt*(projectPath: string): Option[tuple[trusted: 
   let ans = promptQuestionWidget(AskQuestionItem(
     id: "project_trust",
     header: "Security",
-    question: "Trust project configuration (.pi / .agents/skills) in " & projectPath & "?",
+    question: "Trust project configuration (.niya / .agents/skills) in " & projectPath & "?",
     options: @[
-      QuestionOption(label: "Trust and remember", description: "Save trust decision in ~/.pi/agent/trust.json"),
+      QuestionOption(label: "Trust and remember", description: "Save trust decision in ~/.niya/agent/trust.json"),
       QuestionOption(label: "Trust for this session only", description: "Load project resources once without saving"),
       QuestionOption(label: "Do not trust (Recommended for unknown repos)", description: "Skip project settings, MCP servers, prompts, and skills")
     ],
@@ -3493,7 +3614,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
   else:
     banner.add("  " & bannerTitle)
     banner.add(wrapAnsiText(styleText(bannerSlogan), bannerWidth, firstIndent = "    ", contIndent = "    "))
-  banner.add(wrapAnsiText(styleMuted("Inspired by Pi · works out of the box with Pi config."),
+  banner.add(wrapAnsiText(styleMuted("Use /login to configure a provider · /help for commands."),
                    bannerWidth, firstIndent = "    ", contIndent = "    "))
   banner.add("")
   banner.add(bannerRow("Model", modelText))
@@ -4186,6 +4307,8 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
             loginStatus = psDone
           else:
             loginStatus = psIdle
+        except CatchableError as e:
+          savedMsg = "  " & styleWarning("Login failed: " & oneLine(e.msg))
         finally:
           programStatus.report(loginStatus)
           resumeEditor()
@@ -4193,15 +4316,19 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           vp.printAboveDock(savedMsg)
       of "/logout":
         let prov = if arg.len > 0: arg else: rt.currentModel.provider
-        if removeStoredCredential(rt.cfg.agentDir, prov):
-          rt.cfg.auth.del(prov)
-          ed.modelItems = buildModelAutocompleteItems(rt)
-          vp.printAboveDock("  " & styleSuccess("✓ Removed stored credential for '" & prov & "'"))
-        else:
-          vp.printAboveDock("  " & styleBrand("No stored credential in auth.json for '" & prov & "'"))
+        try:
+          if removeStoredCredential(rt.cfg.agentDir, prov):
+            rt.cfg.auth.del(prov)
+            rt.refreshStatusSnapshot()
+            ed.modelItems = buildModelAutocompleteItems(rt)
+            vp.printAboveDock("  " & styleSuccess("✓ Removed stored credential for '" & prov & "'"))
+          else:
+            vp.printAboveDock("  " & styleBrand("No stored credential in auth.json for '" & prov & "'"))
+        except CatchableError as e:
+          vp.printAboveDock("  " & styleWarning("Logout failed: " & oneLine(e.msg)))
       of "/skills":
         if rt.skills.len == 0:
-          vp.printAboveDock("  " & styleMuted("No skills discovered (~/.pi/agent/skills, ~/.agents/skills, .pi/skills)."))
+          vp.printAboveDock("  " & styleMuted("No skills discovered (~/.niya/agent/skills, ~/.agents/skills, .niya/skills)."))
         else:
           var lines: seq[string] = @[]
           for sk in rt.skills:
@@ -4211,7 +4338,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           vp.printAboveDock(lines)
       of "/prompts":
         if rt.promptTemplates.len == 0:
-          vp.printAboveDock("  " & styleMuted("No prompt templates discovered (~/.pi/agent/prompts, .pi/prompts)."))
+          vp.printAboveDock("  " & styleMuted("No prompt templates discovered (~/.niya/agent/prompts, .niya/prompts)."))
         else:
           var lines: seq[string] = @[]
           for tpl in rt.promptTemplates:
@@ -4248,7 +4375,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           except CatchableError as e:
             vp.printAboveDock("  " & styleError(e.msg))
         elif rt.mcpManager.servers.len == 0:
-          vp.printAboveDock("  " & styleMuted("No MCP servers configured (~/.pi/agent/mcp.json or .pi/mcp.json)."))
+          vp.printAboveDock("  " & styleMuted("No MCP servers configured (~/.niya/agent/mcp.json or .niya/mcp.json)."))
         else:
           var lines: seq[string] = @[]
           for sname, sess in rt.mcpManager.servers.pairs:

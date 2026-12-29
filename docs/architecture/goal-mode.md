@@ -42,6 +42,10 @@ Goal Mode 把一个“完成条件”绑定到会话，并在每轮结束时用�
 
 检查记录最多保留 50 条。
 
+## 多端参数
+
+RPC `set_goal`、ACP `_niya/goal` 的 set 操作和 HTTP `POST /v1/sessions/{id}/goal` 使用相同字段。可传 `{"goal":"修复测试","verifyCommand":"nimble test","maxCycles":4,"maxCostUsd":2.0}`。SDK 的 setGoal 使用同名可选参数。轮次范围 1–30，默认 8。费用上限为非负有限数，默认 0 表示不设上限。非法参数不会替换已有目标。验证命令使用运行时 bash 工具，受当前权限、工具可用性和进程沙箱控制。
+
 ## 生命周期
 
 1. `/goal <text>` 或 `niya --goal <text>` 写入 goal 状态，`startEntryId` 指向当前 leaf。

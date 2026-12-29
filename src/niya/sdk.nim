@@ -1,5 +1,6 @@
 # Stable embedding facade. Do not import internal agent/session/tui modules directly.
 
+from ./goal import GoalDefaultMaxCycles
 import std/[atomics, json, locks, options, os, strutils]
 import ./[types, config, trust, provider, session, agent, runtime_factory,
           rewind, session_ops, browser]
@@ -58,10 +59,9 @@ type
     busy: bool
     closed: Atomic[bool]
 
-proc `=destroy`(l: OwnedLock) =
+proc `=destroy`(l: var OwnedLock) =
   if l.initialized:
-    var raw = l.raw
-    deinitLock(raw)
+    deinitLock(l.raw)
 
 proc `=copy`(dest: var OwnedLock, src: OwnedLock) {.error.}
 
@@ -155,6 +155,17 @@ proc newNiyaAgent*(opts: NiyaAgentOptions): NiyaAgent =
     session.close()
     raise
 
+proc releaseOperation(a: NiyaAgent) =
+  var pending: RuntimeBundle
+  withLock a.stateLock.raw:
+    a.busy = false
+    a.currentAbort = nil
+    if a.closed.load(moAcquire):
+      pending = a.bundle
+      a.bundle = nil
+  if not pending.isNil:
+    pending.close()
+
 proc prompt*(a: NiyaAgent, text: string, onEvent: NiyaEventCallback = nil,
              abort: AbortFlag = nil, images: seq[ContentBlock] = @[]): AgentMessage =
   ## Run one blocking turn. `onEvent` runs on the calling thread.
@@ -174,11 +185,7 @@ proc prompt*(a: NiyaAgent, text: string, onEvent: NiyaEventCallback = nil,
   a.currentAbort = runAbort
   runBundle = a.bundle
   release(a.stateLock.raw)
-  defer:
-    acquire(a.stateLock.raw)
-    a.busy = false
-    a.currentAbort = nil
-    release(a.stateLock.raw)
+  defer: releaseOperation(a)
   let mapper = proc(ev: AgentEvent) =
     if onEvent.isNil:
       return
@@ -199,35 +206,16 @@ proc interrupt*(a: NiyaAgent) =
 proc close*(a: NiyaAgent) =
   if a.isClosed():
     return
-  var toClose: RuntimeBundle = nil
-  var waitAbort: AbortFlag = nil
-  acquire(a.stateLock.raw)
-  if a.closed.load(moAcquire):
-    release(a.stateLock.raw)
-    return
-  if a.busy:
-    waitAbort = a.currentAbort
-    release(a.stateLock.raw)
-    if not waitAbort.isNil:
-      waitAbort.aborted = true
-    # Wait briefly for an active prompt to unwind before releasing its bundle.
-    for _ in 0 ..< 500:
-      acquire(a.stateLock.raw)
-      let stillBusy = a.busy
-      release(a.stateLock.raw)
-      if not stillBusy:
-        break
-      sleep(10)
-    acquire(a.stateLock.raw)
-    if a.closed.load(moAcquire) or a.busy:
-      release(a.stateLock.raw)
-      return
-  a.closed.store(true, moRelease)
-  toClose = a.bundle
-  a.bundle = nil
-  release(a.stateLock.raw)
-  if not toClose.isNil:
-    toClose.close()
+  # A callback can close its own agent. Never wait for the calling operation.
+  var pending: RuntimeBundle
+  withLock a.stateLock.raw:
+    if a.closed.exchange(true, moAcquireRelease): return
+    if a.busy:
+      if not a.currentAbort.isNil: a.currentAbort.aborted = true
+    else:
+      pending = a.bundle
+      a.bundle = nil
+  if not pending.isNil: pending.close()
 
 template acquireIdleBundle(a: NiyaAgent, runBundle: untyped, body: untyped) =
   if a.isClosed():
@@ -243,10 +231,7 @@ template acquireIdleBundle(a: NiyaAgent, runBundle: untyped, body: untyped) =
   a.busy = true
   runBundle = a.bundle
   release(a.stateLock.raw)
-  defer:
-    acquire(a.stateLock.raw)
-    a.busy = false
-    release(a.stateLock.raw)
+  defer: releaseOperation(a)
   body
 
 proc sessionId*(a: NiyaAgent): string =
@@ -287,10 +272,11 @@ proc setThinking*(a: NiyaAgent, level: ThinkingLevel) =
   acquireIdleBundle(a, b):
     b.rt.switchThinkingLevel(clampThinkingLevel(b.rt.currentModel, level))
 
-proc setGoal*(a: NiyaAgent, text: string, verifierModel = ""): bool =
+proc setGoal*(a: NiyaAgent, text: string, verifierModel = "", verifyCommand = "",
+              maxCycles = GoalDefaultMaxCycles, maxCostUsd = 0.0): bool =
   ## Arm a verified goal; the next prompt and later turns run the verifier.
   acquireIdleBundle(a, b):
-    return opSetGoal(b.rt, text, verifierModel).ok
+    return opSetGoal(b.rt, text, verifierModel, verifyCommand, maxCycles, maxCostUsd).ok
 
 proc goal*(a: NiyaAgent): JsonNode =
   ## Return the current goal state, or JSON null when none is set.
@@ -300,6 +286,7 @@ proc goal*(a: NiyaAgent): JsonNode =
   defer: release(a.stateLock.raw)
   if a.closed.load(moAcquire) or a.bundle.isNil:
     return newJNull()
+  if a.busy: raise newException(IOError, "NiyaAgent already has an active turn.")
   opGetGoal(a.bundle.rt)
 
 proc cancelGoal*(a: NiyaAgent) =
@@ -328,6 +315,7 @@ proc listModels*(a: NiyaAgent): JsonNode =
   defer: release(a.stateLock.raw)
   if a.closed.load(moAcquire) or a.bundle.isNil:
     return newJArray()
+  if a.busy: raise newException(IOError, "NiyaAgent already has an active turn.")
   opListModelsJson(a.bundle.rt)
 
 proc rewind*(a: NiyaAgent, entryId: string, files = true, force = false): RewindResult =
@@ -342,6 +330,7 @@ proc securityMode*(a: NiyaAgent): SecurityMode =
   if a.isNil: return smAuto
   acquire(a.stateLock.raw)
   defer: release(a.stateLock.raw)
+  if a.busy: raise newException(IOError, "NiyaAgent already has an active turn.")
   if a.closed.load(moAcquire) or a.bundle.isNil or a.bundle.rt.security.isNil: smAuto
   else: a.bundle.rt.security.mode
 
@@ -355,6 +344,7 @@ proc planMode*(a: NiyaAgent): bool =
   if a.isNil: return false
   acquire(a.stateLock.raw)
   defer: release(a.stateLock.raw)
+  if a.busy: raise newException(IOError, "NiyaAgent already has an active turn.")
   if a.closed.load(moAcquire) or a.bundle.isNil: false
   else: a.bundle.rt.planMode
 
@@ -367,6 +357,7 @@ proc plan*(a: NiyaAgent): JsonNode =
   acquire(a.stateLock.raw)
   defer: release(a.stateLock.raw)
   if a.closed.load(moAcquire) or a.bundle.isNil: return newJNull()
+  if a.busy: raise newException(IOError, "NiyaAgent already has an active turn.")
   opGetPlan(a.bundle.rt)
 
 proc approvePlan*(a: NiyaAgent): tuple[planText: string, version: int, prompt: string] =
@@ -451,6 +442,7 @@ proc browserStatusJson*(a: NiyaAgent): JsonNode =
   defer: release(a.stateLock.raw)
   if a.closed.load(moAcquire) or a.bundle.isNil:
     return newJNull()
+  if a.busy: raise newException(IOError, "NiyaAgent already has an active turn.")
   let cfg = a.bundle.rt.cfg
   browserStatusToJson(browserStatus(cfg.agentDir, cfg.settings.browser))
 

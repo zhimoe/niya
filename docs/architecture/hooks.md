@@ -22,22 +22,22 @@ v1 不做：
 
 ## 配置
 
-放在用户级 `~/.pi/agent/settings.json`：
+放在用户级 `~/.niya/agent/settings.json`：
 
 ```json
 {
   "hooks": {
     "user_prompt": [
-      {"command": "~/.pi/hooks/redact-prompt.sh", "timeout_ms": 10000}
+      {"command": "~/.niya/hooks/redact-prompt.sh", "timeout_ms": 10000}
     ],
     "before_tool": [
-      {"matcher": "bash,powershell", "command": "~/.pi/hooks/check-command.sh"}
+      {"matcher": "bash,powershell", "command": "~/.niya/hooks/check-command.sh"}
     ],
     "after_tool": [
-      {"matcher": "write,edit", "command": "~/.pi/hooks/format.sh"}
+      {"matcher": "write,edit", "command": "~/.niya/hooks/format.sh"}
     ],
     "stop": [
-      {"command": "~/.pi/hooks/test.sh", "timeout_ms": 300000}
+      {"command": "~/.niya/hooks/test.sh", "timeout_ms": 300000}
     ]
   }
 }
@@ -45,7 +45,7 @@ v1 不做：
 
 `matcher` 是逗号分隔的工具名，支持末尾 `*`；空或 `*` 匹配全部。默认超时 60 秒，最大 600 秒。
 
-项目级 `.pi/settings.json` 中的 hooks 只有在项目受信任且用户级设置显式开启 `hooks.allowProject` 时才加载。项目不能通过自己的配置打开这个开关。
+项目级 `.niya/settings.json` 中的 hooks 只有在项目受信任且用户级设置显式开启 `hooks.allowProject` 时才加载。项目不能通过自己的配置打开这个开关。
 
 ## 调用协议
 

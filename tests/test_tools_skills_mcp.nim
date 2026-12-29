@@ -569,7 +569,7 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
     let agentDir = root / "agent"
     let ws = root / "ws"
     createDir(agentDir / "skills" / "nim-style")
-    createDir(ws / ".pi" / "skills" / "deploy-only")
+    createDir(ws / ".niya" / "skills" / "deploy-only")
     defer: removeDir(root)
 
     writeFile(agentDir / "skills" / "nim-style" / "SKILL.md", """---
@@ -578,7 +578,7 @@ description: Idiomatic Nim 2.4 style rules and memory management guidance.
 ---
 Always prefer tagged object variants and explicit error handling.""")
 
-    writeFile(ws / ".pi" / "skills" / "deploy-only" / "SKILL.md", """---
+    writeFile(ws / ".niya" / "skills" / "deploy-only" / "SKILL.md", """---
 name: deploy-only
 description: Production deployment checklist.
 disable-model-invocation: true
@@ -702,7 +702,8 @@ for raw in sys.stdin:
         send({
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {"resources": [{"uri": "memo://welcome", "name": "Welcome Memo"}]}
+            "result": {"resources": [{"uri": "memo://second" if msg.get("params", {}).get("cursor") else "memo://welcome",
+                                      "name": "Memo"}], "nextCursor": "repeat"}
         })
     elif method == "resources/templates/list":
         send({
@@ -760,8 +761,24 @@ for raw in sys.stdin:
       let ctx = ToolContext(cwd: ws, settings: cfg.settings, security: newSecurityPolicy(ws, agentDir), abort: newAbortFlag())
       attachMcpManager(ctx, mgr)
       check mgr.servers["demo-srv"].supportsToolsListChanged
+      ctx.security.mode = smYolo
+      ctx.security.rules.ask = @["mcp(mcp__demo_srv__*)"]
+      ctx.security.rules.deny = @["mcp__demo_srv__add_numbers"]
+      let sumArgs = %*{"a": 19, "b": 23}
+      check "deny rule" in collectText(toolReg.invokeTool("mcp__demo_srv__add_numbers", sumArgs, ctx).content)
+      ctx.security.rules.deny = @[]
+      check toolReg.invokeTool("mcp__demo_srv__add_numbers", sumArgs, ctx).isError
+      var approvals = 0
+      ctx.security.prompt = proc(action: PermissionAction, target, reason: string): PermissionDecision =
+        inc approvals
+        pdAllow
       let sumOut = toolReg.invokeTool("mcp__demo_srv__add_numbers", %*{ "a": 19, "b": 23 }, ctx)
       check not sumOut.isError
+      check approvals == 1
+      ctx.security.prompt = nil
+      check toolReg.invokeTool("mcp__demo_srv__add_numbers", sumArgs, ctx).isError
+      ctx.security.rules.ask = @[]
+      ctx.security.mode = smAuto
       let sumText = collectText(sumOut.content)
       check "sum=42" in sumText
       check "\"sum\":42" in sumText
@@ -793,6 +810,9 @@ for raw in sys.stdin:
       check not resources.isError
       let resListOut = toolReg.invokeTool("list_mcp_resources", %*{}, ctx)
       check "memo://welcome" in collectText(resListOut.content)
+      check collectText(resListOut.content).count("memo://second") == 1
+      let resumed = toolReg.invokeTool("list_mcp_resources", %*{"cursor": "repeat"}, ctx)
+      check collectText(resumed.content).count("memo://second") == 1
       let resReadOut = toolReg.invokeTool("read_mcp_resource", %*{ "server": "demo-srv", "uri": "memo://welcome" }, ctx)
       check collectText(resReadOut.content) == "Hello from MCP resource!"
       let tplSearch = toolReg.invokeTool("tool_search", %*{"query": "resource templates"}, ctx)

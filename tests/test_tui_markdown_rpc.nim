@@ -379,6 +379,24 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
     check t.toggleCollapsibleBlock()
     check stripAnsi(t.lines[4]) == "  ✓ Edit · a.nim +2 −1"
 
+  test "Batch progress uses declaration order and failures survive subsequent successes":
+    let t = newTranscript()
+    let vp = DockViewport(transcript: t, fullScreen: true, suspended: true)
+    let emit = makeInteractiveEventPrinter(false, vp)
+    for name in ["first", "missing", "last"]:
+      emit(AgentEvent(kind: aekToolStart, toolCallId: name, toolName: "read", toolArgs: %*{"path":name}))
+    check "0/3 done" in stripAnsi(vp.currentWorkingStatus())
+    check "first" in stripAnsi(vp.currentWorkingStatus())
+    emit(AgentEvent(kind: aekToolEnd, endToolCallId: "first", endToolName: "read"))
+    check "1/3 done" in stripAnsi(vp.currentWorkingStatus())
+    emit(AgentEvent(kind: aekToolEnd, endToolCallId: "missing", endToolName: "read",
+      toolOutput: ToolOutput(isError: true, content: @[textBlock("Permission denied")])))
+    check "2/3 done" in stripAnsi(vp.currentWorkingStatus())
+    emit(AgentEvent(kind: aekToolEnd, endToolCallId: "last", endToolName: "read"))
+    check "done" notin stripAnsi(vp.currentWorkingStatus())
+    check "1 failed" in stripAnsi(t.lines[0])
+    check "Permission denied" in stripAnsi(t.lines.join("\n"))
+
   test "Long tool errors wrap and retain their retry hint":
     let t = newTranscript()
     let vp = DockViewport(transcript: t, fullScreen: true, suspended: true)
@@ -856,11 +874,11 @@ suite "Native Gemini Streaming Provider, Prompt Templates, Fuzzy Edit, and RPC":
     let root = getTempDir() / ("niya_tpl_" & $nowUnixMs())
     let ws = root / "ws"
     let agentDir = root / "agent"
-    createDir(ws / ".pi" / "prompts")
+    createDir(ws / ".niya" / "prompts")
     createDir(agentDir)
     defer: removeDir(root)
 
-    writeFile(ws / ".pi" / "prompts" / "audit.md", """---
+    writeFile(ws / ".niya" / "prompts" / "audit.md", """---
 description: Security and style audit template
 argument-hint: <file> [severity]
 ---

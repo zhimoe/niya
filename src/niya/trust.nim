@@ -1,4 +1,4 @@
-# Project trust store (~/.pi/agent/trust.json) and core runtime security policies.
+# Project trust store (~/.niya/agent/trust.json) and core runtime security policies.
 
 import std/[json, options, os, sets, strutils, strtabs, tables, algorithm, tempfiles, uri]
 when defined(windows):
@@ -272,6 +272,8 @@ proc matchPermissionRule*(rule, toolKind, target: string, cwd = ""): bool =
   if not hasPattern or pattern == "*" or pattern == "**":
     return true
 
+  if kindLow in ["mcp", "web_fetch", "web_search"]:
+    return globMatchImpl(pattern, target, isPath = false)
   if kindLow in ["bash", "powershell", "shell"]:
     proc collapseWs(s: string): string =
       s.strip().splitWhitespace().join(" ")
@@ -336,7 +338,10 @@ proc addWorkspaceDir*(policy: SecurityPolicy, rawDir: string): tuple[ok: bool, p
   let resolved = safeCanonicalPath(resolvePathFrom(trimmed, policy.cwd))
   if not dirExists(resolved):
     return (false, "", "Directory does not exist: " & resolved)
-  if policy.agentDir.len > 0 and isPathWithinDir(policy.agentDir, resolved):
+  if isRootDir(resolved) or isPathWithinDir(resolved, safeCanonicalPath(getHomeDir())):
+    return (false, "", "Cannot add a filesystem root, home or its ancestor: " & resolved)
+  if policy.agentDir.len > 0 and (isPathWithinDir(policy.agentDir, resolved) or
+      isPathWithinDir(resolved, policy.agentDir)):
     return (false, "", "Cannot add agent configuration directory as a workspace root: " & resolved)
   let (sensitive, why) = policy.isSensitivePath(resolved)
   if sensitive:
@@ -409,6 +414,25 @@ proc checkFileRead*(policy: SecurityPolicy, path: string,
     discard
   ""
 
+proc checkMcpAccess*(policy: SecurityPolicy, name: string): string =
+  ## Check both spellings of resource aliases before dispatching to the transport.
+  if policy.isNil: return ""
+  let names = case name
+    of "list_mcp_resources", "mcp_list_resources": @["list_mcp_resources", "mcp_list_resources"]
+    of "read_mcp_resource", "mcp_read_resource": @["read_mcp_resource", "mcp_read_resource"]
+    else: @[name]
+  var ask = ""
+  for target in names:
+    for kind in ["mcp", target]:
+      let (decision, rule) = policy.evaluatePermissionRules(kind, target)
+      case decision
+      of prdDeny: return "Blocked by permission deny rule (" & rule & "): " & name
+      of prdAsk: ask = rule
+      else: discard
+  if ask.len > 0:
+    return policy.askOrDeny(paRuleAsk, name, "Matched permission ask rule: " & ask)
+  ""
+
 proc checkNetworkAccess*(policy: SecurityPolicy, toolKind, target: string,
                          promptOverride: PermissionPromptCallback = nil): string =
   if policy.isNil:
@@ -420,7 +444,7 @@ proc checkNetworkAccess*(policy: SecurityPolicy, toolKind, target: string,
   of prdDeny:
     return "Blocked by permission deny rule (" & matchedRule & "): " & target
   of prdAsk:
-    return policy.askOrDeny(paMcpTool, target, "Matched permission ask rule: " & matchedRule, promptOverride)
+    return policy.askOrDeny(paRuleAsk, target, "Matched permission ask rule: " & matchedRule, promptOverride)
   of prdAllow:
     return ""
   else:
@@ -493,15 +517,15 @@ proc wrapProcess*(policy: SecurityPolicy, exe: string, args: seq[string], cwd: s
     return policy.sandboxWrap(resolved, args, cwd)
   (exe, args)
 
-# Project trust (~/.pi/agent/trust.json)
+# Project trust (~/.niya/agent/trust.json)
 
 proc hasProtectedProjectResources*(cwd: string): bool =
-  ## Return true when cwd contains trust-gated .pi/* resources, ancestor .agents/skills,
+  ## Return true when cwd contains trust-gated .niya/* resources, ancestor .agents/skills,
   ## or project instruction files (AGENTS.override.md / AGENTS.md / CLAUDE.md).
   let absCwd = normalizedPath(if cwd.isAbsolute: cwd else: getCurrentDir() / cwd)
-  let piDir = absCwd / ProjectConfigDirName
+  let projectDir = absCwd / ProjectConfigDirName
   for entry in ProtectedProjectEntries:
-    let candidate = piDir / entry
+    let candidate = projectDir / entry
     if fileExists(candidate) or dirExists(candidate):
       return true
 
@@ -528,7 +552,7 @@ proc hasProtectedProjectResources*(cwd: string): bool =
   false
 
 proc readTrustStore*(agentDir: string): Table[string, Option[bool]] =
-  ## Load ~/.pi/agent/trust.json mapping canonical paths to true, false, or null.
+  ## Load ~/.niya/agent/trust.json mapping canonical paths to true, false, or null.
   result = initTable[string, Option[bool]]()
   let path = agentDir / "trust.json"
   if not fileExists(path):
@@ -599,7 +623,7 @@ proc resolveProjectTrust*(
   cliOverride = none(bool),
   interactivePrompt: proc(projectPath: string): Option[ tuple[trusted: bool, persist: bool] ] = nil
 ): bool =
-  ## Resolve project trust following Pi's precedence: CLI flag -> trust.json -> defaultProjectTrust / prompt.
+  ## Resolve project trust in order: CLI flag -> trust.json -> defaultProjectTrust / prompt.
   if cliOverride.isSome:
     return cliOverride.get
 
@@ -624,6 +648,12 @@ proc resolveProjectTrust*(
     if answer.get.persist:
       saveProjectTrust(agentDir, cwd, some(answer.get.trusted))
     return answer.get.trusted
+
+proc sessionLookupConfig*(cwd, agentDir: string): ConfigBundle =
+  ## Match noninteractive session creation without reading untrusted project settings.
+  result = loadConfigBundle(cwd, agentDir, projectTrusted = false, loadContext = false)
+  if resolveProjectTrust(cwd, result.agentDir, result.settings.defaultProjectTrust):
+    result = loadConfigBundle(cwd, result.agentDir, projectTrusted = true, loadContext = false)
 
 # Runtime SecurityPolicy (file boundaries, sensitive credentials, destructive commands)
 
@@ -665,8 +695,6 @@ proc isSensitivePath*(policy: SecurityPolicy, targetPath: string): tuple[sensiti
 
 proc askOrDeny(policy: SecurityPolicy, action: PermissionAction, target, reason: string,
                promptOverride: PermissionPromptCallback): string =
-  if policy.mode == smYolo and action != paSensitiveFile:
-    return ""
   let prompt = if promptOverride.isNil: policy.prompt else: promptOverride
   if not prompt.isNil:
     let dec = prompt(action, target, reason)
@@ -709,14 +737,6 @@ proc beginFileMutation*(policy: SecurityPolicy, targetPath: string, isEdit: bool
     result.error = policy.checkFileRead(targetPath)
     if result.error.len > 0:
       return
-    let segments = path.replace('\\', '/').toLowerAscii().split('/')
-    let originalSegments = normalizedPath(targetPath).replace('\\', '/').toLowerAscii().split('/')
-    let (sensitive, why) = policy.isSensitivePath(path)
-    if sensitive or ".git" in segments or ".git" in originalSegments or
-        (policy.agentDir.len > 0 and isPathWithinDir(policy.agentDir, path)):
-      result.error = policy.askOrDeny(paSensitiveFile, path,
-        if sensitive: why else: "Modifies protected Git or agent metadata")
-      return
     if fileExists(path):
       let info = getFileInfo(path, followSymlink = false)
       if info.kind != pcFile or info.isSpecial:
@@ -724,6 +744,15 @@ proc beginFileMutation*(policy: SecurityPolicy, targetPath: string, isEdit: bool
         return
       result.existed = true
       result.permissions = info.permissions
+    let segments = path.replace('\\', '/').toLowerAscii().split('/')
+    let originalSegments = normalizedPath(targetPath).replace('\\', '/').toLowerAscii().split('/')
+    let (sensitive, why) = policy.isSensitivePath(path)
+    if sensitive or ".git" in segments or ".git" in originalSegments or
+        ProjectConfigDirName in segments or ProjectConfigDirName in originalSegments or
+        (policy.agentDir.len > 0 and isPathWithinDir(policy.agentDir, path)):
+      result.error = policy.askOrDeny(paSensitiveFile, path,
+        if sensitive: why else: "Modifies protected Git or agent metadata")
+      return
     if rule == prdAsk:
       let action = if isEdit: paFileEdit else: paFileWrite
       result.error = policy.askOrDeny(action, path, "Matched permission ask rule: " & matched)
@@ -1038,7 +1067,8 @@ proc classifyProtectedWriteCommand(cmd: string): tuple[protected: bool, reason: 
   ## Detect shell writes/redirections targeting `.git/` internals or protected credential/agent config paths.
   let norm = normalizeCommandForCheck(cmd)
   let protectedTargets = [".git/hooks", ".git/config", "/.ssh/", "/.aws/", "/.gnupg/", "/.kube/", ".netrc",
-                            "/.pi/agent/", ".pi/settings.json", ".pi/mcp.json"]
+                            "/.pi/agent/", ".pi/settings.json", ".pi/mcp.json",
+                            ".niya/"]
   var touchesProtected = false
   for target in protectedTargets:
     if target in norm:
@@ -1196,6 +1226,8 @@ proc checkShellExecution*(policy: SecurityPolicy, command: string,
   let (protWrite, protWhy) = classifyProtectedWriteCommand(command)
   if protWrite:
     return policy.askOrDeny(paSensitiveFile, command, protWhy, promptOverride)
+  if policy.mode == smYolo and ruleDec != prdAsk:
+    return ""
   let (isDang, why) = classifyDangerousCommand(command)
   let reason = if isDang: why
     elif ruleDec == prdAsk: "Matched permission ask rule: " & matchedRule

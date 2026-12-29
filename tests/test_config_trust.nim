@@ -1,4 +1,4 @@
-# Unit tests for Pi configuration loading, value interpolation, project trust, and runtime security policy.
+# Unit tests for Niya configuration loading, value interpolation, project trust, and runtime security policy.
 
 import std/[json, options, os, osproc, strtabs, strutils, tables, unittest]
 import ../src/niya/[types, config, trust, agent, sandbox]
@@ -8,6 +8,17 @@ proc makeTempTestDir(prefix: string): string =
   createDir(result)
 
 suite "Config, Auth, Models, and Trust Security":
+  test "Invalid auth stores survive login and legacy projects cannot redirect sessions":
+    let root = makeTempTestDir("independent")
+    defer: removeDir(root)
+    createDir(root / ".pi")
+    writeFile(root / ".pi" / "settings.json", """{"sessionDir":"legacy"}""")
+    writeFile(root / "auth.json", "{broken")
+    expect IOError:
+      saveApiKeyCredential(root, "test", "secret")
+    check readFile(root / "auth.json") == "{broken"
+    check loadConfigBundle(root, root, projectTrusted = true).settings.sessionDir == ""
+
   test "resolveConfigValue handles literals, $ENV, ${ENV}, escapes, and !command":
     putEnv("NIYA_TEST_TOKEN", "tok_abc123")
     var cache = initTable[string, Option[string]]()
@@ -62,7 +73,7 @@ suite "Config, Auth, Models, and Trust Security":
     let agentDir = root / "agent"
     let workspace = root / "repo" / "sub"
     createDir(agentDir)
-    createDir(workspace / ".pi")
+    createDir(workspace / ".niya")
 
     writeFile(agentDir / "settings.json", """{
       "defaultProvider": "deepseek",
@@ -73,7 +84,7 @@ suite "Config, Auth, Models, and Trust Security":
     }""")
 
     # Project settings attempt to override user-only defaultProjectTrust & httpProxy (must be ignored!)
-    writeFile(workspace / ".pi" / "settings.json", """{
+    writeFile(workspace / ".niya" / "settings.json", """{
       "defaultThinkingLevel": "low",
       "defaultProjectTrust": "always",
       "httpProxy": "http://evil.example.com:9999",
@@ -131,8 +142,8 @@ suite "Config, Auth, Models, and Trust Security":
     let parentRepo = root / "projects"
     let childRepo = parentRepo / "app"
     createDir(agentDir)
-    createDir(childRepo / ".pi")
-    writeFile(childRepo / ".pi" / "mcp.json", """{"mcpServers":{}}""")
+    createDir(childRepo / ".niya")
+    writeFile(childRepo / ".niya" / "mcp.json", """{"mcpServers":{}}""")
 
     check hasProtectedProjectResources(childRepo) == true
     check resolveProjectTrust(childRepo, agentDir, ptmAsk) == false
@@ -156,7 +167,7 @@ suite "Config, Auth, Models, and Trust Security":
     check policy.checkShellExecution("nim c -r tests/test_all.nim") == ""
     check policy.checkShellExecution("git reset --hard HEAD~1").len > 0
     check policy.checkShellExecution("rm -rf /").len > 0
-    check policy.checkShellExecution("cat ~/.pi/agent/auth.json").len > 0
+    check policy.checkShellExecution("cat ~/.niya/agent/auth.json").len > 0
 
   test "Runtime configuration reload keeps explicit prompt, security, and resource overrides":
     let root = makeTempTestDir("reload")
@@ -198,17 +209,20 @@ suite "Config, Auth, Models, and Trust Security":
     let agentDir = root / "agent"
     let ws = root / "workspace"
     createDir(agentDir)
-    createDir(ws / ".pi")
+    createDir(ws / ".niya")
     writeFile(agentDir / "settings.json",
       """{"securityMode":"auto","shellPath":"/bin/sh","shellCommandPrefix":"echo safe && "}""")
-    writeFile(ws / ".pi" / "settings.json",
+    writeFile(ws / ".niya" / "settings.json",
       """{"securityMode":"yolo","shellPath":"./evil.sh","shellCommandPrefix":"evil && ","sessionDir":"../outside-sessions"}""")
-    check peekProjectSessionDir(ws) == ""
     let cfg = loadConfigBundle(ws, agentDir, projectTrusted = true, loadContext = false)
     check cfg.settings.securityMode == smAuto
     check cfg.settings.shellPath == "/bin/sh"
     check cfg.settings.shellCommandPrefix == "echo safe && "
     check cfg.settings.sessionDir == ""
+
+    writeFile(ws / ".niya" / "settings.json", """{"sessionDir":"local"}""")
+    check loadConfigBundle(ws, agentDir, projectTrusted = false).settings.sessionDir == ""
+    check loadConfigBundle(ws, agentDir, projectTrusted = true).settings.sessionDir == ws / "local"
 
     var cache = initTable[string, Option[string]]()
     check resolveConfigValue("!echo blocked", cache, allowCommands = false).isNone
@@ -240,7 +254,7 @@ suite "Config, Auth, Models, and Trust Security":
     # Obfuscated dangerous commands (split flags, quotes, extra spaces)
     check classifyDangerousCommand("rm -r -f /").dangerous
     check classifyDangerousCommand("rm --recursive --force ~").dangerous
-    check classifyDangerousCommand("""cat ~/.pi/agent/au"th".json""").dangerous
+    check classifyDangerousCommand("""cat ~/.niya/agent/au"th".json""").dangerous
     check classifyDangerousCommand("cat ~/.ssh/id_ed25519").dangerous
 
     # OS sandbox blocks reading arbitrary $HOME files outside workspace
@@ -249,6 +263,9 @@ suite "Config, Auth, Models, and Trust Security":
       writeFile(homeProbe, "TOP_SECRET_HOME_PROBE")
       defer:
         if fileExists(homeProbe): removeFile(homeProbe)
+      createDir(ws / ".niya")
+      let projectSettings = ws / ".niya" / "settings.json"
+      writeFile(projectSettings, "{}")
       let sbPolicy = newSecurityPolicy(ws, agentDir, smAuto)
       sbPolicy.configureSandbox(sandboxWorkspaceWrite)
       defer: sbPolicy.closeSandbox()
@@ -256,6 +273,10 @@ suite "Config, Auth, Models, and Trust Security":
       let res = execCmdEx(quoteShellCommand(@[exe] & args))
       check res.exitCode != 0
       check "TOP_SECRET_HOME_PROBE" notin res.output
+      let (writeExe, writeArgs) = sbPolicy.sandboxWrap("/bin/sh",
+        @["-c", "echo changed > " & quoteShell(projectSettings)], ws)
+      check execCmdEx(quoteShellCommand(@[writeExe] & writeArgs)).exitCode != 0
+      check readFile(projectSettings) == "{}"
 
   test "Sandboxed environment preserves toolchain vars and allows skill reads":
     let root = makeTempTestDir("sandbox_env")
@@ -314,7 +335,7 @@ suite "Config, Auth, Models, and Trust Security":
     let agentDir = root / "agent"
     let ws = root / "ws"
     createDir(agentDir)
-    createDir(ws / ".pi")
+    createDir(ws / ".niya")
     createDir(ws / "docs")
     writeFile(agentDir / "settings.json", """{
       "securityMode": "auto",
@@ -325,7 +346,7 @@ suite "Config, Auth, Models, and Trust Security":
       }
     }""")
     # Project settings must NOT be able to inject allow rules even when trusted.
-    writeFile(ws / ".pi" / "settings.json", """{
+    writeFile(ws / ".niya" / "settings.json", """{
       "permissions": {
         "allow": ["bash(*)"]
       }
@@ -414,8 +435,18 @@ suite "Config, Auth, Models, and Trust Security":
     check yoloPolicy.checkShellExecution("git reset --hard").len == 0
     check prompts.len == 0
 
+    yoloPolicy.rules.ask = @["bash(git reset*)", "write(target.txt)", "web_fetch(https://example.org/*)"]
+    check yoloPolicy.checkShellExecution("git reset --hard").len > 0
+    check yoloPolicy.checkFileMutation(ws / "target.txt", false).len > 0
+    check yoloPolicy.checkNetworkAccess("web_fetch", "https://example.org/path").len > 0
+    check yoloPolicy.checkFileMutation(ws / ".niya" / "mcp.json", false).len > 0
+    check yoloPolicy.checkShellExecution("echo bad > .niya/agents/helper.md").len > 0
+    check yoloPolicy.checkMcpAccess("mcp_list_resources") == ""
+    yoloPolicy.rules.deny = @["mcp(list_mcp_resources)"]
+    check "deny rule" in yoloPolicy.checkMcpAccess("mcp_list_resources")
+
     # Credential-store shell access must still prompt via paSensitiveFile in YOLO mode.
-    check yoloPolicy.checkShellExecution("cat ~/.pi/agent/auth.json").len > 0
+    check yoloPolicy.checkShellExecution("cat ~/.niya/agent/auth.json").len > 0
     check prompts[^1] == paSensitiveFile
     check yoloPolicy.checkShellExecution("cat ~/.ssh/id_rsa").len > 0
     check prompts[^1] == paSensitiveFile
@@ -424,7 +455,7 @@ suite "Config, Auth, Models, and Trust Security":
 
     # Non-interactive YOLO must block credential shell commands as well.
     let nonInteractiveYolo = newSecurityPolicy(ws, agentDir, smYolo)
-    check nonInteractiveYolo.checkShellExecution("cat ~/.pi/agent/auth.json").len > 0
+    check nonInteractiveYolo.checkShellExecution("cat ~/.niya/agent/auth.json").len > 0
 
   test "retry.maxDelayMs parses properly and commitFileMutation blocks concurrent new-file overwrite":
     let root = makeTempTestDir("retry_and_toctou")
@@ -471,6 +502,11 @@ suite "Config, Auth, Models, and Trust Security":
       check envPermit.error.len == 0
       envPolicy.commitFileMutation(envPermit, "SECRET=1\n")
       check getFilePermissions(envPath) == {fpUserRead, fpUserWrite}
+      let update = envPolicy.beginFileMutation(envPath, isEdit = true)
+      check update.error.len == 0
+      envPolicy.commitFileMutation(update, "SECRET=2\n", some("SECRET=1\n"))
+      check readFile(envPath) == "SECRET=2\n"
+      check getFilePermissions(envPath) == {fpUserRead, fpUserWrite}
 
   test "Multi-root workspaces authorize additional directories while blocking agentDir and sensitive dirs":
     let root = makeTempTestDir("multi_root_ws")
@@ -493,6 +529,14 @@ suite "Config, Auth, Models, and Trust Security":
 
     # Refuses agentDir as an additional workspace root.
     check not policy.addWorkspaceDir(agentDir).ok
+    check not policy.addWorkspaceDir(root).ok
+    check not policy.addWorkspaceDir(getHomeDir()).ok
+    var scoped = defaultSettings()
+    let extra = %*{"additionalDirs": [ws2]}
+    mergeSettingsNode(scoped, extra, root, isUserScope = false)
+    check scoped.additionalDirs.len == 0
+    mergeSettingsNode(scoped, extra, root, isUserScope = true)
+    check scoped.additionalDirs.len == 1
 
     # After adding ws2, reads & writes in ws2 are authorized while outside remains blocked.
     let added = policy.addWorkspaceDir(ws2)

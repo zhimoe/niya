@@ -69,7 +69,7 @@ def main():
             "# Niya\n\n"
             f"{requirements}\n\n"
             "Run `./niya --version` and `./niya --help`. Use `./niya auth login <provider>` to "
-            "configure a provider. Niya uses the Pi configuration in `~/.pi/agent` by default.\n",
+            "configure a provider. Niya uses its configuration in `~/.niya/agent` by default.\n",
             encoding="utf-8",
         )
         members = ["niya", "LICENSE", "README.md"]

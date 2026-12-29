@@ -231,7 +231,7 @@ proc expandPasteMarkers*(text: string, pastes: Table[int, string]): string =
     result.add(text[i])
     inc i
 
-# Persistent history helpers (`~/.pi/agent/niya_history.jsonl`)
+# Persistent history helpers (`~/.niya/agent/niya_history.jsonl`)
 
 proc loadEditorHistory*(historyFile: string): seq[string] =
   ## Load saved prompt history entries from JSONL file.

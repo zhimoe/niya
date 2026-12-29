@@ -1,11 +1,11 @@
 # CLI entry point for `niya` coding agent (`niya`, `niya mcp ...`, `niya auth ...`).
 
-import std/[json, options, os, sets, strutils, tables]
-import ./niya/[types, config, trust, provider, tools, mcp, session, agent, terminal_io, tui, rpc, acp, serve, sandbox, subagents, subagent_profiles, subagent_worker, file_snapshots, rewind, checkpoint, utf8, release_info, cli_options, doctor, shell_tasks]
+import std/[json, options, os, sets, strutils, tables, uri]
+import ./niya/[remote, types, config, trust, provider, tools, mcp, session, agent, terminal_io, tui, rpc, acp, serve, sandbox, subagents, subagent_profiles, subagent_worker, file_snapshots, rewind, checkpoint, utf8, release_info, cli_options, doctor, shell_tasks]
 
 proc printCliHelp() =
   stdout.writeLine("""
-niya v""" & NiyaVersion & """ — Minimal, extensible coding agent in Nim (Pi config compatible)
+niya v""" & NiyaVersion & """ — Interactive and headless coding agent in Nim
 
 Usage:
   niya [options] [--] [@files...] [prompt...]
@@ -20,8 +20,12 @@ Examples:
   niya serve --port 4096                   Start local HTTP API + SSE server
 
 Commands:
+  acp           Start ACP over stdio
+  rpc           Start JSONL RPC over stdio
+  connect       Attach CLI or TUI to a Niya server
   serve         Start local HTTP API + SSE server
-  auth          Manage provider API credentials (login, logout, check)
+  login         Configure a provider (alias for auth login)
+  auth          Manage provider API credentials (login, logout, status, check)
   mcp           Manage MCP servers and OAuth (list, add, remove, login, logout, enable, disable, reconnect)
   log           Show the session tree for a workspace session
   rewind        Rewind conversation branch and tracked files (or recover a journal)
@@ -72,13 +76,13 @@ Tools & Context:
        --append-system-prompt <v>  Append text or file contents to system prompt (repeatable)
 
 Permissions & Workspace:
-  -a,  --approve                   Trust project .pi / .agents configuration for this run
-  -na, --no-approve                Ignore project .pi / .agents configuration for this run
+  -a,  --approve                   Trust project .niya / .agents configuration for this run
+  -na, --no-approve                Ignore project .niya / .agents configuration for this run
        --security <auto|yolo>      Permission policy: auto (default) or yolo
        --yolo                      Alias for --security yolo
        --sandbox <mode>            Process sandbox: off (default), read-only, workspace-write
        --add-dir <dir>             Authorize an additional workspace root directory (repeatable)
-       --agent-dir <dir>           Override ~/.pi/agent directory
+       --agent-dir <dir>           Override ~/.niya/agent directory
 
 General:
   -v, --version                    Print version and exit
@@ -96,15 +100,21 @@ proc hasHelpFlagBeforeDash(args: openArray[string]): bool =
 
 proc printAuthHelp() =
   stdout.writeLine("""Usage:
-  niya auth login <provider> [--api-key <key>] [--agent-dir <dir>]
+  niya auth login [provider] [--api-key-stdin | --api-key <key>] [--agent-dir <dir>]
+                   [--model <id> [--thinking <level>] [--base-url <url>]]
   niya auth logout <provider> [--agent-dir <dir>]
+  niya auth status <provider> [--json] [--agent-dir <dir>]
   niya auth check --provider <provider> [--json] [--agent-dir <dir>]
 
 Options:
       --provider <name>   Provider ID (may also be passed positionally)
       --api-key <key>     API key value (or !command / $ENV_VAR); prompts securely if omitted
-      --json              Emit machine-readable JSON for `check`
-      --agent-dir <dir>   Override ~/.pi/agent directory""")
+      --model <id>        Save this provider and model as defaults
+      --thinking <level>  Save default reasoning level with --model
+      --base-url <url>    Add a new OpenAI-compatible provider with --model
+      --api-key-stdin     Read one literal API key from piped stdin
+      --json              Emit machine-readable JSON for `check` or `status`
+      --agent-dir <dir>   Override ~/.niya/agent directory""")
 
 proc printMcpHelp() =
   stdout.writeLine("""Usage:
@@ -117,7 +127,7 @@ proc printMcpHelp() =
   niya mcp reconnect <name> [-a|--approve] [--agent-dir <dir>]
 
 Options for `add`:
-  -l, --local                       Write to .pi/mcp.json instead of ~/.pi/agent/mcp.json
+  -l, --local                       Write to .niya/mcp.json instead of ~/.niya/agent/mcp.json
       --url <url>                   Streamable HTTP MCP endpoint URL
       --exposure <mode>             Tool exposure: codemode (default) or direct
       --lazy                        Defer connecting until first tool_search or resource read
@@ -133,7 +143,7 @@ proc printLogHelp() =
 Options:
       --session <id|path>   Inspect a specific session (defaults to most recent for cwd)
       --session-dir <dir>   Override session storage root directory
-      --agent-dir <dir>     Override ~/.pi/agent directory
+      --agent-dir <dir>     Override ~/.niya/agent directory
       --json                Emit session tree as JSON""")
 
 proc printRewindHelp() =
@@ -144,7 +154,7 @@ proc printRewindHelp() =
 Options:
       --session <id|path>   Target a specific session (defaults to most recent for cwd)
       --session-dir <dir>   Override session storage root directory
-      --agent-dir <dir>     Override ~/.pi/agent directory
+      --agent-dir <dir>     Override ~/.niya/agent directory
       --no-files            Move the conversation branch without restoring tracked files
       --force               Overwrite files modified outside Niya
       --dry-run             Preview file actions without modifying disk or branch
@@ -159,7 +169,7 @@ Options:
       --cwd <dir>           Resolve session lookup and target workspace against <dir>
       --force               Overwrite an existing session with the same ID on import
       --session-dir <dir>   Override session storage root directory
-      --agent-dir <dir>     Override ~/.pi/agent directory
+      --agent-dir <dir>     Override ~/.niya/agent directory
       --json                Emit machine-readable JSON""")
 
 proc printDoctorHelp() =
@@ -169,7 +179,7 @@ proc printDoctorHelp() =
 Options:
       --json                Emit diagnostics as JSON
       --check-mcp           Actively connect and probe configured MCP servers
-      --agent-dir <dir>     Override ~/.pi/agent directory""")
+      --agent-dir <dir>     Override ~/.niya/agent directory""")
 
 proc readTextOrFileArg(val, cwd: string): string =
   let candidate = resolvePathFrom(val, cwd)
@@ -189,6 +199,8 @@ proc runAuthSubcommand(args: seq[string]): int =
   let action = args[0].toLowerAscii()
   var providerId = ""
   var explicitKey = ""
+  var keyFromStdin = false
+  var modelId, thinking, baseUrl = ""
   var asJson = false
   var agentDirOv = ""
 
@@ -198,6 +210,10 @@ proc runAuthSubcommand(args: seq[string]): int =
     case a
     of "--provider":
       providerId = optionValue(args, i)
+    of "--api-key-stdin": keyFromStdin = true
+    of "--model": modelId = optionValue(args, i).strip()
+    of "--thinking": thinking = optionValue(args, i).strip().toLowerAscii()
+    of "--base-url": baseUrl = optionValue(args, i).strip()
     of "--api-key":
       explicitKey = optionValue(args, i)
     of "--agent-dir":
@@ -207,18 +223,57 @@ proc runAuthSubcommand(args: seq[string]): int =
     else:
       if not a.startsWith("-") and providerId.len == 0:
         providerId = a
+      else:
+        raise newException(CliArgumentError, "Unexpected auth argument")
     inc i
 
+  if action != "login" and (explicitKey.len > 0 or modelId.len > 0 or thinking.len > 0 or baseUrl.len > 0):
+    raise newException(CliArgumentError, "Provider configuration options require login")
+  if modelId.len == 0 and (thinking.len > 0 or baseUrl.len > 0):
+    raise newException(CliArgumentError, "--thinking and --base-url require --model")
+  if thinking notin ["", "off", "none", "minimal", "low", "medium", "high", "xhigh", "max"]:
+    raise newException(CliArgumentError, "Invalid --thinking level")
+  if keyFromStdin and (action != "login" or "--api-key" in args):
+    raise newException(CliArgumentError, "--api-key-stdin requires login without --api-key")
   let cfg = loadConfigBundle(getCurrentDir(), agentDirOv, projectTrusted = false, loadContext = false)
   let reg = newProviderRegistry(cfg)
 
   case action
   of "login":
+    if providerId.len == 0 and isInteractiveTerminal() and not keyFromStdin:
+      var choices: seq[string]
+      for name in reg.providers.keys:
+        choices.add(name)
+        stdout.writeLine("  " & $choices.len & ") " & name)
+      stdout.write("Provider number or ID: ")
+      stdout.flushFile()
+      if not readTerminalLine(providerId): return 1
+      providerId = providerId.strip()
+      for i, name in choices:
+        if providerId == $(i + 1):
+          providerId = name
+          break
+    if baseUrl.len > 0:
+      if reg.providers.hasKey(providerId) or cfg.auth.hasKey(providerId):
+        raise newException(CliArgumentError, "Use a new provider ID for a custom endpoint")
+      let endpoint = parseUri(baseUrl)
+      if endpoint.hostname.len == 0 or endpoint.username.len > 0 or endpoint.password.len > 0 or
+          endpoint.query.len > 0 or endpoint.anchor.len > 0 or
+          (endpoint.scheme != "https" and not (endpoint.scheme == "http" and
+            endpoint.hostname in ["localhost", "127.0.0.1", "::1"])):
+        raise newException(CliArgumentError, "Use HTTPS or loopback HTTP without credentials, query or fragment")
     if providerId.len == 0:
-      stderr.writeLine("Usage: niya auth login <provider> [--api-key <key>]")
+      stderr.writeLine("Usage: niya auth login <provider> [--api-key-stdin | --api-key <key>]")
       return 1
     var keyVal = explicitKey.strip()
-    if keyVal.len == 0:
+    if keyFromStdin:
+      if isStdinTty():
+        raise newException(CliArgumentError, "Pipe the key to stdin or use interactive login")
+      if stdin.readLine(keyVal):
+        # Escape config expressions so piped secrets can never execute commands.
+        keyVal = keyVal.strip().replace("$", "$$")
+        if keyVal.startsWith("!"): keyVal = "$" & keyVal
+    elif keyVal.len == 0:
       stdout.write("API key for '" & providerId & "': ")
       stdout.flushFile()
       if not readSecretTerminalLine(keyVal):
@@ -227,7 +282,12 @@ proc runAuthSubcommand(args: seq[string]): int =
     if keyVal.len == 0:
       stderr.writeLine("Error: empty API key")
       return 1
+    if baseUrl.len > 0:
+      addCustomEndpoint(cfg.agentDir, providerId, modelId, baseUrl)
     saveApiKeyCredential(cfg.agentDir, providerId, keyVal)
+    if modelId.len > 0 and not saveDefaultModelInSettings(cfg.agentDir, providerId, modelId, thinking):
+      stderr.writeLine("Credential saved, but settings.json could not be updated")
+      return 1
     stdout.writeLine("Saved API key for '" & providerId & "' in " & (cfg.agentDir / "auth.json"))
     return 0
   of "logout":
@@ -237,7 +297,7 @@ proc runAuthSubcommand(args: seq[string]): int =
     discard removeStoredCredential(cfg.agentDir, providerId)
     stdout.writeLine("Removed stored credentials (if any) for '" & providerId & "'")
     return 0
-  of "check":
+  of "check", "status":
     if providerId.len == 0:
       stderr.writeLine("Usage: niya auth check --provider <provider> [--json]")
       return 2
@@ -484,8 +544,7 @@ proc runMcpSubcommand(args: seq[string]): int =
 
 proc cliSessionsRoot(cwd, agentDirOv, sessionDirOv: string): string =
   let agentDir = getAgentDir(agentDirOv)
-  let cfg = loadConfigBundle(cwd, agentDir, projectTrusted = false, loadContext = false)
-  resolveSessionsRoot(cfg, sessionDirOv)
+  resolveSessionsRoot(sessionLookupConfig(cwd, agentDir), sessionDirOv)
 
 proc cliSessionPath(sessionsRoot, cwd, spec: string): string =
   if spec.strip().len > 0:
@@ -758,14 +817,19 @@ proc runCheckpointSubcommand(args: seq[string]): int =
 # Main CLI entry
 
 proc main(): int =
-  let rawArgs = commandLineParams()
+  var rawArgs = commandLineParams()
+  if rawArgs.len > 0:
+    case rawArgs[0]
+    of "acp": rawArgs[0] = "--acp"
+    of "rpc": rawArgs = @["--mode", "rpc"] & rawArgs[1 .. ^1]
+    else: discard
   if rawArgs == @[SubagentWorkerArg]:
     return runSubagentWorker()
   if rawArgs.len == 2 and rawArgs[0] == ShellTaskSupervisorArg:
     return runShellTaskSupervisor(rawArgs[1])
   if rawArgs.len > 0 and rawArgs[0] == "serve":
     return runServeSubcommand(rawArgs[1 .. ^1])
-  if "--acp" in rawArgs:
+  if "--acp" in rawArgs and rawArgs[0] notin ["connect", "auth", "login", "mcp"]:
     return runAcpMode(rawArgs)
   initTerminal()
   defer:
@@ -775,8 +839,12 @@ proc main(): int =
     restoreTerminal()
   if rawArgs.len > 0:
     case rawArgs[0]
+    of "connect":
+      return runConnect(rawArgs[1 .. ^1])
     of "mcp":
       return runMcpSubcommand(rawArgs[1 .. ^1])
+    of "login":
+      return runAuthSubcommand(@["login"] & rawArgs[1 .. ^1])
     of "auth":
       return runAuthSubcommand(rawArgs[1 .. ^1])
     of "log":

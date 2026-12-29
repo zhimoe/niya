@@ -1,9 +1,13 @@
 # OS process sandbox profiles.
 
-import std/[os, strutils, tempfiles]
+import std/os
+when defined(macosx) or defined(linux):
+  import std/[strutils, tempfiles]
 when defined(macosx):
   import std/json
 import ./trust
+when defined(macosx) or defined(linux):
+  from ./config import ProjectConfigDirName
 
 proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "") =
   if mode == sandboxOff:
@@ -107,6 +111,9 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
         profile.add("(allow file-read* file-write* (literal \"/dev/ptmx\") (regex #\"^/dev/ttys[0-9]+$\")) ")
         for wsRoot in allWorkspaces:
           profile.add("(allow file-write* (subpath " & escapeJson(wsRoot) & ")) ")
+        # Emit denials after all workspace grants, including overlapping --add-dir roots.
+        for wsRoot in allWorkspaces:
+          profile.add("(deny file-write* (subpath " & escapeJson(wsRoot / ProjectConfigDirName) & ")) ")
           profile.add("(deny file-write* (subpath " & escapeJson(wsRoot / ".git" / "hooks") & ")) ")
           profile.add("(deny file-write* (literal " & escapeJson(wsRoot / ".git" / "config") & ")) ")
           profile.add("(deny file-write* (literal " & escapeJson(wsRoot / ".git" / "config.worktree") & ")) ")
@@ -144,24 +151,29 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
               wrap.add(["--ro-bind", tdir, tdir])
         for wsRoot in allWorkspaces:
           wrap.add([(if mode == sandboxReadOnly: "--ro-bind" else: "--bind"), wsRoot, wsRoot])
-          if mode == sandboxWorkspaceWrite:
-            let wsGitHooks = wsRoot / ".git" / "hooks"
-            let wsGitConfig = wsRoot / ".git" / "config"
-            if dirExists(wsGitHooks):
-              wrap.add(["--ro-bind", wsGitHooks, wsGitHooks])
-            if fileExists(wsGitConfig):
-              wrap.add(["--ro-bind", wsGitConfig, wsGitConfig])
+        if mode == sandboxWorkspaceWrite:
+          for wsRoot in allWorkspaces:
+            for protected in [wsRoot / ProjectConfigDirName, wsRoot / ".git" / "hooks",
+                              wsRoot / ".git" / "config", wsRoot / ".git" / "config.worktree"]:
+              if (dirExists(protected) or fileExists(protected)) and
+                  not symlinkExists(protected) and isPathWithinDir(wsRoot, protected):
+                wrap.add(["--ro-bind", protected, protected])
         wrap.add(["--bind", scratch, scratch])
         for sdir in spillReadDirs:
           if dirExists(sdir) and not isPathWithinDir(scratch, sdir):
             wrap.add(["--ro-bind", sdir, sdir])
-        if agentDir.len > 0 and dirExists(agentDir) and (not maskHome or not isPathWithinDir(homeDir, agentDir) or isPathWithinDir(workspace, agentDir)):
+        proc visibleInSandbox(path: string): bool =
+          if not maskHome or not isPathWithinDir(homeDir, path): return true
+          for root in allWorkspaces:
+            if isPathWithinDir(root, path): return true
+          for root in allowedHomeToolDirs:
+            if isPathWithinDir(root, path): return true
+        if agentDir.len > 0 and dirExists(agentDir) and visibleInSandbox(agentDir):
           wrap.add(["--tmpfs", agentDir, "--remount-ro", agentDir])
           if hasAgentSkills:
             wrap.add(["--ro-bind", agentSkillsDir, agentSkillsDir])
         for sdir in sensitiveReadDirs:
-          if dirExists(sdir) and not isPathWithinDir(sdir, workspace) and
-             (not maskHome or isPathWithinDir(workspace, sdir)):
+          if dirExists(sdir) and not isPathWithinDir(sdir, workspace) and visibleInSandbox(sdir):
             wrap.add(["--tmpfs", sdir, "--remount-ro", sdir])
         if maskHome:
           wrap.add(["--remount-ro", homeDir])

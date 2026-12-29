@@ -19,7 +19,7 @@ PACKAGE_README = """# Niya for Windows
 Run `niya.exe --version` and `niya.exe --help` from CMD or PowerShell.
 Keep both OpenSSL DLLs and `cacert.pem` beside `niya.exe`.
 
-Niya uses the Pi configuration in `%USERPROFILE%\\.pi\\agent` by default.
+Niya uses its configuration in `%USERPROFILE%\\.niya\\agent` by default.
 Run `niya.exe auth login <provider>` to configure a provider.
 Git for Windows provides Bash for the shell tool.
 

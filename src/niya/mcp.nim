@@ -286,7 +286,7 @@ proc mergeMcpFile(
     )
 
 proc loadMcpConfigs*(cfg: ConfigBundle): tuple[servers: OrderedTable[string, McpServerConfig], diagnostics: seq[string]] =
-  ## Load MCP servers from ~/.pi/agent/mcp.json and (when project is trusted) .pi/mcp.json.
+  ## Load MCP servers from ~/.niya/agent/mcp.json and (when project is trusted) .niya/mcp.json.
   var servers = initOrderedTable[string, McpServerConfig]()
   var canonMap = initTable[string, string]()
   var diags: seq[string] = @[]
@@ -1349,6 +1349,8 @@ proc makeMcpListTool(mgr: McpManager, exposure: ToolExposure, toolName, descript
           continue
         try:
           var cursor = initialCursor
+          var seenCursors = initHashSet[string]()
+          if initialCursor.len > 0: seenCursors.incl(initialCursor)
           var pages = 0
           while pages < 50:
             inc pages
@@ -1371,8 +1373,9 @@ proc makeMcpListTool(mgr: McpManager, exposure: ToolExposure, toolName, descript
                   copyItem["server"] = %sname
                   itemsArr.add(copyItem)
             cursor = res{"nextCursor"}.getStr("")
-            if cursor.len == 0:
+            if cursor.len == 0 or cursor in seenCursors:
               break
+            seenCursors.incl(cursor)
         except CatchableError as e:
           return ToolOutput(content: @[textBlock(errorPrefix & e.msg)], isError: true)
       ToolOutput(content: @[textBlock($(%*{ outputKey: itemsArr }))], isError: false)
@@ -1503,6 +1506,7 @@ proc registerMcpPromptTools(mgr: McpManager, reg: ToolRegistry, exposure: ToolEx
         try:
           var cursor = initialCursor
           var seenCursors = initHashSet[string]()
+          if initialCursor.len > 0: seenCursors.incl(initialCursor)
           var pages = 0
           while pages < 50:
             inc pages
@@ -1789,6 +1793,7 @@ proc runMcpBgConnect(job: McpBgConnectJob) {.thread, gcsafe.} =
       job.sess.state = mcsFailed
       job.sess.lastError = e.msg
     finally:
+      cleanupThreadAsyncDispatcher()
       if not job.pendingCounter.isNil:
         discard job.pendingCounter[].fetchSub(1, moRelease)
 
@@ -1864,12 +1869,18 @@ proc newMcpManager*(cfg: ConfigBundle, reg: ToolRegistry, connectNow = true,
     result.bgThreads = newSeq[Thread[McpBgConnectJob]](toConnect.len)
     result.bgStarted = true
     for i, sess in toConnect.pairs:
-      createThread(result.bgThreads[i], runMcpBgConnect, McpBgConnectJob(
-        sess: sess,
-        cfg: cfg,
-        security: security,
-        pendingCounter: addr result.bgPending
-      ))
+      try:
+        createThread(result.bgThreads[i], runMcpBgConnect, McpBgConnectJob(
+          sess: sess, cfg: cfg, security: security,
+          pendingCounter: addr result.bgPending
+        ))
+      except ResourceExhaustedError as e:
+        result.bgThreads.setLen(i)
+        for j in i ..< toConnect.len:
+          toConnect[j].state = mcsFailed
+          toConnect[j].lastError = e.msg
+        discard result.bgPending.fetchSub(toConnect.len - i, moRelease)
+        break
   else:
     ensureResourceTools(result)
     ensurePromptTools(result)

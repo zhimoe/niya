@@ -398,13 +398,34 @@ proc opGetGoal*(rt: AgentRuntime): JsonNode =
     return newJNull()
   rt.goalStore.state.goalToJson()
 
-proc opSetGoal*(rt: AgentRuntime, text: string, verifierModel = ""): SessionOpResult[JsonNode] =
+proc opSetGoal*(rt: AgentRuntime, text: string, verifierModel = "", verifyCommand = "",
+                maxCycles = GoalDefaultMaxCycles, maxCostUsd = 0.0): SessionOpResult[JsonNode] =
   let cleaned = text.strip()
   if cleaned.len == 0:
     return opErr[JsonNode](soekInvalidArgs, "goal is required")
-  if not rt.setGoal(cleaned, verifierModel):
+  if maxCycles notin 1..GoalMaxCyclesCap:
+    return opErr[JsonNode](soekInvalidArgs, "maxCycles must be between 1 and " & $GoalMaxCyclesCap)
+  if not (maxCostUsd >= 0 and maxCostUsd < Inf):
+    return opErr[JsonNode](soekInvalidArgs, "maxCostUsd must be finite and nonnegative")
+  if '\0' in verifyCommand:
+    return opErr[JsonNode](soekInvalidArgs, "Invalid verification command")
+  if not rt.setGoal(cleaned, verifierModel, verifyCommand, maxCycles, maxCostUsd):
     return opErr[JsonNode](soekUnavailable, "Goal mode is disabled in settings.")
   opOk(rt.goalStore.state.goalToJson())
+
+proc opSetGoalJson*(rt: AgentRuntime, payload: JsonNode): SessionOpResult[JsonNode] =
+  if payload.isNil or payload.kind != JObject:
+    return opErr[JsonNode](soekInvalidArgs, "Expected goal parameters")
+  for key in ["goal", "text", "verifierModel", "verifyCommand"]:
+    if payload.hasKey(key) and payload[key].kind != JString:
+      return opErr[JsonNode](soekInvalidArgs, key & " must be a string")
+  if payload.hasKey("maxCycles") and payload["maxCycles"].kind != JInt:
+    return opErr[JsonNode](soekInvalidArgs, "maxCycles must be an integer")
+  if payload.hasKey("maxCostUsd") and payload["maxCostUsd"].kind notin {JInt, JFloat}:
+    return opErr[JsonNode](soekInvalidArgs, "maxCostUsd must be a number")
+  opSetGoal(rt, payload{"goal"}.getStr(payload{"text"}.getStr), payload{"verifierModel"}.getStr,
+    payload{"verifyCommand"}.getStr, payload{"maxCycles"}.getInt(GoalDefaultMaxCycles),
+    payload{"maxCostUsd"}.getFloat)
 
 proc opUpdateGoal*(rt: AgentRuntime, action: string): SessionOpResult[JsonNode] =
   if rt.goalStore.isNil or not rt.goalStore.hasGoal():

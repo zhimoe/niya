@@ -22,6 +22,15 @@ niya serve --workspace /path/to/repo --port 0 --print-ready \
 - `GET /v1/capabilities` 返回 protocolVersion、niyaVersion、workspace、additionalDirs、subagentsEnabled、features、limits。按功能名启用 UI，子代理还需 `--subagents`，浏览器控制对应 `browser`。默认 8 个活跃会话，可用 `--max-sessions` 调整。请求体上限 8 MiB，每会话最多 32 个 SSE 订阅，历史窗口 512 条，单订阅队列 256 条。
 - 错误体形如 `{"error":"Session is busy","code":"busy"}`。常见错误包括 400 invalid_request、401 unauthorized、403 outside_workspace / forbidden、404 not_found、405 unsupported、409 busy / not_running / session_locked、422 not_a_git_worktree、429 或 503 queue_full、500 internal。
 
+## 增量终端客户端
+
+`niya connect` 需要 capabilities.features 中的 `updates`。现有 SSE 客户端可保持原有实现。
+
+1. 从 `GET /v1/sessions/{id}/snapshot` 取得 messages、draft、dialogs 和 eventId。会话描述符还包含本次打开的 instanceId。后续会话请求可用 `X-Niya-Instance` 绑定本次打开，同 ID 重新打开后旧实例请求返回 412。关闭时发送 `X-Niya-Idle-Only: 1` 可在忙碌时返回 409。
+2. `GET /v1/sessions/{id}/updates?after=N` 与 SSE 共享有序事件历史。返回 events、cursor、latest、busy 和 resync。after 为非负整数，缺失或无效返回 400。每页最多 128 条，累计约 1 MiB，首条超限仍单独返回。cursor 小于 latest 时继续读取。resync 为 true 时丢弃过期游标并重新取快照。
+3. POST prompt 成功后返回 turnId 和入队前的 eventId。按此游标读取可避免遗漏快速响应。快照带 turnId 和 lastRun 结束摘要，客户端应核对轮次再恢复最终结果。实例 ID 和轮次 ID 只标识生命周期，不能替代 Bearer 鉴权。
+4. POST goal 接受 goal、verifierModel、verifyCommand、maxCycles 和 maxCostUsd。验证命令在服务端按 Shell 工具权限执行。轮数为 1–30 的整数，预算为非负有限数，0 关闭费用上限。
+
 ## 会话与资源
 
 | 方法和路径 | 行为 |
@@ -148,7 +157,7 @@ Niya runtime（Nim，单二进制）
 | 结构化提问（运行时层） | 已有回调；RPC 已桥接为 `extension_ui_request`；HTTP/ACP 未桥接时自动隐藏工具 | `types.nim` `AskQuestionItem` / `AskQuestionAnswer`；`runtime_factory.nim` 构建时剔除 `ask_question` |
 | 工具结果中的 Diff | 已有；`ToolOutput.diff` / `fullOutputPath` / `mutations`，`turn_end` 消息经 `toJson` 带出 | `types.nim`、`event_json.nim` |
 | 工作区 Diff | 已有；依赖 Git，返回 section（标题 + patch），非 Git 目录报错 | `workspace_diff.nim` `readWorkspaceDiff` |
-| 多根工作区（运行时层） | 已有；CLI/TUI `--add-dir` / `additionalDirs`，`serve` 未支持 | `trust.nim` `addWorkspaceDir` |
+| 多根工作区（运行时层） | 已有；CLI/TUI `--add-dir` / 用户级 `additionalDirs`，`serve` 支持重复 `--add-dir` | `trust.nim` `addWorkspaceDir` |
 | Pi 兼容事件编码 | 已有；事件类型含 `queue_update` | `event_json.nim` `makeJsonEventPrinter` |
 
 当前 HTTP 限制（已核实）：SSE 历史 512 事件、每会话订阅队列 256、每会话最多 32 个订阅者、请求体上限 8 MiB、默认最多 8 个活跃会话、审批等待硬编码 60 秒。`/v1/health` 无需鉴权，其余 `/v1/*` 需要 Bearer token；默认只监听 `127.0.0.1`。
@@ -482,7 +491,7 @@ MVP 保持“一个 serve 进程一个 `--workspace` 根目录”。
 
 - `POST /v1/sessions` 的 `cwd` 必须通过 `isPathWithinDir(workspace, cwd)` 校验（已有）；越界建议返回 `403`，`code:"outside_workspace"`。
 - 现有 `--workspace` 默认当前目录；宿主会为每个工作区启动独立进程，因此 G10 不阻塞 MVP。
-- P1：`serve` 支持重复 `--add-dir`（复用 `RuntimeBuildOptions.additionalDirs` / `addWorkspaceDir`），允许多根会话共享一个进程。
+- 已实现：`serve` 支持重复 `--add-dir`（复用 `RuntimeBuildOptions.additionalDirs` / `addWorkspaceDir`），允许多根会话共享一个进程。
 
 ### 5.11 限制与背压
 

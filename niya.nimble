@@ -3,7 +3,7 @@ from ./src/niya/release_info import NiyaVersion
 
 version       = NiyaVersion
 author        = "niya contributors"
-description   = "Minimal, extensible coding agent in Nim compatible with Pi configurations"
+description   = "Interactive and headless coding agent in Nim"
 license       = "MIT"
 srcDir        = "src"
 bin           = @["niya"]
