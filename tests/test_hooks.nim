@@ -60,3 +60,4 @@ suite "Hooks":
       timeoutMs = 100)
     check result.deny.len == 0
     check result.notices.len > 0
+    check "timed out" in result.notices[0]

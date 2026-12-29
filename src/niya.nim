@@ -231,7 +231,7 @@ proc runAuthSubcommand(args: seq[string]): int =
     raise newException(CliArgumentError, "Provider configuration options require login")
   if modelId.len == 0 and (thinking.len > 0 or baseUrl.len > 0):
     raise newException(CliArgumentError, "--thinking and --base-url require --model")
-  if thinking notin ["", "off", "none", "minimal", "low", "medium", "high", "xhigh", "max"]:
+  if thinking.len > 0 and tryParseThinkingLevel(thinking).isNone:
     raise newException(CliArgumentError, "Invalid --thinking level")
   if keyFromStdin and (action != "login" or "--api-key" in args):
     raise newException(CliArgumentError, "--api-key-stdin requires login without --api-key")
@@ -997,7 +997,7 @@ proc main(): int =
       cliApiKey = optionValue(rawArgs, i)
     of "--thinking":
       let level = optionValue(rawArgs, i).strip().toLowerAscii()
-      if level notin ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"]:
+      if tryParseThinkingLevel(level).isNone:
         raise newException(CliArgumentError, "--thinking expects off, minimal, low, medium, high, xhigh, or max")
       thinkingOv = some(parseThinkingLevel(level))
     of "--list-models":

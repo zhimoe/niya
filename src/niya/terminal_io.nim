@@ -418,9 +418,14 @@ proc styleDiffRemoved*(s: string): string =
   ansiWrap(fg(AmberToken.error) & ";" & bg(AmberToken.diffRemoveBg), s)
 proc styleInlineCode*(s: string): string =
   ansiWrap(fg(AmberToken.accent) & ";" & bg(AmberToken.surface), s)
+proc hasTerminalControl*(text: string): bool =
+  for r in text.runes:
+    if r.int < 32 or r.int in 0x7f .. 0x9f:
+      return true
+
 proc styleHyperlink*(url, label: string): string =
   ## Format an OSC 8 clickable terminal hyperlink when colors are active.
-  if not colorsEnabled or url.len == 0:
+  if not colorsEnabled or url.len == 0 or url.hasTerminalControl():
     return label
   "\x1b]8;;" & url & "\x07" & styleUnderline(styleLink(label)) & "\x1b]8;;\x07"
 
@@ -706,11 +711,6 @@ proc truncateVisible*(s: string, maxWidth: int, ellipsis = "…"): string =
   if ellW <= maxWidth:
     outBuf.add(ellipsis)
   outBuf
-
-proc hasTerminalControl(text: string): bool =
-  for r in text.runes:
-    if r.int < 32 or r.int in 0x7f .. 0x9f:
-      return true
 
 proc fitScreenRow*(line: string, width: int): string =
   ## Convert content to one independently paintable row. Keep SGR and OSC 8
@@ -1316,6 +1316,9 @@ proc resetTerminalEmergency*() =
       rawModeDepth = 0
     restoreTerminal()
   else:
+    if rawModeDepth > 0:
+      discard tcSetAttr(STDIN_FILENO, TCSANOW, addr savedOrigTerm)
+      rawModeDepth = 0
     discard posix.write(STDOUT_FILENO, cstring(ResetSeq), ResetSeq.len)
     fullScreenActive = false
 
@@ -1585,6 +1588,14 @@ proc readBracketedPaste(): string =
     let b = readInputByte(150)
     if b < 0:
       break
+    if buf.len >= 8 * 1024 * 1024:
+      # Drain the rest of the paste without interpreting it as key presses.
+      var tail = buf[^endMarker.len..^1] & char(b)
+      while not tail.endsWith(endMarker):
+        let next = readInputByte(150)
+        if next < 0: break
+        tail = tail[1..^1] & char(next)
+      return ""
     buf.add(char(b))
     if buf.endsWith(endMarker):
       buf.setLen(buf.len - endMarker.len)
@@ -1639,7 +1650,7 @@ proc decodeInputKey(first: int): KeyEvent =
           if params == "200" and ch == '~':
             return KeyEvent(kind: kkPaste, text: readBracketedPaste())
           return decodeCsiSequence(params, ch)
-        params.add(ch)
+        if params.len < 128: params.add(ch)
     of ord('O'):
       let next = readInputByte(35)
       if next in [ord('A'), ord('B'), ord('C'), ord('D'), ord('H'), ord('F')]:
@@ -1703,7 +1714,7 @@ proc searchExcerpt*(text: string, terms: openArray[string], width: int): string 
       match = max(match, folded.find(term))
   if match <= 0: return truncateVisible(plain, width)
   let firstRune = max(0, runeLen(folded[0 ..< match]) - width div 6)
-  let first = runeOffset(plain, firstRune)
+  let first = max(0, runeOffset(plain, firstRune))
   let leading = if first > 0: "…" else: ""
   truncateVisible(leading & plain[first .. ^1], width)
 

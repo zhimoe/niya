@@ -98,7 +98,7 @@ proc opAvailableThinkingLevels*(rt: AgentRuntime): seq[ThinkingLevel] =
 proc opSetThinkingLevel*(rt: AgentRuntime, rawLevel: string, strict = false):
     SessionOpResult[ThinkingLevel] =
   let trimmed = rawLevel.strip().toLowerAscii()
-  if strict and trimmed notin ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"]:
+  if strict and tryParseThinkingLevel(trimmed).isNone:
     return opErr[ThinkingLevel](soekInvalidArgs,
       "Invalid thinking level: " & rawLevel & " (expected off, minimal, low, medium, high, xhigh, max)")
   let parsed = parseThinkingLevel(trimmed, rt.thinkingLevel)

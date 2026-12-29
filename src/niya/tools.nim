@@ -4,7 +4,8 @@ import std/[algorithm, atomics, base64, httpclient, json, locks, options, os, se
 when not defined(windows):
   import std/monotimes
 import ./[types, config, trust, provider, utf8, redaction, taint, process_io, shell_tasks, browser, sha256, memory, session]
-export process_io
+import ./network_policy
+export network_policy, process_io
 
 const
   DefaultMaxLines* = 2000
@@ -325,8 +326,9 @@ proc feedShellSpill*(cap: ShellSpillCapture, chunk: string) =
   if cap.pending.len > ShellSpillPendingBytes:
     let targetCut = cap.pending.len - ShellSpillRedactionOverlap
     var cut = utf8BoundaryBefore(cap.pending, targetCut)
-    if cut == 0:
-      cut = targetCut
+    if cap.safety.redactSecrets:
+      cut = utf8BoundaryBefore(cap.pending, potentialSecretTailStart(cap.pending[0..<cut]))
+      if cut == 0 and cap.pending.len < 2 * ShellSpillPendingBytes: return
     cap.writeSpill(cap.pending[0 ..< cut])
     cap.pending = cap.pending[cut .. ^1]
 
@@ -736,26 +738,18 @@ proc execWriteTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   if permit.error.len > 0:
     return errorOutput(permit.error)
 
+  var expected = none(string)
   var before: Option[string] = none(string)
   var skipped = ""
   if fileExists(fullPath):
-    var diskBytes = ""
-    var diskReadOk = false
-    try:
-      if getFileSize(fullPath) > MaxFileSnapshotBytes:
-        skipped = "file exceeds the snapshot size limit"
-        if not ctx.fileStateCache.isNil:
-          diskBytes = readFile(fullPath)
-          diskReadOk = true
-      else:
-        diskBytes = readFile(fullPath)
-        diskReadOk = true
-        before = some(diskBytes)
-    except CatchableError:
-      skipped = "could not read the previous file contents"
+    let diskBytes = try: readFile(fullPath)
+      except CatchableError: return errorOutput("Cannot verify previous contents: " & rawPath)
+    expected = some(diskBytes)
+    if diskBytes.len > MaxFileSnapshotBytes:
+      skipped = "file exceeds the snapshot size limit"
+    else:
+      before = expected
     if not ctx.fileStateCache.isNil:
-      if not diskReadOk:
-        return errorOutput("Could not read existing file to verify state before overwrite: " & rawPath)
       let stateErr = ctx.fileStateCache.validateBeforeMutate(fullPath, rawPath, diskBytes, isEdit = false)
       if stateErr.len > 0:
         return errorOutput(stateErr)
@@ -773,7 +767,7 @@ proc execWriteTool(args: JsonNode, ctx: ToolContext): ToolOutput =
     let dir = parentDir(fullPath)
     if dir.len > 0 and not dirExists(dir):
       createDir(dir)
-    ctx.security.commitFileMutation(permit, content, expectedContent = before)
+    ctx.security.commitFileMutation(permit, content, expectedContent = expected)
     if not ctx.fileStateCache.isNil:
       ctx.fileStateCache.recordWrite(fullPath, content, preservePartial = false)
     var outp = okTextOutput("Successfully wrote " & $content.len & " bytes to " & rawPath)
@@ -1769,7 +1763,8 @@ proc execGrepTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   if not dirExists(searchPath) and not fileExists(searchPath):
     return errorOutput("Path not found: " & relDir)
 
-  let rgExe = if not ctx.security.isNil and ctx.security.workspaceReadsOnly: "" else: findExe("rg")
+  let rgExe = if not ctx.security.isNil and (ctx.security.workspaceReadsOnly or
+      ctx.security.rules.deny.len > 0 or ctx.security.rules.ask.len > 0): "" else: findExe("rg")
   if rgExe.len == 0:
     return execGrepPureNim(pattern, searchPath, globPat, (if ignoreCase: 1 else: 0), ctxLines, limit, ctx)
 
@@ -1989,39 +1984,6 @@ proc makeToolSearchTool*(reg: ToolRegistry): AgentTool =
   )
 
 # ToolRegistry construction and loadout preparation
-
-proc isPrivateHost*(host: string): bool =
-  var h = host.strip(chars = {'[', ']'}).toLowerAscii()
-  if h.startsWith("::ffff:"):
-    let mapped = h[7 .. ^1]
-    if '.' in mapped:
-      h = mapped
-    else:
-      let colon = mapped.find(':')
-      if colon > 0:
-        try:
-          let hi = parseHexInt(mapped[0 ..< colon])
-          let lo = parseHexInt(mapped[colon + 1 .. ^1])
-          if hi >= 0 and hi <= 0xFFFF and lo >= 0 and lo <= 0xFFFF:
-            h = $(hi shr 8) & "." & $(hi and 0xFF) & "." & $(lo shr 8) & "." & $(lo and 0xFF)
-        except ValueError:
-          return true
-  if h.len == 0 or h == "localhost" or h.endsWith(".localhost") or h.endsWith(".local") or h.endsWith(".internal"):
-    return true
-  if h == "::1" or h == "::" or h.startsWith("127.") or h == "0.0.0.0" or h.startsWith("0.") or
-      h.startsWith("10.") or h.startsWith("192.168.") or h.startsWith("169.254.") or
-      h.startsWith("fc") or h.startsWith("fd") or h.startsWith("fe80:"):
-    return true
-  if h.startsWith("172."):
-    let parts = h.split('.')
-    if parts.len >= 2:
-      try:
-        let second = parseInt(parts[1])
-        if second >= 16 and second <= 31:
-          return true
-      except ValueError:
-        discard
-  false
 
 proc splitTopLevel(s: string, delim: char): seq[string] =
   var bracketDepth = 0
@@ -2282,12 +2244,14 @@ type
 
   RawHttpFetchProc* = proc(url: string, headers: HttpHeaders, timeoutMs: int): RawHttpFetchResult {.gcsafe.}
 
-proc newProxiedHttpClient(url: string, timeoutMs: int): HttpClient =
-  let proxyUrl = resolveEffectiveProxy(url, "")
+proc newProxiedHttpClient(url, configuredProxy: string, timeoutMs: int): HttpClient =
+  let proxyUrl = resolveEffectiveProxy(url, configuredProxy)
+  if proxyUrl.len == 0: checkPublicResolution(parseUri(url).hostname)
   let proxy = if proxyUrl.len > 0: newProxy(proxyUrl) else: nil
   newHttpClient(
     userAgent = "Mozilla/5.0 (compatible; niya-agent/1.0)",
     maxRedirects = 0,
+    maxBodySize = 8 * 1024 * 1024,
     timeout = timeoutMs,
     proxy = proxy
   )
@@ -2305,6 +2269,7 @@ proc resolveRedirectTarget*(baseUrl, location: string): string =
   $combine(parseUri(baseUrl), locUri)
 
 proc validatePublicHttpUrl*(rawUrl: string): string =
+  if rawUrl.contains({chr(0)..chr(32), chr(127)}): return "invalid URL character"
   let parsed = parseUri(rawUrl)
   if parsed.scheme.toLowerAscii() notin ["http", "https"]:
     return "only http:// and https:// URLs are supported"
@@ -2323,7 +2288,7 @@ proc httpGetWithSafeRedirects*(
   abort: AbortFlag = nil,
   cancelFlag: ptr Atomic[bool] = nil,
   transport: RawHttpFetchProc = nil,
-  maxHops = MaxSafeHttpRedirects
+  maxHops = MaxSafeHttpRedirects, configuredProxy = ""
 ): tuple[ok: bool, finalUrl: string, status: int, headers: HttpHeaders, body, errMsg: string] =
   var curUrl = initialUrl
   for hop in 0 .. maxHops:
@@ -2342,7 +2307,7 @@ proc httpGetWithSafeRedirects*(
       if not transport.isNil:
         fetched = transport(curUrl, reqHeaders, timeoutMs)
       else:
-        let client = newProxiedHttpClient(curUrl, timeoutMs)
+        let client = newProxiedHttpClient(curUrl, configuredProxy, timeoutMs)
         defer: client.close()
         client.headers = reqHeaders
         let resp = client.get(curUrl)
@@ -2551,7 +2516,7 @@ proc fetchSingleUrl(
   security: SecurityPolicy = nil,
   abort: AbortFlag = nil,
   cancelFlag: ptr Atomic[bool] = nil,
-  transport: RawHttpFetchProc = nil
+  transport: RawHttpFetchProc = nil, configuredProxy = ""
 ): tuple[ok: bool, output: ToolOutput, errMsg: string] =
   let acceptHeader =
     if responseType == "json":
@@ -2565,7 +2530,7 @@ proc fetchSingleUrl(
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"
   })
   let fetched = httpGetWithSafeRedirects(
-    initialUrl = rawUrl,
+    initialUrl = rawUrl, configuredProxy = configuredProxy,
     reqHeaders = reqHeaders,
     timeoutMs = timeoutMs,
     toolKind = "web_fetch",
@@ -2603,6 +2568,7 @@ type
     errMsg: string
 
   FetchWorkerJob = object
+    configuredProxy: string
     url: string
     responseType: string
     selectExpr: string
@@ -2621,7 +2587,7 @@ proc runFetchWorker(job: FetchWorkerJob) {.thread, gcsafe.} =
     try:
       let res = fetchSingleUrl(job.url, job.responseType, job.selectExpr,
         job.timeoutMs, job.maxChars, security = job.security,
-        cancelFlag = job.winnerFound, transport = job.transport)
+        cancelFlag = job.winnerFound, transport = job.transport, configuredProxy = job.configuredProxy)
       if res.ok and not res.output.selectorMissed and not job.winnerFound.isNil:
         job.winnerFound[].store(true, moRelease)
       job.slot[] = FetchWorkerSlot(ok: res.ok, output: res.output, errMsg: res.errMsg)
@@ -2648,9 +2614,10 @@ proc execWebFetchWithTransport*(args: JsonNode, ctx: ToolContext,
   let timeoutMs = clamp(args{"timeout_ms"}.getInt(8000), 1000, 60000)
   let maxChars = clamp(args{"max_chars"}.getInt(20000), 500, 200000)
 
+  let proxy = if ctx.isNil: "" else: ctx.settings.httpProxy
   if candidates.len == 1:
     return fetchSingleUrl(candidates[0], responseType, selectExpr, timeoutMs, maxChars,
-      security = security, abort = abort, transport = transport).output
+      security = security, abort = abort, transport = transport, configuredProxy = proxy).output
 
   let raceTimeout = min(timeoutMs, 4000)
   var winnerFound: Atomic[bool]
@@ -2662,6 +2629,7 @@ proc execWebFetchWithTransport*(args: JsonNode, ctx: ToolContext,
   try:
     for i, u in candidates.pairs:
       createThread(threads[i], runFetchWorker, FetchWorkerJob(
+        configuredProxy: proxy,
         url: u,
         responseType: responseType,
         selectExpr: selectExpr,
@@ -2744,7 +2712,7 @@ proc execWebSearchTool*(args: JsonNode, ctx: ToolContext): ToolOutput =
   let abort = if ctx.isNil: nil else: ctx.abort
   let reqHeaders = newHttpHeaders({"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"})
   let fetched = httpGetWithSafeRedirects(
-    initialUrl = searchUrl,
+    initialUrl = searchUrl, configuredProxy = (if ctx.isNil: "" else: ctx.settings.httpProxy),
     reqHeaders = reqHeaders,
     timeoutMs = 3000,
     toolKind = "web_search",
@@ -2996,15 +2964,29 @@ proc execApplyPatchTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   var diffs: seq[string] = @[]
   var mutations: seq[FileMutation] = @[]
   var summaries: seq[string] = @[]
+  var sources, destinations: seq[FileWritePermit]
   for op in ops:
+    let path = resolvePathFrom(op.path, ctx.cwd)
+    var source = ctx.security.beginFileMutation(path, isEdit = op.kind != pokAdd)
+    let denial = ctx.security.confirmFileMutation(source)
+    if denial.len > 0: return errorOutput(denial)
+    sources.add(source)
+    var dest: FileWritePermit
+    if op.moveTo.len > 0:
+      let target = resolvePathFrom(op.moveTo, ctx.cwd)
+      dest = ctx.security.beginFileMutation(target, isEdit = false)
+      let err = ctx.security.confirmFileMutation(dest)
+      if err.len > 0: return errorOutput(err)
+      if fileExists(target): return errorOutput("Destination already exists: " & op.moveTo)
+    destinations.add(dest)
+
+  for index, op in ops:
+    var permit = sources[index]
     let fullPath = resolvePathFrom(op.path, ctx.cwd)
     case op.kind
     of pokAdd:
       if fileExists(fullPath):
         return errorOutput("Add File target already exists: " & op.path)
-      var permit = ctx.security.beginFileMutation(fullPath, isEdit = false)
-      let err = ctx.security.confirmFileMutation(permit)
-      if err.len > 0: return errorOutput(err)
       let content = op.lines.join("\n") & (if op.lines.len > 0: "\n" else: "")
       ctx.security.commitFileMutation(permit, content)
       if not ctx.fileStateCache.isNil:
@@ -3016,11 +2998,10 @@ proc execApplyPatchTool(args: JsonNode, ctx: ToolContext): ToolOutput =
     of pokDelete:
       if not fileExists(fullPath):
         return errorOutput("Delete File target not found: " & op.path)
-      var permit = ctx.security.beginFileMutation(fullPath, isEdit = true)
-      let err = ctx.security.confirmFileMutation(permit)
-      if err.len > 0: return errorOutput(err)
+      permit.verifySource(fullPath)
       let oldContent = readFile(fullPath)
       let oldMode = filePermBits(fullPath)
+      permit.verifySource(fullPath, some(oldContent))
       removeFile(fullPath)
       diffs.add(buildSimpleUnifiedDiff(op.path, oldContent, ""))
       mutations.add(FileMutation(path: safeCanonicalPath(fullPath), displayPath: op.path,
@@ -3029,6 +3010,7 @@ proc execApplyPatchTool(args: JsonNode, ctx: ToolContext): ToolOutput =
     of pokUpdate:
       if not fileExists(fullPath):
         return errorOutput("Update File target not found: " & op.path)
+      permit.verifySource(fullPath)
       let oldContent = readFile(fullPath)
       let oldMode = filePermBits(fullPath)
       if not ctx.fileStateCache.isNil:
@@ -3039,15 +3021,11 @@ proc execApplyPatchTool(args: JsonNode, ctx: ToolContext): ToolOutput =
         return errorOutput(op.path & ": " & applied.error)
       let targetDisplay = if op.moveTo.len > 0: op.moveTo else: op.path
       let targetFull = resolvePathFrom(targetDisplay, ctx.cwd)
-      var permit = ctx.security.beginFileMutation(targetFull, isEdit = (op.moveTo.len == 0))
       let diffText = buildSimpleUnifiedDiff(targetDisplay, oldContent, applied.updated)
-      let err = ctx.security.confirmFileMutation(permit, diffText)
-      if err.len > 0: return errorOutput(err)
       if op.moveTo.len > 0:
-        var delPermit = ctx.security.beginFileMutation(fullPath, isEdit = true)
-        let delErr = ctx.security.confirmFileMutation(delPermit)
-        if delErr.len > 0: return errorOutput(delErr)
-        ctx.security.commitFileMutation(permit, applied.updated)
+        permit.verifySource(fullPath, some(oldContent))
+        ctx.security.commitFileMutation(destinations[index], applied.updated)
+        permit.verifySource(fullPath, some(oldContent))
         removeFile(fullPath)
         mutations.add(FileMutation(path: safeCanonicalPath(fullPath), displayPath: op.path,
           before: some(oldContent), after: none(string), mode: oldMode))
@@ -3078,9 +3056,11 @@ proc execDeleteFileTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   if err.len > 0:
     return errorOutput(err)
   try:
+    permit.verifySource(fullPath)
     let oldContent = readFile(fullPath)
     let oldMode = filePermBits(fullPath)
     let canon = safeCanonicalPath(fullPath)
+    permit.verifySource(fullPath, some(oldContent))
     removeFile(fullPath)
     let diffText = buildSimpleUnifiedDiff(rawPath, oldContent, "")
     result = okTextOutput("Deleted " & rawPath, diff = diffText)
@@ -3107,11 +3087,13 @@ proc execMoveFileTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   let dstErr = ctx.security.confirmFileMutation(dstPermit)
   if dstErr.len > 0: return errorOutput(dstErr)
   try:
+    srcPermit.verifySource(srcFull)
     let oldContent = readFile(srcFull)
     let oldMode = filePermBits(srcFull)
     let srcCanon = safeCanonicalPath(srcFull)
     ctx.security.commitFileMutation(dstPermit, oldContent)
     let dstCanon = safeCanonicalPath(dstFull)
+    srcPermit.verifySource(srcFull, some(oldContent))
     removeFile(srcFull)
     if not ctx.fileStateCache.isNil:
       ctx.fileStateCache.recordWrite(dstFull, oldContent)
@@ -3179,6 +3161,8 @@ proc execGitLogTool(args: JsonNode, ctx: ToolContext): ToolOutput =
 proc execMemoryTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   let agentDir = if ctx.agentDir.len > 0: ctx.agentDir else: getAgentDir()
   let action = args{"action"}.getStr("list").strip().toLowerAscii()
+  if action != "list" and not ctx.security.isNil and (ctx.security.workspaceReadsOnly or ctx.security.sandboxMode != sandboxOff):
+    return errorOutput("Sandbox prohibits persistent memory changes")
   case action
   of "list":
     let items = loadMemories(agentDir)
@@ -3212,7 +3196,8 @@ proc execSearchSessionsTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   if query.len == 0:
     return errorOutput("Missing required parameter: query")
   let limit = clamp(args{"limit"}.getInt(10), 1, 50)
-  let allWorkspaces = args{"all_workspaces"}.getBool(false)
+  let allWorkspaces = args{"all_workspaces"}.getBool(false) and (ctx.security.isNil or
+    (not ctx.security.workspaceReadsOnly and ctx.security.sandboxMode == sandboxOff))
   let root = if ctx.sessionsRoot.len > 0: ctx.sessionsRoot
     else: (if ctx.agentDir.len > 0: ctx.agentDir / "sessions" else: getAgentDir() / "sessions")
   let cwdFilter = if allWorkspaces: "" else: ctx.cwd

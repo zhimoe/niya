@@ -1188,7 +1188,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check secondUser["content"][1]["type"].getStr() == "image_url"
     check "data:image/gif;base64," in secondUser["content"][1]["image_url"]["url"].getStr()
 
-  test "Plan Mode captures only final srStop replies, clears drafts on exit/session reset, and permits preview-only edit":
+  test "Plan Mode captures only final srStop replies, clears drafts on exit/session reset, and disables edit":
     let tmp = getTempDir() / ("niya_plan_capture_" & $nowUnixMs())
     let ws = tmp / "ws"
     let agentDir = tmp / "agent"
@@ -1228,6 +1228,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
       HttpStreamResponse(statusCode: 200)
 
     let cfg = loadConfigBundle(ws, agentDir, projectTrusted = true, loadContext = false)
+    cfg.settings.retry.maxRetries = 0
     let reg = newProviderRegistry(cfg, transport)
     let (model, _) = reg.resolveModel(cfg, "local/m", "", "")
     let sess = newSessionManager(ws, tmp / "sessions", persist = false)
@@ -1267,8 +1268,12 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     check rt.planDraftVersion == 0
     check rt.lastPlanText.len == 0
 
-    # reapplyPlanMode keeps Plan Mode locked after toolRegistry replacement.
+    check not rt.planMode
+    check "write" in rt.toolRegistry.activeNames
+    rt.enterPlanMode()
+    # Repeated reloads must preserve the original active set.
     rt.toolRegistry = newToolRegistry(DefaultBuiltInTools)
+    rt.reapplyPlanMode()
     rt.reapplyPlanMode()
     check "write" notin rt.toolRegistry.activeNames
     check "bash" notin rt.toolRegistry.activeNames

@@ -306,12 +306,14 @@ proc redactSecrets*(text: string): tuple[text: string, changed: bool] =
           if stop - tokStart >= 8:
             emitReplacement(tokStart, "[REDACTED:bearer-token]", stop)
             continue
-        if startsWithIgnoreAsciiCaseAt(work, "basic ", i):
-          var stop = i + 6
+        if startsWithIgnoreAsciiCaseAt(work, "basic", i) and i + 5 < work.len and work[i+5] in {' ', '\t'}:
+          var token = i + 5
+          while token < work.len and work[token] in {' ', '\t'}: inc token
+          var stop = token
           while stop < work.len and isBase64Char(work[stop]):
             inc stop
-          if stop - (i + 6) >= 8 and looksLikeBasicCredential(work, i, work[i + 6 ..< stop]):
-            emitReplacement(i + 6, "[REDACTED:basic-auth]", stop)
+          if stop - token >= 8 and looksLikeBasicCredential(work, i, work[token ..< stop]):
+            emitReplacement(token, "[REDACTED:basic-auth]", stop)
             continue
     of 'e':
       let jwtEnd = matchJwtAt(work, i)
@@ -334,7 +336,7 @@ proc containsKnownSecret*(text: string): bool =
 proc newStreamRedactor*(): StreamRedactor =
   StreamRedactor(pending: "", suppressed: false, inPrivateKey: false)
 
-proc potentialSecretTailStart(text: string): int =
+proc potentialSecretTailStart*(text: string): int =
   ## Keep a bounded trailing suffix when a partial secret prefix or active token could straddle a chunk boundary.
   if text.len == 0:
     return 0
@@ -360,6 +362,16 @@ proc feed*(sr: StreamRedactor, chunk: string): string =
   ## Feed a streaming chunk and emit the safe redacted prefix while buffering boundary-spanning tails.
   if sr.isNil or chunk.len == 0:
     return ""
+  if sr.inPrivateKey:
+    let data = sr.pending & chunk
+    let marker = data.find("-----END ")
+    let finish = if marker >= 0: data.find("PRIVATE KEY-----", marker) else: -1
+    if finish < 0:
+      sr.pending = data[max(0, data.len - 128)..^1]
+      return ""
+    sr.inPrivateKey = false
+    sr.pending = ""
+    return sr.feed(data[finish + "PRIVATE KEY-----".len..^1])
   if sr.suppressed:
     if '\n' in chunk:
       let nl = chunk.find('\n')
@@ -370,6 +382,11 @@ proc feed*(sr: StreamRedactor, chunk: string): string =
     return ""
   sr.pending.add(chunk)
   if sr.pending.len > StreamRedactMaxBuffer:
+    let start = sr.pending.rfind("-----BEGIN ")
+    if start >= 0 and sr.pending.find("-----END ", start) < 0:
+      sr.inPrivateKey = true
+      sr.pending = sr.pending[max(start, sr.pending.len - 128)..^1]
+      return "[REDACTED:private-key]"
     let redacted = redactSecrets(sr.pending).text
     sr.pending = ""
     sr.suppressed = true
@@ -385,7 +402,7 @@ proc feed*(sr: StreamRedactor, chunk: string): string =
 
 proc flush*(sr: StreamRedactor): string =
   ## Flush any remaining buffered bytes at end-of-stream.
-  if sr.isNil or sr.pending.len == 0:
+  if sr.isNil or sr.inPrivateKey or sr.pending.len == 0:
     return ""
   result = redactSecrets(sr.pending).text
   sr.pending = ""

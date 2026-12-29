@@ -5,7 +5,7 @@ when defined(windows):
   import std/winlean
 when defined(posix):
   import std/[locks, posix]
-import ./[types, config]
+import ./[types, config, shared_mutex]
 
 const ProtectedProjectEntries = [
   "settings.json",
@@ -49,6 +49,7 @@ type
     rememberOutputDir: bool
 
   SecurityPolicy* = ref object
+    grantLock, promptLock: SharedMutex
     cwd*: string
     additionalWorkspaces*: seq[string]
     agentDir*: string
@@ -74,6 +75,8 @@ proc sessionPermissionLabel*(action: PermissionAction): string =
 proc resetSessionPermissions*(policy: SecurityPolicy) =
   if policy.isNil:
     return
+  acquire(policy.grantLock)
+  defer: release(policy.grantLock)
   policy.sessionOutputDirs.clear()
   policy.sessionFetchOrigins.clear()
   policy.turnTainted = false
@@ -302,16 +305,34 @@ proc matchPermissionRule*(rule, toolKind, target: string, cwd = ""): bool =
           return true
     false
 
+proc extractEmbeddedShellSubcommands(cmd: string): seq[string]
+proc skipCommandWrappers(toks: seq[string]): int
+
+proc matchesRestriction(rule, kind, target, cwd: string, depth = 0): bool =
+  if matchPermissionRule(rule, kind, target, cwd): return true
+  if kind notin ["bash", "shell", "powershell"]: return false
+  for part in target.split({';', '&', '|', '(', ')', '\n'}):
+    var words = part.splitWhitespace()
+    let i = skipCommandWrappers(words)
+    if i >= words.len: continue
+    words[i] = words[i].replace("\\", "").replace("\"", "").replace("'", "")
+    if matchPermissionRule(rule, kind, words[i..^1].join(" "), cwd): return true
+    words[i] = extractFilename(words[i])
+    if matchPermissionRule(rule, kind, words[i..^1].join(" "), cwd): return true
+  if depth < 4:
+    for sub in extractEmbeddedShellSubcommands(target):
+      if sub != target and matchesRestriction(rule, kind, sub, cwd, depth + 1): return true
+
 proc evaluatePermissionRules*(policy: SecurityPolicy, toolKind, target: string):
     tuple[decision: PermissionRuleDecision, matchedRule: string] =
   ## Evaluate user-scoped permission rules with precedence: deny > ask > allow.
   if policy.isNil:
     return (prdNone, "")
   for r in policy.rules.deny:
-    if matchPermissionRule(r, toolKind, target, policy.cwd):
+    if matchesRestriction(r, toolKind, target, policy.cwd):
       return (prdDeny, r)
   for r in policy.rules.ask:
-    if matchPermissionRule(r, toolKind, target, policy.cwd):
+    if matchesRestriction(r, toolKind, target, policy.cwd):
       return (prdAsk, r)
   for r in policy.rules.allow:
     if matchPermissionRule(r, toolKind, target, policy.cwd):
@@ -452,9 +473,13 @@ proc checkNetworkAccess*(policy: SecurityPolicy, toolKind, target: string,
   # Taint reapproval for web_fetch when the turn has ingested untrusted external data.
   # web_search intentionally skips taint reapproval (while keeping its own output tainted).
   if toolKind == "web_fetch" and policy.turnTainted and policy.mode != smYolo:
+    acquire(policy.promptLock)
+    defer: release(policy.promptLock)
     let origin = webFetchOrigin(target)
-    if origin.len > 0 and origin in policy.sessionFetchOrigins:
-      return ""
+    block:
+      acquire(policy.grantLock)
+      defer: release(policy.grantLock)
+      if origin.len > 0 and origin in policy.sessionFetchOrigins: return ""
     let prompt = if promptOverride.isNil: policy.prompt else: promptOverride
     if not prompt.isNil:
       let labelTarget = if origin.len > 0: origin else: target
@@ -464,6 +489,8 @@ proc checkNetworkAccess*(policy: SecurityPolicy, toolKind, target: string,
         return ""
       of pdAllowSession:
         if origin.len > 0:
+          acquire(policy.grantLock)
+          defer: release(policy.grantLock)
           policy.sessionFetchOrigins.incl(origin)
         return ""
       of pdDeny:
@@ -551,7 +578,7 @@ proc hasProtectedProjectResources*(cwd: string): bool =
     cur = parent
   false
 
-proc readTrustStore*(agentDir: string): Table[string, Option[bool]] =
+proc readTrustStore*(agentDir: string, strict = false): Table[string, Option[bool]] =
   ## Load ~/.niya/agent/trust.json mapping canonical paths to true, false, or null.
   result = initTable[string, Option[bool]]()
   let path = agentDir / "trust.json"
@@ -560,6 +587,7 @@ proc readTrustStore*(agentDir: string): Table[string, Option[bool]] =
   try:
     let node = parseJson(stripUtf8Bom(readFile(path)))
     if node.kind != JObject:
+      if strict: raise newException(IOError, "Invalid trust store")
       return
     for k, v in node.pairs:
       case v.kind
@@ -568,15 +596,15 @@ proc readTrustStore*(agentDir: string): Table[string, Option[bool]] =
       of JNull:
         result[k] = none(bool)
       else:
-        discard
+        if strict: raise newException(IOError, "Invalid trust entry: " & k)
   except CatchableError:
-    discard
+    if strict: raise
 
 proc saveProjectTrust*(agentDir, dirPath: string, decision: Option[bool]) =
   ## Persist a project trust decision (true, false, or null to clear) into trust.json.
   createDir(agentDir)
   let path = agentDir / "trust.json"
-  var store = readTrustStore(agentDir)
+  var store = readTrustStore(agentDir, strict = true)
   let normTarget = safeCanonicalPath(dirPath)
   var matchedKey = ""
   for k in store.keys:
@@ -663,6 +691,7 @@ proc newSecurityPolicy*(
   prompt: PermissionPromptCallback = nil
 ): SecurityPolicy =
   SecurityPolicy(
+    grantLock: newSharedMutex(), promptLock: newSharedMutex(),
     cwd: normalizedPath(if cwd.isAbsolute: cwd else: getCurrentDir() / cwd),
     agentDir: agentDir,
     mode: mode,
@@ -697,6 +726,8 @@ proc askOrDeny(policy: SecurityPolicy, action: PermissionAction, target, reason:
                promptOverride: PermissionPromptCallback): string =
   let prompt = if promptOverride.isNil: policy.prompt else: promptOverride
   if not prompt.isNil:
+    acquire(policy.promptLock)
+    defer: release(policy.promptLock)
     let dec = prompt(action, target, reason)
     if dec == pdAllow:
       return ""
@@ -767,6 +798,8 @@ proc beginFileMutation*(policy: SecurityPolicy, targetPath: string, isEdit: bool
       let parent = parentDir(path)
       if dirExists(parent):
         let identity = getFileInfo(parent).id
+        acquire(policy.grantLock)
+        defer: release(policy.grantLock)
         if policy.sessionOutputDirs.hasKey(parent) and policy.sessionOutputDirs[parent] == identity:
           result.directoryGrant = parent
           result.parentIdentity = identity
@@ -787,6 +820,8 @@ proc confirmFileMutation*(policy: SecurityPolicy, permit: var FileWritePermit, d
   let reason = if diff.len > 0: permit.reason & "\n" & diff else: permit.reason
   if policy.prompt.isNil:
     return "Blocked by security policy (" & $policy.mode & " mode, non-interactive): " & permit.reason
+  acquire(policy.promptLock)
+  defer: release(policy.promptLock)
   case policy.prompt(permit.action, permit.path, reason)
   of pdAllow: discard
   of pdAllowSession:
@@ -795,6 +830,11 @@ proc confirmFileMutation*(policy: SecurityPolicy, permit: var FileWritePermit, d
     permit.rememberOutputDir = permit.action == paCreateOutsideFile
   of pdDeny: return "Blocked by user security prompt: " & permit.reason
   ""
+
+proc verifySource*(permit: FileWritePermit, path: string, expected = none(string)) =
+  if symlinkExists(path) or not pathsEqualPlatform(safeCanonicalPath(path), permit.path) or
+      not fileExists(path) or (expected.isSome and readFile(path) != expected.get):
+    raise newException(IOError, "Source changed during mutation: " & path)
 
 proc needsConfirmation*(permit: FileWritePermit): bool =
   permit.reason.len > 0
@@ -881,6 +921,8 @@ proc commitFileMutation*(policy: SecurityPolicy, permit: FileWritePermit, conten
       createHardlink(temp, path)
       removeFile(temp)
   if permit.rememberOutputDir:
+    acquire(policy.grantLock)
+    defer: release(policy.grantLock)
     policy.sessionOutputDirs[parent] = permit.parentIdentity
 
 proc normalizeCommandForCheck(cmd: string): string =
@@ -1066,6 +1108,8 @@ proc extractEmbeddedShellSubcommands(cmd: string): seq[string] =
 proc classifyProtectedWriteCommand(cmd: string): tuple[protected: bool, reason: string] =
   ## Detect shell writes/redirections targeting `.git/` internals or protected credential/agent config paths.
   let norm = normalizeCommandForCheck(cmd)
+  if "git config " in norm and "core.hookspath" in norm:
+    return (true, "Command changes protected Git hooks configuration")
   let protectedTargets = [".git/hooks", ".git/config", "/.ssh/", "/.aws/", "/.gnupg/", "/.kube/", ".netrc",
                             "/.pi/agent/", ".pi/settings.json", ".pi/mcp.json",
                             ".niya/"]
@@ -1152,7 +1196,9 @@ const CredentialCommandPatterns = [
   ("auth.json", "Command accesses stored API credentials (`auth.json`)"),
   ("mcp-auth.json", "Command accesses stored MCP OAuth tokens (`mcp-auth.json`)"),
   ("mcp-credentials", "Command accesses stored MCP OAuth credentials (`mcp-credentials`)"),
-  ("/.ssh/id_", "Command accesses private SSH keys"),
+  (".gnupg/", "Command accesses GPG credentials"),
+  (".niya/agent/", "Command accesses agent configuration"),
+  (".ssh/id_", "Command accesses private SSH keys"),
   ("id_rsa", "Command accesses private SSH key (`id_rsa`)"),
   ("id_ed25519", "Command accesses private SSH key (`id_ed25519`)"),
   (".aws/credentials", "Command accesses AWS credentials"),
@@ -1161,6 +1207,10 @@ const CredentialCommandPatterns = [
 ]
 
 proc classifyCredentialCommand(norm: string): tuple[sensitive: bool, reason: string] =
+  for word in norm.split({' ', '=', '>', '<', ';', '|', '&'}):
+    let base = extractFilename(word)
+    if base == ".env" or (base.startsWith(".env.") and base notin [".env.example", ".env.sample", ".env.template"]):
+      return (true, "Command accesses environment secrets")
   for (pat, why) in CredentialCommandPatterns:
     if pat in norm:
       return (true, why)
@@ -1211,6 +1261,16 @@ proc classifyDangerousCommandDepth(cmd: string, depth: int): tuple[dangerous: bo
 proc classifyDangerousCommand*(cmd: string): tuple[dangerous: bool, reason: string] =
   classifyDangerousCommandDepth(cmd, 0)
 
+proc sensitiveShellReason(cmd: string, depth = 0): string =
+  let cred = classifyCredentialCommand(normalizeCommandForCheck(cmd))
+  if cred.sensitive: return cred.reason
+  let write = classifyProtectedWriteCommand(cmd)
+  if write.protected: return write.reason
+  for sub in extractEmbeddedShellSubcommands(cmd):
+    if depth >= 4: return "Nested shell exceeds inspection depth"
+    result = sensitiveShellReason(sub, depth + 1)
+    if result.len > 0: return
+
 proc checkShellExecution*(policy: SecurityPolicy, command: string,
                           promptOverride: PermissionPromptCallback = nil): string =
   ## Return "" when executing shell command is allowed, or an error description when denied.
@@ -1219,13 +1279,9 @@ proc checkShellExecution*(policy: SecurityPolicy, command: string,
   let (ruleDec, matchedRule) = policy.evaluatePermissionRules("bash", command)
   if ruleDec == prdDeny:
     return "Blocked by permission deny rule (" & matchedRule & ")"
-  let norm = normalizeCommandForCheck(command)
-  let (isCred, credWhy) = classifyCredentialCommand(norm)
-  if isCred:
-    return policy.askOrDeny(paSensitiveFile, command, credWhy, promptOverride)
-  let (protWrite, protWhy) = classifyProtectedWriteCommand(command)
-  if protWrite:
-    return policy.askOrDeny(paSensitiveFile, command, protWhy, promptOverride)
+  let sensitive = sensitiveShellReason(command)
+  if sensitive.len > 0:
+    return policy.askOrDeny(paSensitiveFile, command, sensitive, promptOverride)
   if policy.mode == smYolo and ruleDec != prdAsk:
     return ""
   let (isDang, why) = classifyDangerousCommand(command)

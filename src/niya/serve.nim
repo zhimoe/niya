@@ -75,7 +75,7 @@ type
     threadJoined: Atomic[bool]
     resourcesReleased: Atomic[bool]
     activeSubscribers: Atomic[int]
-    activeWorkerCalls: Atomic[int]
+    activeWorkerCalls, activeAgentCalls: Atomic[int]
     metaLock: Lock
     meta: SessionMetadata
     subscribers: seq[ptr SseSubscriber]
@@ -91,6 +91,7 @@ type
     thread: Thread[HttpSession]
 
   ServeState = ref object
+    globalSubscribers: int
     opts: ServeOptions
     sessions: Table[string, HttpSession]
     stop: Atomic[bool]
@@ -923,6 +924,7 @@ proc closeHttpSession(state: ServeState, session: HttpSession) {.async.} =
     state.sessions.del(session.id)
   if not session.workerDone.load(moAcquire):
     session.abort.aborted = true
+    while session.activeAgentCalls.load(moAcquire) > 0: await sleepAsync(10)
     var closeSent = session.commands.trySend(WorkerRequest(op: "close"))
     while not session.workerDone.load(moAcquire):
       if not closeSent:
@@ -1046,6 +1048,13 @@ proc capabilities(opts: ServeOptions): JsonNode =
       "maxBodyBytes":8388608,"permissionTimeoutMs":opts.timeout * 1000}}
 
 proc globalEvents(state: ServeState, req: Request) {.async.} =
+  if state.globalSubscribers >= MaxSseSubscribersPerSession:
+    await respondError(req, Http429, "Too many global subscribers")
+    return
+  inc state.globalSubscribers
+  defer:
+    dec state.globalSubscribers
+    req.client.close()
   if not await sendSseChunk(req.client, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n"): return
   var previous = ""
   var ping = epochTime()
@@ -1059,7 +1068,36 @@ proc globalEvents(state: ServeState, req: Request) {.async.} =
       previous = data
       ping = epochTime()
     await sleepAsync(250)
-  req.client.close()
+
+type AgentHttpJob = ref object
+  manager: SubagentManager
+  op, id, task: string
+  done: Atomic[bool]
+  failed: bool
+  body: string
+
+proc manageAgent(job: AgentHttpJob) {.thread.} =
+  try:
+    {.cast(gcsafe).}:
+      let output = job.manager.manage(job.op, %*{"id": job.id, "to": job.id,
+        "mode": "steer", "task": job.task}, newAbortFlag())
+      job.failed = output.isError
+      job.body = collectText(output.content)
+  except CatchableError:
+    job.failed = true
+  finally:
+    job.done.store(true, moRelease)
+
+proc runAgentJob(session: HttpSession, job: AgentHttpJob) {.async.} =
+  if session.closing.load() or session.activeAgentCalls.load() >= 8:
+    job.failed = true
+    return
+  discard session.activeAgentCalls.fetchAdd(1)
+  defer: discard session.activeAgentCalls.fetchSub(1)
+  var worker: Thread[AgentHttpJob]
+  createThread(worker, manageAgent, job)
+  while not job.done.load(moAcquire): await sleepAsync(10)
+  joinThread(worker)
 
 type
   BrowserHttpJob = ref object
@@ -1706,10 +1744,14 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
           return
         let op = if parts.len == 5: "list_agents" elif parts[6] == "cancel": "cancel_agent" else: "send_agent"
         let id = if parts.len == 5: "" else: parts[5]
-        let task = if op == "send_agent": parseJson(req.body){"text"}.getStr else: ""
-        let output = mgr.manage(op, %*{"id":id,"to":id,"mode":"steer","task":task}, newAbortFlag())
-        if output.isError: await respondError(req, Http400, "Agent operation failed")
-        else: await respondRawJson(req, Http200, collectText(output.content))
+        let payload = try: (if req.body.strip.len > 0: parseJson(req.body) else: newJObject())
+          except CatchableError:
+            await respondError(req, Http400, "Invalid JSON body")
+            return
+        let job = AgentHttpJob(manager: mgr, op: op, id: id, task: payload{"text"}.getStr)
+        await runAgentJob(session, job)
+        if job.failed: await respondError(req, Http400, "Agent operation failed")
+        else: await respondRawJson(req, Http200, job.body)
       elif parts.len == 7 and parts[6] in ["merge", "discard"] and req.reqMethod == HttpPost:
         let reply = await callWorker(session, "agents_worktree",
           %*{"id": parts[5], "action": parts[6]}, requireIdle = true)
@@ -1790,13 +1832,21 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
       if action == "close" and header(req, "x-niya-idle-only") == "1" and session.busy.load():
         await respondError(req, Http409, "Session is busy")
         return
-      let deleteFile = action == "delete" and req.body.strip.len > 0 and parseJson(req.body){"deleteFile"}.getBool
-      if deleteFile:
-        if session.busy.load():
-          await respondError(req, Http409, "Session is busy")
+      let deleteFile = try: action == "delete" and req.body.strip.len > 0 and parseJson(req.body){"deleteFile"}.getBool
+        except CatchableError:
+          await respondError(req, Http400, "Invalid JSON body")
           return
-        removeFile(session.metadata().sessionPath)
+      if deleteFile and session.busy.load():
+        await respondError(req, Http409, "Session is busy")
+        return
+      let path = session.metadata().sessionPath
       await closeHttpSession(state, session)
+      if deleteFile and path.len > 0 and session.threadJoined.load():
+        for suffix in ["", ".leaf", ".goal", ".plan", ".lock"]:
+          if fileExists(path & suffix): removeFile(path & suffix)
+        let files = path & ".files"
+        if symlinkExists(files): removeFile(files)
+        elif dirExists(files): removeDir(files)
       await respondJson(req, Http202, %*{"closed": true})
     of "rewind":
       if parts.len == 5:

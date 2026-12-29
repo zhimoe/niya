@@ -451,6 +451,8 @@ proc createSessionManager(
   sessionName = "",
   parentSessionPath = ""
 ): SessionManager =
+  if customSessionId.contains({'/', '\\', ':', '\0'}) or customSessionId.strip() in [".", ".."]:
+    raise newException(ValueError, "Invalid session ID")
   let sid = if customSessionId.strip().len > 0: customSessionId.strip() else: genSessionUuid()
   let tsIso = nowIsoUtc()
   let fileStamp = now().utc.format("yyyyMMdd'T'HHmmss")
@@ -758,11 +760,14 @@ proc repairIncompleteToolTransactions*(messages: seq[AgentMessage]): tuple[
     let calls = collectToolCalls(msg.assistantBlocks)
     if calls.len == 0:
       continue
-    var seenIds = initHashSet[string]()
+    var expectedIds, seenIds: HashSet[string]
+    for call in calls:
+      if call.id.len > 0: expectedIds.incl(call.id)
     while i < messages.len and messages[i].role == mrToolResult:
-      if messages[i].toolCallId.len > 0:
-        seenIds.incl(messages[i].toolCallId)
-      result.messages.add(messages[i])
+      let id = messages[i].toolCallId
+      if id in expectedIds and id notin seenIds:
+        seenIds.incl(id)
+        result.messages.add(messages[i])
       inc i
     for tc in calls:
       if tc.id.len > 0 and tc.id notin seenIds:
@@ -943,13 +948,11 @@ proc summarizeSessionFile*(path: string): Option[SessionSummaryInfo] =
     let mtime = fInfo.lastWriteTime
     let fsize = fInfo.size
 
-    acquire(summaryCacheLock)
-    if summaryCache.hasKey(absPath):
-      let cached = summaryCache[absPath]
-      if cached.mtime == mtime and cached.size == fsize:
-        release(summaryCacheLock)
-        return some(cached.info)
-    release(summaryCacheLock)
+    withLock summaryCacheLock:
+      if summaryCache.hasKey(absPath):
+        let cached = summaryCache[absPath]
+        if cached.mtime == mtime and cached.size == fsize:
+          return some(cached.info)
 
     var sid = extractFilename(path)
     var cwd = ""
@@ -1022,11 +1025,10 @@ proc summarizeSessionFile*(path: string): Option[SessionSummaryInfo] =
       messageCount: msgCount,
       modifiedTime: mtime
     )
-    acquire(summaryCacheLock)
-    if summaryCache.len >= MaxSessionSummaryCacheEntries:
-      summaryCache.clear()
-    summaryCache[absPath] = SessionSummaryCacheEntry(mtime: mtime, size: fsize, info: summary)
-    release(summaryCacheLock)
+    withLock summaryCacheLock:
+      if summaryCache.len >= MaxSessionSummaryCacheEntries:
+        summaryCache.clear()
+      summaryCache[absPath] = SessionSummaryCacheEntry(mtime: mtime, size: fsize, info: summary)
     return some(summary)
   except CatchableError:
     return none(SessionSummaryInfo)

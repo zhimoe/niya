@@ -319,17 +319,20 @@ proc collectToolCalls*(blocks: openArray[ContentBlock]): seq[ContentBlock] =
     if b.kind == ckToolCall:
       result.add(b)
 
-proc parseThinkingLevel*(raw: string, fallback = tlMedium): ThinkingLevel =
-  ## Parse a Pi thinking level string case-insensitively.
+proc tryParseThinkingLevel*(raw: string): Option[ThinkingLevel] =
+  ## Parse a thinking level string case-insensitively.
   case raw.strip().toLowerAscii()
-  of "off", "none": tlOff
-  of "minimal": tlMinimal
-  of "low": tlLow
-  of "medium": tlMedium
-  of "high": tlHigh
-  of "xhigh": tlXHigh
-  of "max": tlMax
-  else: fallback
+  of "off", "none": some(tlOff)
+  of "minimal": some(tlMinimal)
+  of "low": some(tlLow)
+  of "medium": some(tlMedium)
+  of "high": some(tlHigh)
+  of "xhigh": some(tlXHigh)
+  of "max": some(tlMax)
+  else: none(ThinkingLevel)
+
+proc parseThinkingLevel*(raw: string, fallback = tlMedium): ThinkingLevel =
+  tryParseThinkingLevel(raw).get(fallback)
 
 proc parseToolExposure*(raw: string, fallback = teCodemode): ToolExposure =
   ## Parse an MCP exposure setting string (accepting codemode-deferred alias).

@@ -310,7 +310,9 @@ proc runRpcMode*(rt: AgentRuntime): int =
       )
       defer:
         currentAbort.aborted = true
-        discard runner.waitAndClose()
+        let outcome = runner.waitAndClose()
+        if outcome.error.len > 0:
+          writeRpcLine(%*{"type": "agent_end", "messages": [], "willRetry": false, "error": outcome.error})
         currentAbort = nil
         compacting = false
       while true:

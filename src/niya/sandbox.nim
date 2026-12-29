@@ -37,6 +37,7 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
         raise newException(IOError, "The Linux sandbox requires bubblewrap (bwrap)")
     let scratch = if scratchDir.len > 0: scratchDir
       else: expandFilename(createTempDir("niya-sandbox-", ""))
+    if scratchDir.len == 0: setFilePermissions(scratch, {fpUserRead, fpUserWrite, fpUserExec})
     policy.sandboxTempDir = scratch
     policy.sandboxMode = mode
     let rawHome = getHomeDir().strip(leading = false, chars = {'/', '\\'})
@@ -141,7 +142,7 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
         # Use strict --unshare-user (fail closed rather than silently degrading user namespace isolation).
         var wrap = @["--die-with-parent", "--unshare-user", "--unshare-ipc", "--unshare-pid", "--unshare-net", "--ro-bind", "/", "/",
           "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run"]
-        let maskHome = homeDir.len > 0 and homeDir != "/" and dirExists(homeDir) and homeDir != workspace
+        let maskHome = homeDir.len > 0 and homeDir != "/" and dirExists(homeDir) and homeDir notin allWorkspaces
         if maskHome:
           # Mount an empty tmpfs over $HOME first (writable while bwrap creates nested mountpoints,
           # then remounted read-only below) so host dotfiles/secrets are hidden by default.
@@ -173,8 +174,11 @@ proc configureSandbox*(policy: SecurityPolicy, mode: SandboxMode, scratchDir = "
           if hasAgentSkills:
             wrap.add(["--ro-bind", agentSkillsDir, agentSkillsDir])
         for sdir in sensitiveReadDirs:
-          if dirExists(sdir) and not isPathWithinDir(sdir, workspace) and visibleInSandbox(sdir):
+          if dirExists(sdir) and visibleInSandbox(sdir):
             wrap.add(["--tmpfs", sdir, "--remount-ro", sdir])
+        let netrc = homeDir / ".netrc"
+        if fileExists(netrc) and visibleInSandbox(netrc):
+          wrap.add(["--ro-bind", "/dev/null", netrc])
         if maskHome:
           wrap.add(["--remount-ro", homeDir])
         wrap.add(["--chdir", cwd, "--", exe])

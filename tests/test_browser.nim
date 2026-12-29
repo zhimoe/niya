@@ -244,7 +244,7 @@ suite "Browser control configuration and environment":
     writeFile(profileDir / "marker.txt", "login data")
     let cfg = BrowserSettings(mode: "profile", profileDir: profileDir)
     if isLocalPortOpen(DedicatedBrowserPort):
-      checkpoint("Skipping reset check because port " & DedicatedBrowserPort & " is in use")
+      skip()
     else:
       let reset = resetBrowserProfile(agentDir, cfg)
       check reset.ok

@@ -56,7 +56,7 @@ proc parseAcpOptions(args: seq[string], ok: var bool): AcpOptions =
     of "--api-key": result.cliApiKey = optionValue(args, i)
     of "--thinking":
       let raw = optionValue(args, i).toLowerAscii()
-      if raw notin ["off", "minimal", "low", "medium", "high", "xhigh", "max"]:
+      if tryParseThinkingLevel(raw).isNone:
         raise newException(CliArgumentError, "--thinking expects off, minimal, low, medium, high, xhigh, or max")
       result.thinking = some(parseThinkingLevel(raw))
     of "--security":
@@ -632,10 +632,6 @@ proc handlePrompt(state: AcpState, id: JsonNode, params: JsonNode) =
           "messageId": thoughtMessageId,
           "content": {"type": "text", "text": ev.streamEvent.thinkingDelta}
         })
-      of sekError:
-        if state.version == 1 and not v1Responded:
-          v1Responded = true
-          sendError(id, -32603, ev.streamEvent.errorMsg)
       else:
         discard
     of aekToolStart:
@@ -670,7 +666,10 @@ proc handlePrompt(state: AcpState, id: JsonNode, params: JsonNode) =
       if state.version == 1:
         if not v1Responded:
           v1Responded = true
-          sendResult(id, %*{"stopReason": stopReasonAcp(ev.finalMessage.stopReason)})
+          if ev.finalMessage.stopReason == srError:
+            sendError(id, -32603, ev.finalMessage.errorMessage)
+          else:
+            sendResult(id, %*{"stopReason": stopReasonAcp(ev.finalMessage.stopReason)})
       else:
         state.sendUpdate(%*{
           "sessionUpdate": "state_update",

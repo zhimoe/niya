@@ -1,7 +1,7 @@
 # Goal state persisted beside the Pi JSONL session, plus a small JSON codec.
 
 import std/[json, os, strutils]
-import ./[types, session, utf8, config]
+import ./[storage_paths, types, session, utf8, config]
 
 const
   GoalVersion* = 1
@@ -171,10 +171,10 @@ proc goalToJson*(state: GoalState): JsonNode =
 proc openGoalStore*(sm: SessionManager): GoalStore =
   result = GoalStore(path: goalSidecarPath(sm), writable: sm.persist,
     state: emptyGoalState())
-  if result.path.len == 0 or not fileExists(result.path):
+  if result.path.len == 0 or not fileExists(storagePath(result.path)):
     return
   try:
-    result.state = stateFromJson(parseJson(stripUtf8Bom(readFile(result.path))))
+    result.state = stateFromJson(parseJson(stripUtf8Bom(readFile(storagePath(result.path)))))
   except CatchableError:
     result.state = emptyGoalState()
 
@@ -182,7 +182,7 @@ proc saveGoalStore*(store: GoalStore) =
   if store.isNil or not store.writable or store.path.len == 0 or store.state.goal.len == 0:
     return
   store.state.updatedAt = nowUnixMs()
-  writeFileAtomic(store.path, encodeJsonUtf8(goalToJson(store.state)))
+  writeFileAtomic(storagePath(store.path), encodeJsonUtf8(goalToJson(store.state)))
 
 proc hasGoal*(store: GoalStore): bool =
   not store.isNil and store.state.goal.len > 0

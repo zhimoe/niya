@@ -1,9 +1,9 @@
 # Sub-agent supervisor: profiles, background jobs, worktrees, structured reports.
 
-import std/[json, jsonutils, locks, monotimes, options, os, osproc, streams, strtabs, strutils, tables, times]
+import std/[json, jsonutils, monotimes, options, os, osproc, streams, strtabs, strutils, tables, times]
 when defined(posix):
   import std/posix
-import ./[config, provider, tools, types, trust, subagent_profiles, worktree, utf8, redaction,
+import ./[shared_mutex, config, provider, tools, types, trust, subagent_profiles, worktree, utf8, redaction,
           jsonschema]
 
 const
@@ -136,7 +136,7 @@ type
     pendingReports*: seq[SubagentReport]
     maxIdleWorkers*: int
     idleTimeoutSeconds*: int
-    pollLock, ioLock, questionLock: Lock
+    pollLock, ioLock, questionLock: SharedMutex
     closed: bool
 
 proc newSubagentManager*(cwd, agentDir, sessionId: string,
@@ -151,9 +151,9 @@ proc newSubagentManager*(cwd, agentDir, sessionId: string,
     maxIdleWorkers: SubagentMaxIdleWorkers,
     idleTimeoutSeconds: SubagentIdleTimeoutSeconds
   )
-  result.pollLock.initLock()
-  result.ioLock.initLock()
-  result.questionLock.initLock()
+  result.pollLock = newSharedMutex()
+  result.ioLock = newSharedMutex()
+  result.questionLock = newSharedMutex()
 
 proc toolReply(node: JsonNode): ToolOutput =
   ToolOutput(content: @[textBlock(encodeJsonUtf8(node))])
@@ -235,7 +235,8 @@ proc closeChild(m: SubagentManager, job: SubagentJob, terminate: bool) =
   except CatchableError:
     discard
   finally:
-    child.close()
+    try: child.close()
+    except CatchableError: discard
     job.pending.setLen(0)
 
 proc writeChildFrame(m: SubagentManager, job: SubagentJob, frame: JsonNode): bool =
@@ -583,13 +584,14 @@ proc takeReports*(m: SubagentManager): seq[SubagentReport] =
 proc close*(m: SubagentManager) =
   if m.isNil:
     return
+  acquire(m.pollLock)
+  defer: release(m.pollLock)
   acquire(m.ioLock)
   let alreadyClosed = m.closed
   m.closed = true
   release(m.ioLock)
   if alreadyClosed:
     return
-  acquire(m.pollLock)
   m.pollLocked()
   for job in m.jobs.values:
     if not job.child.isNil:
@@ -601,10 +603,6 @@ proc close*(m: SubagentManager) =
           job.finalizeWorktree()
     elif not job.worktreeFinalized:
       job.finalizeWorktree()
-  release(m.pollLock)
-  m.pollLock.deinitLock()
-  m.questionLock.deinitLock()
-  m.ioLock.deinitLock()
 
 proc spawn*(m: SubagentManager, profile: AgentProfile, task, description: string,
             background: bool, contextMode: SubagentContext, isolation: SubagentIsolation,
@@ -613,23 +611,21 @@ proc spawn*(m: SubagentManager, profile: AgentProfile, task, description: string
   if task.len == 0 or task.len > SubagentMaxTaskBytes:
     return subagentToolError("Provide a nonempty task under " & $SubagentMaxTaskBytes & " bytes.")
   var id = ""
-  acquire(m.pollLock)
-  m.pollLocked()
-  if m.closed:
-    release(m.pollLock)
-    return subagentToolError("Subagent manager is closed.")
-  if m.runSpawnCount >= SubagentMaxPerRun:
-    release(m.pollLock)
-    return subagentToolError("Reached the subagent task limit for this run.")
-  var running = 0
-  for job in m.jobs.values:
-    if job.state == saRunning: inc running
-  if running >= SubagentMaxConcurrent:
-    release(m.pollLock)
-    return subagentToolError("All " & $SubagentMaxConcurrent & " subagent slots are in use. Wait for or cancel a running subagent.")
-  inc m.nextId
-  id = "agent-" & $m.nextId
-  release(m.pollLock)
+  block:
+    acquire(m.pollLock)
+    defer: release(m.pollLock)
+    m.pollLocked()
+    if m.closed:
+      return subagentToolError("Subagent manager is closed.")
+    if m.runSpawnCount >= SubagentMaxPerRun:
+      return subagentToolError("Reached the subagent task limit for this run.")
+    var running = 0
+    for job in m.jobs.values:
+      if job.state == saRunning: inc running
+    if running >= SubagentMaxConcurrent:
+      return subagentToolError("All " & $SubagentMaxConcurrent & " subagent slots are in use. Wait for or cancel a running subagent.")
+    inc m.nextId
+    id = "agent-" & $m.nextId
 
   var request = prepare(profile)
   if request.access.error.len > 0: return subagentToolError(request.access.error)
@@ -701,15 +697,14 @@ proc spawn*(m: SubagentManager, profile: AgentProfile, task, description: string
     return subagentToolError("Could not send the task to the subagent.")
   release(m.ioLock)
   acquire(m.pollLock)
+  defer: release(m.pollLock)
   if m.closed:
-    release(m.pollLock)
     m.closeChild(job, terminate = true)
     job.finalizeWorktree()
     return subagentToolError("Subagent manager is closed.")
   inc m.runSpawnCount
   m.jobs[id] = job
   let replyNode = subagentJobJson(m, id, job)
-  release(m.pollLock)
   toolReply(replyNode)
 
 proc resolveSpawnPlan(profiles: seq[AgentProfile], item: JsonNode):
@@ -798,14 +793,16 @@ proc spawnFromArgs*(m: SubagentManager, profiles: seq[AgentProfile], args: JsonN
       return subagentToolError(error)
     requests.add(request)
 
-  acquire(m.pollLock)
-  m.pollLocked()
-  var running = 0
-  for job in m.jobs.values:
-    if job.state == saRunning:
-      inc running
-  let capacity = min(SubagentMaxConcurrent - running, SubagentMaxPerRun - m.runSpawnCount)
-  release(m.pollLock)
+  var capacity: int
+  block:
+    acquire(m.pollLock)
+    defer: release(m.pollLock)
+    m.pollLocked()
+    var running = 0
+    for job in m.jobs.values:
+      if job.state == saRunning:
+        inc running
+    capacity = min(SubagentMaxConcurrent - running, SubagentMaxPerRun - m.runSpawnCount)
   if plans.len > capacity:
     let message = "Cannot start " & $plans.len & " subagent(s); " &
       $max(0, capacity) & " slot(s) available."
@@ -859,7 +856,6 @@ proc sendFollowup*(m: SubagentManager, id, task: string): ToolOutput =
     # The worker is already on a task; the frame is consumed after that result.
     inc job.runsOutstanding
     job.started = getMonoTime()
-    job.resetQuestionWait()
   else:
     job.state = saRunning
     job.receivedResult = false
@@ -890,10 +886,10 @@ proc pendingQuestionCount(m: SubagentManager, job: SubagentJob): int =
 
 proc statusCounts*(m: SubagentManager): tuple[running, waiting: int] =
   ## Lock-ordered (pollLock -> questionLock) fast subagent badge counts for the TUI statusline.
-  if m.isNil or m.closed:
-    return (0, 0)
+  if m.isNil: return (0, 0)
   acquire(m.pollLock)
   defer: release(m.pollLock)
+  if m.closed: return (0, 0)
   for _, job in m.jobs.pairs:
     let qCount = m.pendingQuestionCount(job)
     if qCount > 0:
@@ -1075,35 +1071,35 @@ proc manage*(m: SubagentManager, name: string, args: JsonNode, abort: AbortFlag)
     if requested.isNil or requested.kind != JArray or requested.len == 0:
       return subagentToolError("Provide an array of one or more subagent IDs.")
     var ids: seq[string]
-    acquire(m.pollLock)
-    m.pollLocked()
-    for item in requested:
-      let id = item.getStr()
-      if not m.jobs.hasKey(id):
-        release(m.pollLock)
-        return subagentToolError("Unknown subagent ID: " & id)
-      if id notin ids: ids.add(id)
-    release(m.pollLock)
+    block:
+      acquire(m.pollLock)
+      defer: release(m.pollLock)
+      m.pollLocked()
+      for item in requested:
+        let id = item.getStr()
+        if not m.jobs.hasKey(id):
+          return subagentToolError("Unknown subagent ID: " & id)
+        if id notin ids: ids.add(id)
     let timeoutMs = clamp(args{"timeoutMs"}.getInt(SubagentMaxWaitMs), 0, SubagentMaxWaitMs)
     let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
     while true:
       if abort.pollAbort(): return subagentToolError("Waiting for subagents was cancelled.")
-      acquire(m.pollLock)
-      m.pollLocked()
-      var allDone = true
-      var hasQuestions = false
-      for id in ids:
-        if m.jobs[id].state == saRunning:
-          allDone = false
-        if m.pendingQuestionCount(m.jobs[id]) > 0:
-          hasQuestions = true
-      if allDone or hasQuestions or getMonoTime() >= deadline:
-        var agents = newJArray()
+      block:
+        acquire(m.pollLock)
+        defer: release(m.pollLock)
+        m.pollLocked()
+        var allDone = true
+        var hasQuestions = false
         for id in ids:
-          agents.add(subagentJobJson(m, id, m.jobs[id], includeOutput = true, includeQuestions = true))
-        release(m.pollLock)
-        return toolReply(%*{"agents": agents, "allDone": allDone})
-      release(m.pollLock)
+          if m.jobs[id].state == saRunning:
+            allDone = false
+          if m.pendingQuestionCount(m.jobs[id]) > 0:
+            hasQuestions = true
+        if allDone or hasQuestions or getMonoTime() >= deadline:
+          var agents = newJArray()
+          for id in ids:
+            agents.add(subagentJobJson(m, id, m.jobs[id], includeOutput = true, includeQuestions = true))
+          return toolReply(%*{"agents": agents, "allDone": allDone})
       sleep(30)
   else:
     return subagentToolError("Unknown subagent tool: " & name)

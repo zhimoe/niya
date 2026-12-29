@@ -65,6 +65,8 @@ proc hookEnvironment(inv: HookInvocation): StringTableRef =
     let up = key.toUpperAscii()
     if up in allowedUpper or up.startsWith("LC_"):
       result[key] = value
+  if not inv.policy.isNil and inv.policy.sandboxTempDir.len > 0:
+    for name in ["TMPDIR", "TMP", "TEMP"]: result[name] = inv.policy.sandboxTempDir
   result["NIYA_HOOK"] = "1"
   result["NIYA_HOOK_EVENT"] = $inv.event
   result["NIYA_SESSION_ID"] = inv.sessionId
@@ -108,10 +110,14 @@ proc runOne(spec: HookSpec, inv: HookInvocation): tuple[code: int, stdout, stder
   let (wrappedExe, wrappedArgs) = inv.policy.wrapProcess(exe, baseArgs, inv.cwd)
   let reply = runProcessCapture(wrappedExe, wrappedArgs & @[command], inv.cwd,
     hookEnvironment(inv), spec.timeoutMs.float / 1000.0, inv.abort,
-    stdinPayload = encodeJsonUtf8(payloadFor(inv)))
+    stdinPayload = encodeJsonUtf8(payloadFor(inv)), captureLimit = 65536)
+  if reply.timedOut: return (-1, "", "Hook timed out after " & $spec.timeoutMs & " ms")
   var stderr = ""
   try:
-    stderr = readFile(stderrPath)
+    let f = open(stderrPath)
+    defer: f.close()
+    stderr = newString(65536)
+    stderr.setLen(f.readBuffer(addr stderr[0], stderr.len))
   except CatchableError:
     discard
   (reply.exitCode, clipHookOutput(reply.output), clipHookOutput(stderr))

@@ -346,6 +346,17 @@ proc readNextIdLocked(storeDir: string): int =
         maxId = id
   maxId + 1
 
+proc supervisorGone(meta: JsonNode): bool =
+  let pid = meta{"supervisorPid"}.getInt()
+  if pid <= 0 or pid > high(int32).int: return false
+  when defined(windows):
+    let handle = openProcess(0x00100000, 0, DWORD(pid))
+    if handle == 0: return getLastError() == 87
+    defer: discard closeHandle(handle)
+    waitForSingleObject(handle, 0) == 0
+  else:
+    kill(Pid(pid), 0) != 0 and errno == ESRCH
+
 proc persistentRunningCountLocked(storeDir: string): int =
   if not dirExists(tasksDir(storeDir)):
     return 0
@@ -359,8 +370,7 @@ proc persistentRunningCountLocked(storeDir: string): int =
     if meta.isNone:
       continue
     let state = parseTaskState(meta.get{"state"}.getStr("failed"))
-    if state in {stsRunning, stsStopping} or
-        (state == stsRunning and fileExists(stopPathFor(storeDir, id))):
+    if state in {stsRunning, stsStopping} and not supervisorGone(meta.get):
       inc result
 
 proc pruneFinishedLocked(storeDir: string) =
@@ -404,6 +414,9 @@ proc launchDetachedSupervisor(exe: string, args: seq[string]): bool =
       let code = p.waitForExit(timeout = 5000)
       if code == -1 and p.peekExitCode() == -1:
         try: p.terminate() except CatchableError: discard
+        if p.waitForExit(timeout = 500) == -1:
+          p.kill()
+          discard p.waitForExit(timeout = 500)
         return false
       code == 0
     else:
@@ -415,6 +428,9 @@ proc launchDetachedSupervisor(exe: string, args: seq[string]): bool =
       let code = p.waitForExit(timeout = 3000)
       if code == -1 and p.peekExitCode() == -1:
         try: p.terminate() except CatchableError: discard
+        if p.waitForExit(timeout = 500) == -1:
+          p.kill()
+          discard p.waitForExit(timeout = 500)
         return false
       code == 0
   except CatchableError:
@@ -530,6 +546,8 @@ proc listPersistent(m: ShellTaskManager): seq[ShellTaskInfo] =
     if meta.isNone:
       continue
     var task = metaToInfo(meta.get)
+    if task.state in {stsRunning, stsStopping} and supervisorGone(meta.get):
+      task.state = stsFailed
     if task.id <= 0:
       task.id = id
     if task.logPath.len == 0:
@@ -585,6 +603,7 @@ proc clearPersistent(m: ShellTaskManager) =
   let deadline = getMonoTime() + initDuration(milliseconds = 2000)
   while persistentRunningCountLocked(storeDir) > 0 and getMonoTime() < deadline:
     sleep(20)
+  if persistentRunningCountLocked(storeDir) > 0: return
   for kind, path in walkDir(tasksDir(storeDir)):
     if kind == pcFile:
       try: removeFile(path) except OSError: discard

@@ -8,7 +8,7 @@ suite "End-to-End CLI Binary + Live Local HTTP SSE Provider + Live Streamable HT
     let pythonExe = findExe("python3")
     let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)
     if pythonExe.len == 0 or not fileExists(niyaBin):
-      echo "  (Skipping subagent E2E test: requires python3 and compiled ./niya)"
+      skip()
     else:
       let fixture = getCurrentDir() / "tests" / "check_subagents.py"
       let (output, status) = execCmdEx(quoteShellCommand([pythonExe, fixture, niyaBin]))
@@ -17,12 +17,12 @@ suite "End-to-End CLI Binary + Live Local HTTP SSE Provider + Live Streamable HT
 
   test "Live pi-web-access MCP integration (opt-in)":
     if getEnv("NIYA_LIVE_PI_WEB_ACCESS") notin ["1", "true", "yes"]:
-      echo "  (Skipping live pi-web-access check: NIYA_LIVE_PI_WEB_ACCESS is not set)"
+      skip()
     else:
       let pythonExe = findExe("python3")
       let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)
       if pythonExe.len == 0 or not fileExists(niyaBin):
-        echo "  (Skipping live pi-web-access check: requires python3 and compiled ./niya)"
+        skip()
       else:
         let fixture = getCurrentDir() / "tests" / "check_pi_web_access.py"
         let (output, status) = execCmdEx(quoteShellCommand([pythonExe, fixture, niyaBin]))
@@ -33,7 +33,7 @@ suite "End-to-End CLI Binary + Live Local HTTP SSE Provider + Live Streamable HT
     let pythonExe = findExe("python3")
     let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)
     if pythonExe.len == 0 or not fileExists(niyaBin):
-      echo "  (Skipping browser E2E test: requires python3 and compiled ./niya)"
+      skip()
     else:
       let fixture = getCurrentDir() / "tests" / "check_browser.py"
       let (output, status) = execCmdEx(quoteShellCommand([pythonExe, fixture, niyaBin]))
@@ -44,7 +44,7 @@ suite "End-to-End CLI Binary + Live Local HTTP SSE Provider + Live Streamable HT
     let pythonExe = findExe("python3")
     let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)
     if pythonExe.len == 0 or not fileExists(niyaBin):
-      echo "  (Skipping cross-process task E2E test: requires python3 and compiled ./niya)"
+      skip()
     else:
       let fixture = getCurrentDir() / "tests" / "check_cross_process_tasks.py"
       let (output, status) = execCmdEx(quoteShellCommand([pythonExe, fixture, niyaBin]))
@@ -55,7 +55,7 @@ suite "End-to-End CLI Binary + Live Local HTTP SSE Provider + Live Streamable HT
     let pythonExe = findExe("python3")
     let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)
     if pythonExe.len == 0 or not fileExists(niyaBin):
-      echo "  (Skipping MCP OAuth E2E test: requires python3 and compiled ./niya)"
+      skip()
     else:
       let fixture = getCurrentDir() / "tests" / "mock_mcp_oauth.py"
       let (output, status) = execCmdEx(quoteShellCommand([pythonExe, fixture, niyaBin]))
@@ -66,7 +66,7 @@ suite "End-to-End CLI Binary + Live Local HTTP SSE Provider + Live Streamable HT
     let pythonExe = findExe("python3")
     let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)
     if pythonExe.len == 0 or not fileExists(niyaBin):
-      echo "  (Skipping blackbox HTTP E2E test: requires python3 and compiled ./niya)"
+      skip()
     else:
       let root = getTempDir() / ("niya_e2e_" & $nowUnixMs())
       let agentDir = root / "agent"
@@ -467,7 +467,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
   test "CLI top-level and subcommand --help outputs are structured and command-specific":
     let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)
     if not fileExists(niyaBin):
-      echo "  (Skipping CLI help test: requires compiled ./niya)"
+      skip()
     else:
       let (topHelp, topCode) = execCmdEx(quoteShellCommand([niyaBin, "--help"]))
       check topCode == 0

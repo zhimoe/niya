@@ -431,6 +431,9 @@ proc launchDetached(exe: string, args: seq[string]): tuple[ok: bool, error: stri
       let code = p.waitForExit(timeout = 3000)
       if code == -1 and p.peekExitCode() == -1:
         try: p.terminate() except CatchableError: discard
+        if p.waitForExit(timeout = 500) == -1:
+          p.kill()
+          discard p.waitForExit(timeout = 500)
         return (false, "Timed out launching browser")
       if code != 0:
         return (false, "Failed to launch browser (exit " & $code & ")")

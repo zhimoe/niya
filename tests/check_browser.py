@@ -86,8 +86,8 @@ def main():
         return 2
     binary = Path(sys.argv[1]).resolve()
     if not binary.exists():
-        print("SKIP: niya binary not found: " + str(binary))
-        return 0
+        print("niya binary not found: " + str(binary), file=sys.stderr)
+        return 2
     with tempfile.TemporaryDirectory(prefix="niya-browser-") as tmp:
         root = Path(tmp)
         workspace = root / "workspace"

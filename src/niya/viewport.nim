@@ -607,6 +607,7 @@ proc historyView*(t: Transcript): HistoryView =
     lineOffset: t.prunedLines + max(0, past - t.visibleRows))
 
 proc historyPoint*(view: HistoryView, point: ScreenPoint): ScreenPoint =
+  if view.pastBodyRow <= view.firstBodyRow: return (view.lineOffset, point.col)
   (view.lineOffset + clamp(point.row, view.firstBodyRow, view.pastBodyRow - 1), point.col)
 
 proc scrollForDrag*(t: Transcript, view: HistoryView, pointerRow: int): bool =

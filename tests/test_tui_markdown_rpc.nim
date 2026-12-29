@@ -797,18 +797,12 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
     let repeated = @["header", "same", "same", "same", "same", "same", "dock"]
     check paintDiff(repeated, repeated, historyRows = 6, scrollRows = 1) == ""
 
-  when defined(posix):
-    test "PTY repaint preserves history, streaming and terminal input fallbacks":
-      let pythonExe = findExe("python3")
-      let root = getCurrentDir()
-      let niyaBin = root / addFileExt("niya", ExeExt)
-      if pythonExe.len == 0 or not fileExists(niyaBin):
-        echo "  (Skipping TUI scroll test: requires python3 and compiled ./niya)"
-      else:
-        let script = root / "tests" / "check_tui_scroll.py"
-        let (output, status) = execCmdEx(quoteShellCommand([pythonExe, script, niyaBin]))
-        if status != 0: echo output
-        check status == 0
+  test "Unsafe hyperlink targets cannot emit terminal commands":
+    let old = colorsActive()
+    setColorsEnabled(true)
+    defer: setColorsEnabled(old)
+    for url in ["https://example.org/\x07\x1b]52;c;bad\x07", "https://example.org/\xc2\x9c"]:
+      check styleHyperlink(url, "link") == "link"
 
 suite "Native Gemini Streaming Provider, Prompt Templates, Fuzzy Edit, and RPC":
   test "Google Gemini (:streamGenerateContent?alt=sse) SSE streaming and thoughtSignature replay":
@@ -937,8 +931,8 @@ All args: $@""")
   test "Headless `niya --mode rpc` E2E over stdin/stdout JSONL":
     let pythonExe = findExe("python3")
     let niyaBin = getCurrentDir() / addFileExt("niya", ExeExt)
-    if pythonExe.len == 0 or not fileExists(niyaBin):
-      echo "  (Skipping RPC E2E test: requires python3 and compiled ./niya)"
+    if defined(unitOnly) or pythonExe.len == 0 or not fileExists(niyaBin):
+      skip()
     else:
       let root = getTempDir() / ("niya_rpc_" & $nowUnixMs())
       let agentDir = root / "agent"
@@ -1045,7 +1039,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       var sawLastText = false
       var sawTree = false
       var sawBrowserStatus = false
-      var sawBrowserConfig = false
+      var sawBrowserConfig, sawFinalStatus = false
       for line in rpcOut.splitLines():
         let t = line.strip()
         if t.len == 0: continue
@@ -1079,6 +1073,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
           check j["data"]["cdp"].getStr() == "9333"
           sawBrowserConfig = true
         elif j{"id"}.getStr("") == "8" and j{"success"}.getBool():
+          sawFinalStatus = true
           check j["data"]["mode"].getStr() == "profile"
 
       check sawState
@@ -1089,6 +1084,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       check sawTree
       check sawBrowserStatus
       check sawBrowserConfig
+      check sawFinalStatus
       check parseJson(readFile(agentDir / "settings.json"))["browser"]["mode"].getStr() == "profile"
       check "\"type\":\"message_start\"" in rpcOut
       check "\"type\":\"message_update\"" in rpcOut

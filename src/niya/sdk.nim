@@ -239,6 +239,7 @@ proc sessionId*(a: NiyaAgent): string =
     return ""
   acquire(a.stateLock.raw)
   defer: release(a.stateLock.raw)
+  if a.busy: raise newException(IOError, "NiyaAgent already has an active turn.")
   if a.closed.load(moAcquire) or a.bundle.isNil: "" else: a.bundle.rt.session.id
 
 proc sessionPath*(a: NiyaAgent): string =
@@ -246,6 +247,7 @@ proc sessionPath*(a: NiyaAgent): string =
     return ""
   acquire(a.stateLock.raw)
   defer: release(a.stateLock.raw)
+  if a.busy: raise newException(IOError, "NiyaAgent already has an active turn.")
   if a.closed.load(moAcquire) or a.bundle.isNil: "" else: a.bundle.rt.session.filePath
 
 proc loadSession*(a: NiyaAgent, path: string) =
@@ -378,6 +380,7 @@ proc listShellTasks*(a: NiyaAgent): JsonNode =
   if a.isNil: return newJArray()
   acquire(a.stateLock.raw)
   defer: release(a.stateLock.raw)
+  if a.busy: raise newException(IOError, "NiyaAgent already has an active turn.")
   if a.closed.load(moAcquire) or a.bundle.isNil: return newJArray()
   opListShellTasks(a.bundle.rt)
 
@@ -392,6 +395,7 @@ proc readShellTaskLog*(a: NiyaAgent, id: int): JsonNode =
   if a.isNil: raise newException(IOError, "NiyaAgent is closed.")
   acquire(a.stateLock.raw)
   defer: release(a.stateLock.raw)
+  if a.busy: raise newException(IOError, "NiyaAgent already has an active turn.")
   if a.closed.load(moAcquire) or a.bundle.isNil:
     raise newException(IOError, "NiyaAgent is closed.")
   let res = opReadShellTaskLog(a.bundle.rt, id)
@@ -403,6 +407,7 @@ proc stopShellTask*(a: NiyaAgent, id: int) =
   if a.isNil: return
   acquire(a.stateLock.raw)
   defer: release(a.stateLock.raw)
+  if a.busy: raise newException(IOError, "NiyaAgent already has an active turn.")
   if a.closed.load(moAcquire) or a.bundle.isNil: return
   let res = opStopShellTask(a.bundle.rt, id)
   if not res.ok:
@@ -431,6 +436,7 @@ proc searchSessions*(a: NiyaAgent, query: string, allWorkspaces = true,
   if a.isNil: return @[]
   acquire(a.stateLock.raw)
   defer: release(a.stateLock.raw)
+  if a.busy: raise newException(IOError, "NiyaAgent already has an active turn.")
   if a.closed.load(moAcquire) or a.bundle.isNil: return @[]
   opSearchSessions(a.bundle.rt, query, allWorkspaces = allWorkspaces, limit = limit)
 

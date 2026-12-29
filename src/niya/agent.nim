@@ -1,7 +1,7 @@
 # Core multi-turn Agent runtime: @file expansion, context compaction, streaming LLM turns, and tool execution loop.
 
-import std/[algorithm, atomics, base64, hashes, json, locks, monotimes, options, os, sets, strutils, tables, times]
-import ./[types, config, trust, provider, tools, skills, mcp, session, prompt, subagents,
+import std/[algorithm, atomics, base64, hashes, json, monotimes, options, os, sets, strutils, tables, times]
+import ./[shared_mutex, types, config, trust, provider, tools, skills, mcp, session, prompt, subagents,
           subagent_profiles, loopguard, file_snapshots, utf8, taint, hooks, goal, plan_state,
           workspace_diff, jsonschema, redaction, lsp, shell_tasks, memory]
 
@@ -180,9 +180,9 @@ type
     steeringMode*: QueueMode
     followUpMode*: QueueMode
     onTurnBoundary*: proc() {.closure.}
-    queueLock*: Lock
-    statusLock*: Lock
-    locksClosed: bool
+    queueLock: SharedMutex
+    statusLock: SharedMutex
+    locksClosed: Atomic[bool]
     cachedStatus: RuntimeStatusSnapshot
     lastAssistantText*: string
     lastDiff*: string
@@ -851,7 +851,8 @@ proc enterPlanMode*(rt: AgentRuntime, preserveDraft = false) =
       rt.planStore.clearPlanDraft()
   if not rt.planStore.isNil:
     rt.planStore.setPlanActive(true)
-  rt.prePlanActiveTools = rt.toolRegistry.activeNames
+  if rt.prePlanActiveTools.len == 0:
+    rt.prePlanActiveTools = rt.toolRegistry.activeNames
   var allowed = initHashSet[string]()
   for name in rt.toolRegistry.activeNames:
     if name in PlanReadOnlyTools:
@@ -866,7 +867,8 @@ proc reapplyPlanMode*(rt: AgentRuntime) =
   ## Re-apply Plan Mode restrictions after `rt.toolRegistry` or config is reloaded.
   if rt.isNil or not rt.planMode:
     return
-  rt.prePlanActiveTools = rt.toolRegistry.activeNames
+  if rt.prePlanActiveTools.len == 0:
+    rt.prePlanActiveTools = rt.toolRegistry.activeNames
   var allowed = initHashSet[string]()
   for name in rt.toolRegistry.activeNames:
     if name in PlanReadOnlyTools:
@@ -1178,6 +1180,8 @@ proc restoreSessionState*(rt: AgentRuntime, keepModel = false, keepThinking = fa
         rt.enterPlanMode(preserveDraft = true)
     elif rt.planMode:
       rt.exitPlanMode()
+  elif rt.planMode:
+    rt.exitPlanMode()
   for i in countdown(entries.high, 0):
     if entries[i].kind != sekMessage: continue
     let msg = entries[i].message
@@ -1205,7 +1209,7 @@ proc restoreSessionState*(rt: AgentRuntime, keepModel = false, keepThinking = fa
 
 proc getSubagentManager*(rt: AgentRuntime): SubagentManager =
   ## Thread-safe read of the active subagent manager reference.
-  if rt.isNil or rt.locksClosed:
+  if rt.isNil or rt.locksClosed.load(moAcquire):
     return nil
   acquire(rt.statusLock)
   result = rt.subagentManager
@@ -1213,7 +1217,7 @@ proc getSubagentManager*(rt: AgentRuntime): SubagentManager =
 
 proc ensureSubagentManager*(rt: AgentRuntime): SubagentManager =
   ## Lazily create and return the subagent manager under `statusLock`.
-  if rt.isNil or not rt.subagentsEnabled or rt.locksClosed:
+  if rt.isNil or not rt.subagentsEnabled or rt.locksClosed.load(moAcquire):
     return nil
   acquire(rt.statusLock)
   if rt.subagentManager.isNil:
@@ -1225,7 +1229,7 @@ proc ensureSubagentManager*(rt: AgentRuntime): SubagentManager =
 proc switchSession*(rt: AgentRuntime, session: SessionManager) =
   if rt.session != session:
     var oldSubagents: SubagentManager = nil
-    if not rt.locksClosed:
+    if not rt.locksClosed.load(moAcquire):
       acquire(rt.statusLock)
       oldSubagents = rt.subagentManager
       rt.subagentManager = nil
@@ -1287,8 +1291,8 @@ proc newAgentRuntime*(
     lastAssistantText: "",
     lastDiff: ""
   )
-  initLock(result.queueLock)
-  initLock(result.statusLock)
+  result.queueLock = newSharedMutex()
+  result.statusLock = newSharedMutex()
   if not toolRegistry.isNil:
     toolRegistry.syncInitialToolOrder()
   let discoveredProfiles = discoverSubagentProfiles(cfg.agentDir, cfg.cwd, cfg.projectTrusted)
@@ -1312,9 +1316,8 @@ proc newAgentRuntime*(
 
 proc close*(rt: AgentRuntime) =
   ## Release runtime locks and break callback cycles. Idempotent.
-  if rt.isNil or rt.locksClosed:
+  if rt.isNil or rt.locksClosed.exchange(true, moAcquireRelease):
     return
-  rt.locksClosed = true
   rt.shellTasks.close()
   rt.shellTasks = nil
   rt.askQuestion = nil
@@ -1323,12 +1326,10 @@ proc close*(rt: AgentRuntime) =
   if not rt.security.isNil:
     rt.security.prompt = nil
     rt.security.resetSessionPermissions()
-  deinitLock(rt.queueLock)
-  deinitLock(rt.statusLock)
 
 proc refreshStatusSnapshot*(rt: AgentRuntime) =
   ## Publish an immutable status snapshot safe for UI/RPC threads to read during an active turn.
-  if rt.isNil or rt.session.isNil or rt.locksClosed:
+  if rt.isNil or rt.session.isNil or rt.locksClosed.load(moAcquire):
     return
   let (msgs, _, _) = rt.session.buildActiveContext()
   let ctxPct = if rt.currentModel.contextWindow > 0 and msgs.len > 0:
@@ -1375,7 +1376,7 @@ proc setSecurityMode*(rt: AgentRuntime, mode: SecurityMode) =
   if not rt.cfg.isNil:
     rt.cfg.settings.securityMode = mode
   rt.configOverrides.securityMode = some(mode)
-  if not rt.locksClosed:
+  if not rt.locksClosed.load(moAcquire):
     acquire(rt.statusLock)
     rt.cachedStatus.securityMode = mode
     release(rt.statusLock)
@@ -1392,7 +1393,7 @@ proc enqueueFollowUp*(rt: AgentRuntime, prompt: QueuedPrompt) =
 
 proc promoteFollowUpToSteering*(rt: AgentRuntime): Option[string] =
   ## Promote the oldest queued follow-up prompt into the steering queue (triggered by Alt+M).
-  if rt.isNil or rt.locksClosed:
+  if rt.isNil or rt.locksClosed.load(moAcquire):
     return none(string)
   acquire(rt.queueLock)
   defer: release(rt.queueLock)
@@ -1938,12 +1939,13 @@ proc runPrompt*(
           loopGuard.reset()
           emptyReplyRetries = 0
           continue
-      let goalMaxChecks = max(rt.cfg.settings.goal.maxChecksPerRun,
-        if not rt.goalStore.isNil and rt.goalStore.state.maxCycles > 0: rt.goalStore.state.maxCycles else: GoalDefaultMaxCycles)
+      let goalMaxChecks = rt.cfg.settings.goal.maxChecksPerRun
+      let cyclesLeft = rt.goalStore.isNil or rt.goalStore.state.maxCycles <= 0 or
+        rt.goalStore.state.cyclesDone < rt.goalStore.state.maxCycles
       let goalBudgetOk = rt.goalStore.isNil or rt.goalStore.state.maxCostUsd <= 0.0 or
         (rt.session.totalUsage.costTotal - costBefore) < rt.goalStore.state.maxCostUsd
       if rt.goalStore.isArmed and rt.cfg.settings.goal.enabled and
-          goalChecksThisRun < goalMaxChecks and goalBudgetOk and
+          cyclesLeft and goalChecksThisRun < goalMaxChecks and goalBudgetOk and
           not rt.hasQueuedPrompts():
         rt.goalStore.recordGoalCycle()
         rt.refreshStatusSnapshot()
@@ -2150,7 +2152,7 @@ proc runPrompt*(
       if outp.diff.len > 0:
         rt.lastDiff = outp.diff
       # Mark turn tainted on external data sources (web_fetch, web_search, MCP tools, browser).
-      if not rt.security.isNil and (tc.name in ["web_fetch", "web_search", "browser"] or tc.name.startsWith("mcp__")):
+      if not rt.security.isNil and (tc.name in ["web_fetch", "web_search", "browser", "tool_search"] or tc.name.startsWith("mcp_")):
         rt.security.turnTainted = true
       # Discover nested scoped AGENTS.md instructions when reading/listing subdirectories.
       if toolRan and not outp.isError and tc.name in ["read", "ls"] and not tc.arguments.isNil:

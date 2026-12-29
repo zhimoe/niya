@@ -110,7 +110,8 @@ proc runProcessCapture*(
   abort: AbortFlag,
   stdinPayload = "",
   onOutput: proc(delta: string) {.closure.} = nil,
-  captureOutput = true
+  captureOutput = true,
+  captureLimit = 8 * 1024 * 1024
 ): tuple[output: string, exitCode: int, timedOut: bool, aborted: bool, wallSec: float] =
   ## Spawn a process without shell injection, stream combined stdout+stderr with deadline & abort support.
   let startMono = getMonoTime()
@@ -144,7 +145,8 @@ proc runProcessCapture*(
   var output = newStringOfCap(4096)
   var pending = ""
   proc addOutput(chunk: string) =
-    if captureOutput: output.add(chunk)
+    if captureOutput and output.len < captureLimit:
+      output.add(chunk[0 ..< min(chunk.len, captureLimit - output.len)])
     if not onOutput.isNil:
       pending.add(chunk)
       let endAt = completeUtf8Prefix(pending)

@@ -158,6 +158,7 @@ proc pollLspUntil(s: LspServerSession, timeoutMs: int, targetUri = "", expectedR
   var sawResp = false
   var sawTargetDiag = false
   while getMonoTime() < deadline and not s.failed and not s.process.isNil:
+    discard readAvailableFd(s.process.errorHandle())
     let (chunk, eof) = readAvailableFd(s.process.outputHandle())
     if chunk.len > 0:
       s.pendingBuf.add(chunk)

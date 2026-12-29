@@ -106,6 +106,10 @@ def main():
                 process.wait(timeout=5)
             except Exception:
                 process.kill()
+                process.wait(timeout=5)
+            finally:
+                os.close(master)
+                os.close(slave)
 
 
 if __name__ == "__main__":

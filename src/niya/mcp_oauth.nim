@@ -2,7 +2,7 @@
 
 import std/[asyncdispatch, asynchttpserver, asyncstreams, base64, browsers, httpclient, json,
   monotimes, net, os, strutils, sysrand, times, uri]
-import std/openssl
+import ./[sha256, network_policy]
 when defined(posix): import std/posix
 import ./[types, config, provider, utf8, release_info]
 
@@ -15,16 +15,11 @@ type
     clientId*, clientSecret*, accessToken*, refreshToken*, tokenEndpoint*: string
     expiresMs*: int64
 
-proc sha256(data: pointer, size: csize_t, output: pointer): pointer
-  {.cdecl, importc: "SHA256", dynlib: DLLUtilName.}
-
 when defined(posix):
   proc credentialFlock(fd, operation: cint): cint {.importc: "flock", header: "<sys/file.h>".}
 
 proc digest(value: string): string =
-  result = newString(32)
-  if sha256(unsafeAddr value[0], value.len.csize_t, addr result[0]).isNil:
-    raise newException(McpOAuthError, "Could not compute the OAuth PKCE challenge")
+  for b in sha256(value): result.add(char(b))
 
 proc base64Url(value: string): string =
   base64.encode(value, safe = true).strip(leading = false, chars = {'='})
@@ -88,26 +83,6 @@ proc isLoopbackHost(host: string): bool =
   let h = host.toLowerAscii().strip(chars = {'[', ']'})
   h in ["localhost", "127.0.0.1", "::1"] or h.startsWith("127.")
 
-proc isPrivateOrLinkLocalHost(host: string): bool =
-  let h = host.toLowerAscii().strip(chars = {'[', ']'})
-  if h.len == 0:
-    return true
-  if isLoopbackHost(h) or h == "0.0.0.0" or h == "::":
-    return true
-  if h.startsWith("10.") or h.startsWith("192.168.") or h.startsWith("169.254.") or
-      h.startsWith("fc") or h.startsWith("fd") or h.startsWith("fe80:"):
-    return true
-  if h.startsWith("172."):
-    let parts = h.split('.')
-    if parts.len == 4:
-      try:
-        let second = parseInt(parts[1])
-        if second in 16..31:
-          return true
-      except ValueError:
-        discard
-  false
-
 proc uriOrigin(u: Uri): string =
   let scheme = u.scheme.toLowerAscii()
   let host = u.hostname.toLowerAscii()
@@ -118,12 +93,13 @@ proc uriOrigin(u: Uri): string =
   scheme & "://" & host & ":" & port
 
 proc checkOAuthUrl(value: string, allowLoopback = true, allowPrivate = true): Uri =
+  if value.contains({chr(0)..chr(32), chr(127)}): raise newException(McpOAuthError, "Invalid URL character")
   result = parseUri(value)
   let loopback = isLoopbackHost(result.hostname)
   if result.hostname.len == 0 or result.username.len > 0 or result.password.len > 0 or result.anchor.len > 0 or
       (result.scheme != "https" and (result.scheme != "http" or not loopback or not allowLoopback)):
     raise newException(McpOAuthError, "MCP OAuth URLs must use HTTPS or allowed loopback HTTP")
-  if not allowPrivate and isPrivateOrLinkLocalHost(result.hostname):
+  if not allowPrivate and isPrivateHost(result.hostname):
     raise newException(McpOAuthError, "Remote MCP OAuth discovery cannot redirect to loopback or private hosts")
 
 proc waitOAuth[T](future: Future[T], deadline: MonoTime, abort: AbortFlag): T =
@@ -139,14 +115,15 @@ proc oauthRequest(url: string, verb: HttpMethod, proxyUrl: string, body = "",
                   contentType = "", abort: AbortFlag = nil,
                   allowLoopback = true, allowPrivate = true):
     tuple[status: int, challenge: string, node: JsonNode] =
-  discard checkOAuthUrl(url, allowLoopback = allowLoopback, allowPrivate = allowPrivate)
+  let endpoint = checkOAuthUrl(url, allowLoopback = allowLoopback, allowPrivate = allowPrivate)
+  if not allowPrivate and proxyUrl.len == 0: checkPublicResolution(endpoint.hostname)
   let proxy = if proxyUrl.len > 0: newProxy(proxyUrl) else: nil
   markThreadUsedAsyncDispatcher()
   let client = when defined(ssl):
-    newAsyncHttpClient(maxRedirects = 0,
+    newAsyncHttpClient(maxBodySize = 2097152, maxRedirects = 0,
       sslContext = acquireThreadSslContext(url, proxyUrl), proxy = proxy)
   else:
-    newAsyncHttpClient(maxRedirects = 0, proxy = proxy)
+    newAsyncHttpClient(maxBodySize = 2097152, maxRedirects = 0, proxy = proxy)
   defer: client.close()
   let headers = newHttpHeaders({"Accept": "application/json"})
   if contentType.len > 0: headers["Content-Type"] = contentType
@@ -195,7 +172,7 @@ proc discoverOAuth(resource, proxyUrl: string, options: McpOAuthOptions):
     tuple[metadata: JsonNode, scope: string] =
   let resourceUri = checkOAuthUrl(resource)
   let canonResource = canonicalResourceUrl(resource)
-  let resourceIsLocal = isPrivateOrLinkLocalHost(resourceUri.hostname)
+  let resourceIsLocal = isPrivateHost(resourceUri.hostname)
   if options.metadataUrl.len > 0:
     let metadata = oauthRequest(options.metadataUrl, HttpGet, proxyUrl,
       allowLoopback = resourceIsLocal, allowPrivate = resourceIsLocal)
@@ -273,12 +250,13 @@ proc applyTokenResponse(token: var McpOAuthToken, response: JsonNode) =
   let expires = clamp(response{"expires_in"}.getBiggestInt(), 0'i64, high(int64) div 2000)
   token.expiresMs = if expires > 0: nowUnixMs() + expires * 1000 else: 0
 
-proc exchangeToken(token: var McpOAuthToken, params: seq[(string, string)], proxyUrl: string,
+proc exchangeToken(token: var McpOAuthToken, resource: string, params: seq[(string, string)], proxyUrl: string,
                    abort: AbortFlag = nil) =
   var fields = params & @[("client_id", token.clientId)]
   if token.clientSecret.len > 0: fields.add(("client_secret", token.clientSecret))
+  let local = isPrivateHost(checkOAuthUrl(resource).hostname)
   let reply = oauthRequest(token.tokenEndpoint, HttpPost, proxyUrl, encodeQuery(fields),
-    "application/x-www-form-urlencoded", abort)
+    "application/x-www-form-urlencoded", abort, local, local)
   if reply.status notin 200..299:
     raise newException(McpOAuthError, "OAuth token exchange returned HTTP " & $reply.status & ". Sign in again.")
   token.applyTokenResponse(reply.node)
@@ -300,7 +278,7 @@ proc getOAuthToken*(path, resource, proxyUrl: string, force = false, rejectedTok
     raise newException(McpOAuthError, "MCP credential expired. Sign in again.")
   let previous = result.refreshToken
   try:
-    result.exchangeToken(@[("grant_type", "refresh_token"), ("refresh_token", previous),
+    result.exchangeToken(resource, @[("grant_type", "refresh_token"), ("refresh_token", previous),
       ("resource", resource)], proxyUrl, abort)
   except McpOAuthError:
     let newer = loadOAuthToken(path)
@@ -317,10 +295,11 @@ proc loginMcpOAuth*(resource, proxyUrl, path: string, options: McpOAuthOptions, 
   let (metadata, scope) = discoverOAuth(resource, proxyUrl, options)
   let issuer = metadata{"issuer"}.getStr()
   let authEndpoint = metadata{"authorization_endpoint"}.getStr()
-  discard checkOAuthUrl(authEndpoint)
+  let local = isPrivateHost(checkOAuthUrl(resource).hostname)
+  discard checkOAuthUrl(authEndpoint, local, local)
   var token = McpOAuthToken(clientId: options.clientId, clientSecret: options.clientSecret,
     tokenEndpoint: metadata{"token_endpoint"}.getStr())
-  discard checkOAuthUrl(token.tokenEndpoint)
+  discard checkOAuthUrl(token.tokenEndpoint, local, local)
   let methods = metadata{"code_challenge_methods_supported"}
   var supportsS256 = false
   if not methods.isNil and methods.kind == JArray:
@@ -335,6 +314,7 @@ proc loginMcpOAuth*(resource, proxyUrl, path: string, options: McpOAuthOptions, 
     raise newException(McpOAuthError, "OAuth callback must be a loopback HTTP URL with a path")
   let port = if callback.port.len > 0: parseInt(callback.port) else: options.callbackPort
   if port notin 0..65535: raise newException(McpOAuthError, "Invalid OAuth callback port")
+  markThreadUsedAsyncDispatcher()
   let server = newAsyncHttpServer(maxBody = 4096)
   defer: server.close()
   let address = if callback.hostname == "localhost": "127.0.0.1" else: callback.hostname
@@ -349,7 +329,7 @@ proc loginMcpOAuth*(resource, proxyUrl, path: string, options: McpOAuthOptions, 
     let reply = oauthRequest(registration, HttpPost, proxyUrl, encodeJsonUtf8(%*{
       "client_name": (if options.clientName.len > 0: options.clientName else: "niya"),
       "redirect_uris": [redirect], "grant_types": ["authorization_code", "refresh_token"],
-      "response_types": ["code"], "token_endpoint_auth_method": "none"}), "application/json")
+      "response_types": ["code"], "token_endpoint_auth_method": "none"}), "application/json", allowLoopback = local, allowPrivate = local)
     if reply.status notin 200..299 or reply.node{"client_id"}.getStr().len == 0:
       raise newException(McpOAuthError, "OAuth client registration failed with HTTP " & $reply.status)
     token.clientId = reply.node["client_id"].getStr()
@@ -404,7 +384,7 @@ proc loginMcpOAuth*(resource, proxyUrl, path: string, options: McpOAuthOptions, 
       pending.read()
       pending = server.acceptRequest(handle)
   if denied.len > 0: raise newException(McpOAuthError, "MCP OAuth authorization was denied")
-  token.exchangeToken(@[("grant_type", "authorization_code"), ("code", code),
+  token.exchangeToken(resource, @[("grant_type", "authorization_code"), ("code", code),
     ("code_verifier", verifier), ("redirect_uri", redirect), ("resource", resource)], proxyUrl)
   let lock = lockCredentials(path)
   defer:

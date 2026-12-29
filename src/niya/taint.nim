@@ -38,7 +38,7 @@ proc taintUntrusted*(source, text: string): string =
 proc sourceForTool*(toolName: string): string =
   ## Harness control results are trusted JSON; everything else (including subagent outputs) is external data.
   case toolName
-  of "ask_question", "tool_search", "spawn_agent", "send_agent", "list_agents":
+  of "ask_question", "spawn_agent", "send_agent", "list_agents":
     ""
   else:
     if toolName.len == 0: "tool" else: "tool:" & toolName

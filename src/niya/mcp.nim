@@ -5,7 +5,7 @@ when defined(windows):
   import std/winlean
 else:
   import std/posix
-import ./[types, config, provider, tools, trust, taint, utf8, mcp_oauth, release_info]
+import ./[redaction, types, config, provider, tools, trust, taint, utf8, mcp_oauth, release_info]
 
 const
   McpProtocolVersion* = "2025-06-18"
@@ -312,6 +312,8 @@ proc signInMcp*(cfg: ConfigBundle, server: McpServerConfig, openBrowser = true,
       raise newException(ValueError, "Remove the configured Authorization header before OAuth sign-in")
   var options = server.oauth
   if options.clientSecret.len > 0:
+    if server.source == "project" and (options.clientSecret.strip() & " ")[0] in {'!', '$'}:
+      raise newException(ValueError, "Project OAuth secrets cannot reference host settings")
     let resolved = resolveConfigValue(options.clientSecret, cfg.commandCache, cacheCommands = true)
     if resolved.isNone:
       raise newException(ValueError, "The configured OAuth client secret could not be resolved")
@@ -360,13 +362,10 @@ proc saveMcpServerEntry*(mcpFilePath: string, srv: McpServerConfig) =
   createDir(parentDir(mcpFilePath))
   var root = newJObject()
   if fileExists(mcpFilePath):
-    try:
-      let parsed = parseJson(stripUtf8Bom(readFile(mcpFilePath)))
-      if parsed.kind == JObject:
-        root = parsed
-    except CatchableError:
-      root = newJObject()
-  if not root.hasKey("mcpServers") or root["mcpServers"].kind != JObject:
+    root = parseJson(stripUtf8Bom(readFile(mcpFilePath)))
+    if root.kind != JObject or (root.hasKey("mcpServers") and root["mcpServers"].kind != JObject):
+      raise newException(IOError, "Invalid MCP configuration: " & mcpFilePath)
+  if not root.hasKey("mcpServers"):
     root["mcpServers"] = newJObject()
 
   var entry = newJObject()
@@ -400,7 +399,7 @@ proc saveMcpServerEntry*(mcpFilePath: string, srv: McpServerConfig) =
     entry["enabled"] = %false
 
   root["mcpServers"][srv.name] = entry
-  writeFile(mcpFilePath, root.pretty() & "\n")
+  writeFileAtomic(mcpFilePath, root.pretty() & "\n")
 
 proc removeMcpServerEntry*(mcpFilePath, serverName: string): bool =
   ## Remove a server entry from mcp.json.
@@ -413,7 +412,7 @@ proc removeMcpServerEntry*(mcpFilePath, serverName: string): bool =
     if not root["mcpServers"].hasKey(serverName):
       return false
     root["mcpServers"].delete(serverName)
-    writeFile(mcpFilePath, root.pretty() & "\n")
+    writeFileAtomic(mcpFilePath, root.pretty() & "\n")
     return true
   except CatchableError:
     return false
@@ -490,6 +489,7 @@ proc readStdioLine(sess: McpServerSession, timeoutMs: int, abort: AbortFlag): Op
         if readFile(Handle(outFd), addr buf[0], buf.len.int32, addr n, nil) == 0 or n <= 0:
           return none(string)
         buf.setLen(n.int)
+        if sess.stdoutBuf.len + buf.len > 8 * 1024 * 1024: raise newException(IOError, "MCP frame too large")
         sess.stdoutBuf.add(buf)
       elif not sess.process.running():
         return none(string)
@@ -506,6 +506,7 @@ proc readStdioLine(sess: McpServerSession, timeoutMs: int, abort: AbortFlag): Op
         let n = posix.read(cint(outFd), addr buf[0], buf.len)
         if n > 0:
           buf.setLen(n)
+          if sess.stdoutBuf.len + buf.len > 8 * 1024 * 1024: raise newException(IOError, "MCP frame too large")
           sess.stdoutBuf.add(buf)
         elif n == 0:
           return none(string)
@@ -544,6 +545,7 @@ proc pollStdioNotifications*(sess: McpServerSession, workspaceRoot: string) =
         var n: int32 = 0
         if readFile(Handle(outFd), addr buf[0], buf.len.int32, addr n, nil) != 0 and n > 0:
           buf.setLen(n.int)
+          if sess.stdoutBuf.len + buf.len > 8 * 1024 * 1024: raise newException(IOError, "MCP frame too large")
           sess.stdoutBuf.add(buf)
           gotData = true
     else:
@@ -557,6 +559,7 @@ proc pollStdioNotifications*(sess: McpServerSession, workspaceRoot: string) =
         let n = posix.read(cint(outFd), addr buf[0], buf.len)
         if n > 0:
           buf.setLen(n)
+          if sess.stdoutBuf.len + buf.len > 8 * 1024 * 1024: raise newException(IOError, "MCP frame too large")
           sess.stdoutBuf.add(buf)
           gotData = true
     if not gotData:
@@ -785,10 +788,10 @@ proc discoverLegacySseEndpoint(sess: McpServerSession, abort: AbortFlag): string
     proxy = newProxy(sess.proxyUrl)
   markThreadUsedAsyncDispatcher()
   let client = when defined(ssl):
-    newAsyncHttpClient(maxRedirects = 0, userAgent = "niya-mcp-client/" & NiyaVersion,
+    newAsyncHttpClient(maxBodySize = 8 * 1024 * 1024, maxRedirects = 0, userAgent = "niya-mcp-client/" & NiyaVersion,
       sslContext = acquireThreadSslContext(sess.config.url, sess.proxyUrl), proxy = proxy)
   else:
-    newAsyncHttpClient(maxRedirects = 0, userAgent = "niya-mcp-client/" & NiyaVersion, proxy = proxy)
+    newAsyncHttpClient(maxBodySize = 8 * 1024 * 1024, maxRedirects = 0, userAgent = "niya-mcp-client/" & NiyaVersion, proxy = proxy)
   defer: client.close()
   var hdrs = newHttpHeaders()
   hdrs["Accept"] = "text/event-stream"
@@ -839,10 +842,10 @@ proc requestMcpHttp(sess: McpServerSession, payload: JsonNode, expectResponse: b
     raise newException(McpAbortError, "MCP request cancelled")
   markThreadUsedAsyncDispatcher()
   let client = when defined(ssl):
-    newAsyncHttpClient(maxRedirects = 0, userAgent = "niya-mcp-client/" & NiyaVersion,
+    newAsyncHttpClient(maxBodySize = 8 * 1024 * 1024, maxRedirects = 0, userAgent = "niya-mcp-client/" & NiyaVersion,
       sslContext = acquireThreadSslContext(postUrl, sess.proxyUrl), proxy = proxy)
   else:
-    newAsyncHttpClient(maxRedirects = 0, userAgent = "niya-mcp-client/" & NiyaVersion, proxy = proxy)
+    newAsyncHttpClient(maxBodySize = 8 * 1024 * 1024, maxRedirects = 0, userAgent = "niya-mcp-client/" & NiyaVersion, proxy = proxy)
   defer: client.close()
   var hdrs = newHttpHeaders()
   hdrs["Content-Type"] = "application/json"
@@ -913,12 +916,16 @@ proc requestMcpHttp(sess: McpServerSession, payload: JsonNode, expectResponse: b
 
 proc postMcpHttp(sess: McpServerSession, payload: JsonNode, expectResponse: bool, abort: AbortFlag = nil): Option[JsonNode] =
   let oauth = getOAuthToken(sess.oauthFile, sess.config.url, sess.proxyUrl, abort = abort)
+  registerLiteralSecret(oauth.accessToken)
+  registerLiteralSecret(oauth.refreshToken)
   try:
     return requestMcpHttp(sess, payload, expectResponse, oauth.accessToken, abort)
   except McpAuthRejected:
     if oauth.refreshToken.len == 0: raise
     let refreshed = getOAuthToken(sess.oauthFile, sess.config.url, sess.proxyUrl, force = true,
       rejectedToken = oauth.accessToken, abort = abort)
+    registerLiteralSecret(refreshed.accessToken)
+    registerLiteralSecret(refreshed.refreshToken)
     return requestMcpHttp(sess, payload, expectResponse, refreshed.accessToken, abort)
 
 proc connectServer*(sess: McpServerSession, cfgBundle: ConfigBundle, security: SecurityPolicy = nil,
@@ -1070,14 +1077,14 @@ proc connectServer*(sess: McpServerSession, cfgBundle: ConfigBundle, security: S
         for k, v in envTable.pairs:
           safeEnv[k] = v
       for ek, rawVal in sess.config.envRaw.pairs:
-        if sandboxed and rawVal.startsWith("!"):
+        if (sandboxed or sess.config.source == "project") and rawVal.startsWith("!"):
           raise newException(IOError, "Sandboxed MCP server cannot execute `!command` for env `" & ek & "`")
         let resolved = resolveConfigValue(
           rawVal, cfgBundle.commandCache,
           extraEnv = safeEnv,
           cacheCommands = true,
-          allowCommands = not sandboxed,
-          allowHostEnv = not sandboxed
+          allowCommands = not sandboxed and sess.config.source != "project",
+          allowHostEnv = not sandboxed and sess.config.source != "project"
         )
         if resolved.isSome:
           envTable[ek] = resolved.get
@@ -1096,7 +1103,7 @@ proc connectServer*(sess: McpServerSession, cfgBundle: ConfigBundle, security: S
       sess.process = startProcess(exe, workingDir = runCwd, args = args, env = envTable, options = opts)
     of mtkHttp, mtkSse:
       let sandboxed = not security.isNil and security.sandboxMode != sandboxOff
-      let allowProjectSecrets = not (sandboxed and sess.config.source == "project")
+      let allowProjectSecrets = sess.config.source != "project" and not sandboxed
       sess.proxyUrl = cfgBundle.settings.httpProxy
       sess.resolvedHeaders = initTable[string, string]()
       sess.ssePostUrl = ""

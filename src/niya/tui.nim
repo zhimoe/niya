@@ -1,6 +1,6 @@
 # Interactive Docked TUI (persistent bottom input bar, live status border, searchable /model selector, streaming Markdown), print & JSONL modes.
 
-import std/[algorithm, atomics, base64, json, monotimes, options, os, osproc, sequtils, sets, streams, strutils, tables, tempfiles, times]
+import std/[algorithm, atomics, base64, json, monotimes, options, os, sequtils, sets, strutils, tables, tempfiles, times]
 when not defined(windows):
   from std/posix import STDOUT_FILENO, SIGTERM, SIGHUP, write, exitnow, signal
 from std/unicode import toLower
@@ -69,15 +69,13 @@ var sigintCount: Atomic[int]
 var sigintExitRequested: Atomic[bool]
 
 when not defined(windows):
-  const TermResetSeq = "\x1b[?2026l\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[r\x1b[?7h\x1b[0m\x1b[?25h\x1b[?1049l\n"
-
   proc handleTermSignal(sig: cint) {.noconv.} =
     # Async-signal-safe: immediately restore terminal modes and request graceful exit;
     # a second termination signal exits immediately so stuck processes cannot hang.
     let first = not sigintExitRequested.exchange(true, moAcquireRelease)
     sigintAbortRequested.store(true, moRelease)
     if not first or sig == SIGHUP:
-      discard posix.write(STDOUT_FILENO, cstring(TermResetSeq), TermResetSeq.len)
+      resetTerminalEmergency()
       exitnow(128 + sig)
 
 proc installCtrlCHandler() =
@@ -99,7 +97,7 @@ proc installCtrlCHandler() =
         sigintAbortRequested.store(true, moRelease)
       elif count >= 3:
         when not defined(windows):
-          discard posix.write(STDOUT_FILENO, cstring(TermResetSeq), TermResetSeq.len)
+          resetTerminalEmergency()
           exitnow(130)
         else:
           resetTerminalEmergency()
@@ -790,13 +788,10 @@ proc loadAttachmentPreview(vp: DockViewport) =
       except OSError: discard
     try: file.write(base64.decode(attachment.image.data))
     finally: file.close()
-    let decoder = startProcess(chafa, args = ["--format=symbols", "--size=22x4",
-      "--colors=full", "--animate=off", "--probe=off", path], options = {poStdErrToStdOut})
-    defer: decoder.close()
-    decoder.inputStream().close()
-    let output = decoder.outputStream().readAll()
-    if decoder.waitForExit() == 0:
-      for row in output.splitLines():
+    let preview = runProcessCapture(chafa, ["--format=symbols", "--size=22x4",
+      "--colors=full", "--animate=off", "--probe=off", path], getCurrentDir(), nil, 3.0, nil)
+    if preview.exitCode == 0:
+      for row in preview.output.splitLines():
         if row.len > 0 and attachment.preview.len < 4:
           attachment.preview.add("  " & fitScreenRow(row, 22))
   except CatchableError:
@@ -3827,16 +3822,20 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
     reporter.report(hsIdle)
 
   proc suspendEditor() =
+    if vp.suspended: return
     vp.suspendDock()
     if vp.fullScreen: exitRawTerminalMode()
 
   proc resumeEditor() =
+    if not vp.suspended: return
     if vp.fullScreen: enterRawTerminalMode()
     vp.resumeDock()
 
   proc shellTaskPermission(action: PermissionAction, target, reason: string): PermissionDecision =
+    let wasSuspended = vp.suspended
     suspendEditor()
-    defer: resumeEditor()
+    defer:
+      if not wasSuspended: resumeEditor()
     if rt.security.prompt.isNil: interactiveSecurityPrompt(action, target, reason)
     else: rt.security.prompt(action, target, reason)
 
@@ -4912,6 +4911,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           vp.printAboveDock("  " & styleError("/shell requires an interactive terminal."))
         else:
           suspendEditor()
+          if vp.fullScreen: exitFullScreen()
           var exitCode = -1
           var shellErr = ""
           try:
@@ -4920,6 +4920,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           except CatchableError as e:
             shellErr = e.msg
           finally:
+            if vp.fullScreen: enterFullScreen()
             resumeEditor()
           if shellErr.len > 0:
             vp.printAboveDock("  " & styleError(oneLine(shellErr)))

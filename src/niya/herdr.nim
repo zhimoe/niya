@@ -54,12 +54,13 @@ proc state*(reporter: HerdrReporter): HerdrState =
   reporter.latest
 
 proc report*(reporter: HerdrReporter, state: HerdrState) =
-  if reporter.isNil or state == reporter.latest: return
+  if reporter.isNil or reporter.latest == hsRelease or state == reporter.latest: return
   reporter.latest = state
   reporter.updates.send(state)
 
 proc close*(reporter: HerdrReporter) =
-  if reporter.isNil: return
+  if reporter.isNil or reporter.latest == hsRelease: return
+  reporter.latest = hsRelease
   reporter.updates.send(hsRelease)
   joinThread(reporter.worker)
   reporter.updates.close()

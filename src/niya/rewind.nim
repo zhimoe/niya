@@ -124,7 +124,7 @@ proc isRewindPathAllowed(cwd, path: string): tuple[ok: bool, reason: string] =
     return (false, "outside the session workspace")
   if isGitInternalPath(path):
     return (false, "inside .git")
-  let sec = newSecurityPolicy(cwd, "", smAuto)
+  let sec = newSecurityPolicy(cwd, getAgentDir(), smAuto)
   let (sensitive, reason) = sec.isSensitivePath(path)
   if sensitive:
     return (false, reason)
@@ -361,7 +361,9 @@ proc applyRewind*(sm: SessionManager, store: FileSnapshotStore, plan: RewindPlan
     result.filesMoved = movedAny
     result.branchMoved = false
     result.journalPath = store.journalPath
-    discard writeJournal(store, plan, result.files, status = "partial_failure", sourceLeafId = sm.leafId)
+    if not writeJournal(store, plan, result.files, status = "partial_failure", sourceLeafId = sm.leafId):
+      result.errorMessage = "Rewind failed and recovery journal could not be updated: " & store.journalPath
+      return
     result.errorMessage = "Rewind failed for " & $failedPaths.len & " file(s) (" &
       failedPaths.join(", ") & "); session branch was not moved. Journal kept at " &
       store.journalPath
@@ -382,7 +384,9 @@ proc applyRewind*(sm: SessionManager, store: FileSnapshotStore, plan: RewindPlan
   else:
     if moveFiles and plan.actions.len > 0:
       result.journalPath = store.journalPath
-      discard writeJournal(store, plan, result.files, status = "branch_move_failed", sourceLeafId = sm.leafId)
+      if not writeJournal(store, plan, result.files, status = "branch_move_failed", sourceLeafId = sm.leafId):
+        result.errorMessage = "Rewind failed and recovery journal could not be updated: " & store.journalPath
+        return
     result.errorMessage = "Could not move the session branch to " & plan.targetEntryId
     return
 
@@ -601,7 +605,9 @@ proc recoverRewindJournal*(sm: SessionManager, mode: RewindRecoveryMode,
         if file.status == rfsFailed: failedPaths.add(file.displayPath)
         elif file.status in {rfsRestored, rfsDeleted}: result.filesMoved = true
       result.journalPath = store.journalPath
-      discard writeJournal(store, plan, result.files, status = "partial_failure", sourceLeafId = sourceLeafId)
+      if not writeJournal(store, plan, result.files, status = "partial_failure", sourceLeafId = sourceLeafId):
+        result.errorMessage = "Rewind failed and recovery journal could not be updated: " & store.journalPath
+        return
       result.errorMessage = "Resume failed for " & $failedPaths.len & " file(s) (" &
         failedPaths.join(", ") & "); session branch was not moved."
       return
@@ -615,7 +621,9 @@ proc recoverRewindJournal*(sm: SessionManager, mode: RewindRecoveryMode,
       store.clearRewindJournal()
     else:
       result.journalPath = store.journalPath
-      discard writeJournal(store, plan, result.files, status = "branch_move_failed", sourceLeafId = sourceLeafId)
+      if not writeJournal(store, plan, result.files, status = "branch_move_failed", sourceLeafId = sourceLeafId):
+        result.errorMessage = "Rewind failed and recovery journal could not be updated: " & store.journalPath
+        return
       result.errorMessage = "Could not move the session branch to " & plan.targetEntryId
   else:
     # Rollback partially moved files back to their pre-rewind state and restore the original branch leaf.
@@ -674,7 +682,9 @@ proc recoverRewindJournal*(sm: SessionManager, mode: RewindRecoveryMode,
       for file in result.files:
         if file.status == rfsFailed: failedPaths.add(file.displayPath)
       result.journalPath = store.journalPath
-      discard writeJournal(store, plan, result.files, status = "rollback_partial_failure", sourceLeafId = sourceLeafId)
+      if not writeJournal(store, plan, result.files, status = "rollback_partial_failure", sourceLeafId = sourceLeafId):
+        result.errorMessage = "Rewind failed and recovery journal could not be updated: " & store.journalPath
+        return
       result.errorMessage = "Rollback failed for " & $failedPaths.len & " file(s) (" &
         failedPaths.join(", ") & "); journal retained."
       return
@@ -682,7 +692,9 @@ proc recoverRewindJournal*(sm: SessionManager, mode: RewindRecoveryMode,
     if sourceLeafId.len > 0 and sm.leafId != sourceLeafId:
       if not sm.indexById.hasKey(sourceLeafId) or not sm.branchTo(sourceLeafId):
         result.journalPath = store.journalPath
-        discard writeJournal(store, plan, result.files, status = "rollback_branch_failed", sourceLeafId = sourceLeafId)
+        if not writeJournal(store, plan, result.files, status = "rollback_branch_failed", sourceLeafId = sourceLeafId):
+          result.errorMessage = "Rewind failed and recovery journal could not be updated: " & store.journalPath
+          return
         result.errorMessage = "Files were rolled back, but the session branch could not return to " & sourceLeafId
         return
       result.branchMoved = true

@@ -426,3 +426,10 @@ for raw in sys.stdin:
           joinThread(threads[i])
       for i in 0 ..< N:
         check outputs[i] == "num=" & $(i * 10)
+
+  test "web destinations reject ambiguous addresses and controls without blocking DNS prefixes":
+    for host in ["fdroid.org", "fc2.com"]:
+      check not isPrivateHost(host)
+    for host in ["[0:0:0:0:0:0:0:1]", "2130706433", "100.100.100.200", "0x7f000001", "0177.0.0.1"]:
+      check isPrivateHost(host)
+    check validatePublicHttpUrl("https://example.org/a\nb").len > 0

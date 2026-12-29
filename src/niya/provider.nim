@@ -3,7 +3,7 @@
 import std/[asyncdispatch, deques, httpclient, json, monotimes, net, options, os, selectors, strutils, tables, times, uri]
 when defined(windows):
   import std/winlean
-import ./[types, config, utf8, release_info]
+import ./[redaction, types, config, utf8, release_info]
 
 type
   ToolSchemaDef* = object
@@ -267,13 +267,13 @@ proc streamHttpAsync(
     hdrs[k] = v
 
   let client = when defined(ssl):
-    newAsyncHttpClient(
+    newAsyncHttpClient(maxRedirects = 0,
       userAgent = "niya-coding-agent/" & NiyaVersion,
       sslContext = acquireThreadSslContext(url, effectiveProxy),
       proxy = proxy
     )
   else:
-    newAsyncHttpClient(userAgent = "niya-coding-agent/" & NiyaVersion, proxy = proxy)
+    newAsyncHttpClient(maxRedirects = 0, userAgent = "niya-coding-agent/" & NiyaVersion, proxy = proxy)
   defer:
     client.close()
 
@@ -2555,7 +2555,7 @@ proc resolveModel*(
   let colonIdx = pat.rfind(':')
   if colonIdx > 0 and colonIdx < pat.high:
     let suffix = pat[colonIdx + 1 .. ^1].toLowerAscii()
-    if suffix in ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"]:
+    if tryParseThinkingLevel(suffix).isSome:
       thinkingOpt = some(parseThinkingLevel(suffix))
       pat = pat[0 ..< colonIdx]
 
@@ -2641,6 +2641,7 @@ proc prepareProviderAccess*(reg: ProviderRegistry, cfg: ConfigBundle, model: Mod
   let key = reg.resolveProviderApiKey(cfg, model.provider, cliApiKey)
   if key.isSome:
     result.apiKey = key.get
+    registerLiteralSecret(result.apiKey)
   elif not (result.headers.hasKey("Authorization") or result.headers.hasKey("authorization")):
     result.error = "No API key configured for provider '" & model.provider &
       "'. Set $" & model.provider.toUpperAscii() & "_API_KEY, run `niya auth login " & model.provider &

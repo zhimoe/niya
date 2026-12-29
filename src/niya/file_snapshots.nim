@@ -208,7 +208,7 @@ proc prepare*(store: FileSnapshotStore, toolCallId, tool, cwd: string,
     if mutation.after.isSome:
       change.existedAfter = true
       change.afterHash = store.putBlob(mutation.after.get)
-    change.mode = fileModeBits(abs)
+    change.mode = if mutation.mode != 0: mutation.mode else: fileModeBits(abs)
     change.bytes = if mutation.after.isSome: mutation.after.get.len
                    elif mutation.before.isSome: mutation.before.get.len
                    else: 0

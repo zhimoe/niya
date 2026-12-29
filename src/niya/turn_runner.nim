@@ -28,7 +28,7 @@ type
     eventsLock: Lock
     events: Deque[AgentEvent]
     interactionLock: Lock
-    pendingInteraction: TurnInteraction
+    interactions: Deque[TurnInteraction]
     finished: Atomic[bool]
     closed: bool
     errorMsg: string
@@ -48,13 +48,12 @@ proc requestAsk(runner: TurnRunner, questions: seq[AskQuestionItem]): seq[AskQue
   let req = TurnInteraction(kind: tikAskQuestion, questions: questions)
   req.done.store(false, moRelaxed)
   acquire(runner.interactionLock)
-  runner.pendingInteraction = req
+  runner.interactions.addLast(req)
   release(runner.interactionLock)
   while not req.done.load(moAcquire):
     if runner.abort.aborted:
       acquire(runner.interactionLock)
-      if runner.pendingInteraction == req:
-        runner.pendingInteraction = nil
+      runner.interactions.clear()
       release(runner.interactionLock)
       return @[]
     sleep(10)
@@ -73,13 +72,12 @@ proc requestPermission(runner: TurnRunner, action: PermissionAction,
   )
   req.done.store(false, moRelaxed)
   acquire(runner.interactionLock)
-  runner.pendingInteraction = req
+  runner.interactions.addLast(req)
   release(runner.interactionLock)
   while not req.done.load(moAcquire):
     if runner.abort.aborted:
       acquire(runner.interactionLock)
-      if runner.pendingInteraction == req:
-        runner.pendingInteraction = nil
+      runner.interactions.clear()
       release(runner.interactionLock)
       return pdDeny
     sleep(10)
@@ -144,7 +142,14 @@ proc startTurn*(
     rt.security.prompt = proc(action: PermissionAction, target, reason: string): PermissionDecision =
       runner.requestPermission(action, target, reason)
 
-  createThread(result.thread, turnWorkerProc, result)
+  try:
+    createThread(result.thread, turnWorkerProc, result)
+  except:
+    if runner.bridgeAsk: rt.askQuestion = runner.origAsk
+    if runner.bridgePermission: rt.security.prompt = runner.origSecPrompt
+    deinitLock(runner.eventsLock)
+    deinitLock(runner.interactionLock)
+    raise
 
 proc drainEvents*(runner: TurnRunner): seq[AgentEvent] =
   acquire(runner.eventsLock)
@@ -154,8 +159,8 @@ proc drainEvents*(runner: TurnRunner): seq[AgentEvent] =
 
 proc takeInteraction*(runner: TurnRunner): TurnInteraction =
   acquire(runner.interactionLock)
-  result = runner.pendingInteraction
-  runner.pendingInteraction = nil
+  if runner.interactions.len > 0:
+    result = runner.interactions.popFirst()
   release(runner.interactionLock)
 
 proc replyAsk*(runner: TurnRunner, req: TurnInteraction, answers: seq[AskQuestionAnswer]) =
@@ -186,7 +191,7 @@ proc waitAndClose*(runner: TurnRunner): tuple[reply: AgentMessage, error: string
   if runner.bridgePermission and not runner.rt.isNil and not runner.rt.security.isNil:
     runner.rt.security.prompt = runner.origSecPrompt
   result = (runner.finalReply, runner.errorMsg)
-  runner.pendingInteraction = nil
+  runner.interactions.clear()
   runner.events.clear()
   runner.origAsk = nil
   runner.origSecPrompt = nil

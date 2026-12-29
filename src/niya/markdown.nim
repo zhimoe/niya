@@ -1154,7 +1154,12 @@ proc feedDelta*(smr: StreamMarkdownRenderer, delta: string) =
     return
   if not colorsActive() or not isStdoutTty():
     smr.rawBuffer.add(delta)
-    stdout.write(delta)
+    if isStdoutTty():
+      let lines = delta.split('\n')
+      for i, line in lines.pairs:
+        if i > 0: stdout.write("\n")
+        stdout.write(fitScreenRow(line, max(1, line.len * 2)))
+    else: stdout.write(delta)
     stdout.flushFile()
     return
 
@@ -1163,8 +1168,8 @@ proc feedDelta*(smr: StreamMarkdownRenderer, delta: string) =
   let (committed, tail) = smr.stepStreamMarkdown(delta, termRows - 5)
   beginSyncOutput()
   clearRenderedLines(drawnLines)
-  for line in committed: stdout.writeLine(line)
-  for line in tail: stdout.writeLine(line)
+  for line in committed: stdout.writeLine(fitScreenRow(line, max(1, line.len * 2)))
+  for line in tail: stdout.writeLine(fitScreenRow(line, max(1, line.len * 2)))
   smr.ephemeralLineCount = tail.len
   endSyncOutput()
 
@@ -1181,5 +1186,5 @@ proc finishStream*(smr: StreamMarkdownRenderer) =
 
   beginSyncOutput()
   clearRenderedLines(smr.ephemeralLineCount)
-  for line in smr.flushStreamMarkdown(): stdout.writeLine(line)
+  for line in smr.flushStreamMarkdown(): stdout.writeLine(fitScreenRow(line, max(1, line.len * 2)))
   endSyncOutput()

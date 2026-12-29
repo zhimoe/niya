@@ -1,9 +1,9 @@
 # Niya configuration, auth.json, models.json, settings.json, and context file loader.
 
-import std/[json, options, os, osproc, strutils, tables, sets, tempfiles]
+import std/[json, options, os, strutils, tables, sets, tempfiles]
 when not defined(windows):
   import std/posix
-import ./types
+import ./[types, process_io]
 
 const
   ProjectConfigDirName* = ".niya"
@@ -242,9 +242,12 @@ proc runSecretCommand(cmd: string): Option[string] =
   if actual.len == 0:
     return none(string)
   try:
-    let (outp, code) = execCmdEx(actual, options = {poUsePath})
-    let trimmed = outp.strip()
-    if code == 0 and trimmed.len > 0:
+    let command = when defined(windows): ("cmd.exe", @["/d", "/c", actual])
+                  else: ("/bin/sh", @["-c", actual])
+    let reply = runProcessCapture(command[0], command[1], getCurrentDir(), nil, 10.0, nil, captureLimit = 65537)
+    if reply.timedOut or reply.output.len > 65536: return none(string)
+    let trimmed = reply.output.strip()
+    if reply.exitCode == 0 and trimmed.len > 0:
       return some(trimmed)
   except CatchableError:
     discard
@@ -899,7 +902,7 @@ proc parseThinkingLevelMap*(node: JsonNode): Table[ThinkingLevel, Option[string]
   if node.isNil or node.kind != JObject:
     return
   for k, v in node.pairs:
-    if k notin ["off", "minimal", "low", "medium", "high", "xhigh", "max"]:
+    if tryParseThinkingLevel(k).isNone:
       continue
     let lv = parseThinkingLevel(k)
     case v.kind

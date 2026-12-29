@@ -238,9 +238,7 @@ proc styleFileLink*(url, label: string): string =
   ## Emit an OSC 8 file link even when colors are disabled so TUI hit-testing still works.
   if url.len == 0:
     return label
-  for ch in url:
-    if ord(ch) < 32 or ord(ch) == 127:
-      return label
+  if url.hasTerminalControl(): return label
   let shown = if colorsActive(): styleUnderline(styleLink(label)) else: label
   "\x1b]8;;" & url & "\x07" & shown & "\x1b]8;;\x07"
 

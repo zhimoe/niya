@@ -202,10 +202,8 @@ proc parseProfileFile(filePath, source: string,
   let thinkingRaw = field(fields, ["thinking", "effort"])
   var thinking = none(ThinkingLevel)
   if thinkingRaw.len > 0:
-    case thinkingRaw.toLowerAscii()
-    of "off", "none", "minimal", "low", "medium", "high", "xhigh", "max":
-      thinking = some(parseThinkingLevel(thinkingRaw))
-    else:
+    thinking = tryParseThinkingLevel(thinkingRaw)
+    if thinking.isNone:
       diagnostics.add("Invalid thinking level in " & filePath & "; inheriting")
 
   let schema = loadOutputSchema(filePath, field(fields, ["output_schema", "outputschema"]), diagnostics)

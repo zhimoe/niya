@@ -164,7 +164,7 @@ proc scanSkillDirectory(rootDir, source: string, outSkills: var seq[Skill], diag
       let base = extractFilename(p)
       if base.startsWith(".") or base == "node_modules":
         continue
-      if kind in {pcDir, pcLinkToDir}:
+      if kind == pcDir:
         subdirs.add(p)
   except CatchableError:
     return

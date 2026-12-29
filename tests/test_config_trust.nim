@@ -549,3 +549,10 @@ suite "Config, Auth, Models, and Trust Security":
     # Sensitive files inside ws2 (like .env) still require approval.
     let envPermit = policy.beginFileMutation(ws2 / ".env", isEdit = false)
     check envPermit.error.len > 0
+
+  test "YOLO still enforces shell deny rules and protected configuration":
+    let policy = newSecurityPolicy(getCurrentDir(), getCurrentDir() / "agent", smYolo)
+    policy.rules.deny = @["bash(curl *)"]
+    for cmd in ["true && curl example.org", "\\curl example.org", "/usr/bin/curl example.org",
+                "bash -c 'cat .env'", "git config core.hooksPath /tmp/hooks"]:
+      check policy.checkShellExecution(cmd).len > 0
