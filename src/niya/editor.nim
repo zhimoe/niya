@@ -516,7 +516,7 @@ proc refreshAutocomplete*(ed: InputEditor) =
       ed.acTokenStart = 0
     return
 
-  # 1b. `/model <query>` inline model argument completion (matching Pi's modelCommand.getArgumentCompletions)
+  # 1b. `/model <query>` inline model argument completion
   if ed.cursorLine == 0 and uptoCursor.toLowerAscii().startsWith("/model ") and ed.modelItems.len > 0:
     let argQuery = uptoCursor[7 .. ^1].strip()
     var matches: seq[AutocompleteItem] = @[]
@@ -1085,7 +1085,7 @@ proc shortenPathForStatus(p: string, maxCols = 28): string =
   "…/" & extractFilename(norm)
 
 proc formatCompactCount*(n: int): string =
-  ## Format token counts compactly like Pi's FooterComponent (`1.2k`, `45k`, `1.0M`).
+  ## Format token counts compactly (`1.2k`, `45k`, `1.0M`).
   if n < 1000:
     $n
   elif n < 10_000:

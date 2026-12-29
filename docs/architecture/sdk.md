@@ -36,6 +36,7 @@ main()
 | `model`, `provider`, `apiKey` | Model resolution and a runtime credential override. |
 | `thinking` | Reasoning effort. |
 | `tools` | Tool allowlist; empty means the configured defaults. |
+| `permissionPrompt`, `askQuestion` | Optional callbacks for permission and question dialogs. Without a question handler the runtime hides `ask_question`. |
 | `security`, `sandbox` | Permission mode (`smAuto` or `smYolo`) and independent process sandbox (`sandboxOff`, `sandboxReadOnly`, `sandboxWorkspaceWrite`). |
 | `sessionPath`, `resume` | Load a saved session or the latest session in `cwd`. |
 | `persist` | Write the session JSONL. Defaults to `false`. |
@@ -54,7 +55,7 @@ main()
 - `nieRunEnd` (stop reason, turns, usage from the final assistant message)
 - `nieError`
 
-Only one turn or mutating session operation may be active per `NiyaAgent`; all public getters and mutating methods synchronize through `stateLock` against concurrent `prompt` and `close` calls. During a turn, `goal`, `plan`, `planMode`, `securityMode`, `listModels` and `browserStatusJson` raise `IOError` to avoid reading changing state. Calling `close` from a callback immediately closes admission and signals cancellation. The active operation releases the runtime when it unwinds. Call `interrupt` to stop an active turn, and `close` to release the session, MCP processes, sandbox temp directory, and subagent manager.
+Only one turn or mutating session operation may be active per `NiyaAgent`; all public getters and mutating methods synchronize through `stateLock` against concurrent `prompt` and `close` calls. During a turn, `sessionId`, `sessionPath`, `searchSessions`, shell task operations, `goal`, `plan`, `planMode`, `securityMode`, `listModels` and `browserStatusJson` raise `IOError` to avoid reading changing state. Calling `close` from a callback immediately closes admission and signals cancellation. The active operation releases the runtime when it unwinds. Call `interrupt` to stop an active turn, and `close` to release the session, MCP processes, sandbox temp directory, and subagent manager.
 
 ## Sessions, models, and rewind
 
@@ -68,6 +69,14 @@ let result = agent.rewind(entryId, files = true, force = false)
 ```
 
 `rewind` uses the same file-snapshot sidecar as the CLI/TUI. `prompt` uses literal text; it does not expand `@file` references. Read or attach files explicitly. Background shell tasks started through the SDK remain in-process workers (they are stopped and their logs cleaned on `close`); persistent cross-process task supervision is used by the CLI, TUI, ACP, RPC, and HTTP runtimes that can re-execute the Niya binary.
+
+## Session controls
+
+Use `sessionId()` and `sessionPath()` to identify the open session. `searchSessions(query, allWorkspaces = false)` limits history searches to its workspace. `securityMode()` reads the permission mode and `setSecurityMode(mode)` changes it.
+
+Enter read-only planning with `setPlanMode(true)`. Use `planMode()` and `plan()` to inspect the current draft. `approvePlan()` returns the approved text, version and prompt. `handoffPlan(notes)` creates a new session with a handoff prompt.
+
+`startShellTask(command)` returns the ID accepted by `readShellTaskLog(id)` and `stopShellTask(id)`. Use `listShellTasks()` for status. Completed subagent worktrees support `mergeAgentWorktree(id)` and `discardAgentWorktree(id)`. `askSideQuestion(question)` runs a separate question against session context.
 
 ## Goals
 

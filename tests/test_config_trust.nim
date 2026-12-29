@@ -556,3 +556,12 @@ suite "Config, Auth, Models, and Trust Security":
     for cmd in ["true && curl example.org", "\\curl example.org", "/usr/bin/curl example.org",
                 "bash -c 'cat .env'", "git config core.hooksPath /tmp/hooks"]:
       check policy.checkShellExecution(cmd).len > 0
+
+  test "saving project trust preserves unreadable or malformed stores":
+    let root = makeTempTestDir("invalid_trust")
+    defer: removeDir(root)
+    for damaged in ["{", "[]", """{"previous":42}"""]:
+      writeFile(root / "trust.json", damaged)
+      expect CatchableError:
+        saveProjectTrust(root, root, some(true))
+      check readFile(root / "trust.json") == damaged

@@ -1,7 +1,7 @@
 # Transport-neutral session and runtime domain operations shared by TUI, RPC, HTTP, ACP, and SDK.
 
 import std/[json, options, strutils, tables]
-import ./[types, config, trust, provider, session, agent, state_json, file_snapshots, rewind,
+import ./[browser, types, config, trust, provider, session, agent, state_json, file_snapshots, rewind,
           goal, plan_state, shell_tasks, subagents, tools]
 
 type
@@ -122,6 +122,10 @@ proc securityModeDescription*(mode: SecurityMode): string =
   of smAuto: "Auto workspace: allows workspace edits & non-destructive shell; asks on outside/sensitive paths & dangerous commands"
   of smYolo: "YOLO: auto-allows file and shell operations; still guards sensitive credentials & deny rules"
 
+proc opSetSecurityMode*(rt: AgentRuntime, mode: SecurityMode): SessionOpResult[SecurityMode] =
+  rt.setSecurityMode(mode)
+  opOk(mode)
+
 proc opSetSecurityMode*(rt: AgentRuntime, rawMode: string): SessionOpResult[SecurityMode] =
   let mode = case rawMode.strip().toLowerAscii()
     of "auto": smAuto
@@ -129,14 +133,13 @@ proc opSetSecurityMode*(rt: AgentRuntime, rawMode: string): SessionOpResult[Secu
     else:
       return opErr[SecurityMode](soekInvalidArgs,
         "Invalid mode: " & rawMode & " (expected auto or yolo)")
-  rt.setSecurityMode(mode)
-  opOk(mode)
+  opSetSecurityMode(rt, mode)
 
 proc opCycleSecurityMode*(rt: AgentRuntime): SessionOpResult[SecurityMode] =
   let cur = if not rt.security.isNil: rt.security.mode else: smAuto
   let idx = SecurityModeOrder.find(cur)
   let nextMode = SecurityModeOrder[(max(0, idx) + 1) mod SecurityModeOrder.len]
-  opSetSecurityMode(rt, $nextMode)
+  opSetSecurityMode(rt, nextMode)
 
 proc opNewSession*(rt: AgentRuntime, parentSessionPath = ""): SessionOpResult[string] =
   try:
@@ -633,3 +636,47 @@ proc searchHitToJson*(hit: SessionSearchHit): JsonNode =
     "snippet": hit.snippet,
     "matchedInBody": hit.matchedInBody
   }
+
+type BrowserAction* = enum
+  baStatus = "status"
+  baConfig = "config"
+  baConnect = "connect"
+  baOpenLogin = "open-login"
+  baReset = "reset"
+  baDebug = "debug"
+
+proc opBrowser*(cfg: ConfigBundle, action: BrowserAction, payload: JsonNode = nil): SessionOpResult[JsonNode] =
+  template status(): JsonNode =
+    browserStatusToJson(browserStatus(cfg.agentDir, cfg.settings.browser))
+  case action
+  of baStatus: discard
+  of baConfig:
+    let parsed = applyBrowserConfigJson(cfg.settings.browser, payload, cfg.cwd)
+    if not parsed.ok: return opErr[JsonNode](soekInvalidArgs, parsed.error)
+    let normalized = normalizeBrowserSettings(parsed.cfg)
+    if not saveBrowserSettings(cfg.agentDir, normalized):
+      return opErr[JsonNode](soekIoError, "Failed to save browser settings")
+    cfg.settings.browser = normalized
+  of baConnect:
+    let res = connectChrome(cfg.agentDir, cfg.settings.browser)
+    if not res.ok: return opErr[JsonNode](soekConflict, res.error)
+    var next = cfg.settings.browser
+    next.mode = "auto-connect"
+    cfg.settings.browser = normalizeBrowserSettings(next)
+    let saved = saveBrowserSettings(cfg.agentDir, cfg.settings.browser)
+    let data = status()
+    data["output"] = %res.output
+    data["settingsSaved"] = %saved
+    return opOk(data)
+  of baOpenLogin:
+    let url = payload{"url"}.getStr(payload{"startUrl"}.getStr(""))
+    let res = openBrowserForLogin(cfg.agentDir, cfg.settings.browser, url)
+    if not res.ok: return opErr[JsonNode](soekConflict, res.error)
+  of baReset:
+    let res = resetBrowserProfile(cfg.agentDir, cfg.settings.browser)
+    if not res.ok: return opErr[JsonNode](soekConflict, res.error)
+  of baDebug:
+    let res = openChromeDebugPage(cfg.settings.browser, allowOsc52 = false)
+    if not res.ok: return opErr[JsonNode](soekConflict, res.error)
+    return opOk(%*{"copied": res.copied, "clipboard": res.clipboard, "chrome": res.chrome, "url": ChromeDebugURL})
+  opOk(status())

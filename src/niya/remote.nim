@@ -1,6 +1,6 @@
 # Terminal client for a Niya server. Never constructs a local runtime or runs tools.
 import std/[asyncdispatch, base64, httpclient, json, monotimes, options, os, strutils, times, uri]
-import ./[agent, cli_options, editor, event_json, goal, markdown, terminal_io, tools, tui, types, utf8]
+import ./[agent_events, cli_options, editor, event_json, goal, markdown, terminal_io, question_json, tui_dock, types, utf8]
 
 type
   RemoteError = object of CatchableError

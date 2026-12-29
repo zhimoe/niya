@@ -734,20 +734,6 @@ proc loadJsonObjectStrict(path: string): Option[JsonNode] =
   except CatchableError:
     return none(JsonNode)
 
-proc saveOAuthCredential*(agentDir, providerId, access, refresh: string, expiresMs: int64) =
-  ## Update a provider's oauth entry in auth.json in place (other fields are kept) with owner-only permissions.
-  let authPath = agentDir / "auth.json"
-  let parsed = loadJsonObjectStrict(authPath)
-  if parsed.isNone: return # never overwrite an unreadable credential file
-  let root = parsed.get
-  var entry = if root.hasKey(providerId) and root[providerId].kind == JObject: root[providerId] else: newJObject()
-  entry["type"] = %"oauth"
-  entry["access"] = %access
-  entry["refresh"] = %refresh
-  entry["expires"] = %expiresMs
-  root[providerId] = entry
-  writeFileAtomic(authPath, root.pretty() & "\n", mode0600 = true)
-
 proc saveApiKeyCredential*(agentDir, providerId, apiKey: string) =
   ## Save or update a provider's api_key entry in auth.json with owner-only permissions (0600 on POSIX).
   let authPath = agentDir / "auth.json"

@@ -15,7 +15,6 @@ type
     baseDir*: string
     source*: string
     disableModelInvocation*: bool
-    allowedTools*: seq[string]
     body*: string
 
   PromptTemplate* = object
@@ -130,14 +129,6 @@ proc parseSkillFile*(filePath: string, source: string, diagnostics: var seq[stri
     diagnostics.add("Skill '" & name & "' description exceeds " & $MaxSkillDescLen & " characters")
 
   let disableAuto = fields.getOrDefault("disable-model-invocation", "false").toLowerAscii() in ["true", "yes", "1"]
-  var allowed: seq[string] = @[]
-  let rawAllowed = fields.getOrDefault("allowed-tools", "")
-  if rawAllowed.len > 0:
-    for item in rawAllowed.replace("[", "").replace("]", "").split({',', ' '}):
-      let cleanItem = unquoteYamlScalar(item)
-      if cleanItem.len > 0:
-        allowed.add(cleanItem)
-
   some(Skill(
     name: name,
     description: desc,
@@ -145,7 +136,6 @@ proc parseSkillFile*(filePath: string, source: string, diagnostics: var seq[stri
     baseDir: normalizedPath(absolutePath(parentDir(filePath))),
     source: source,
     disableModelInvocation: disableAuto,
-    allowedTools: allowed,
     body: body
   ))
 

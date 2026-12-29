@@ -5,7 +5,7 @@
 import std/[json, net, os, osproc, strtabs, strutils, uri]
 when not defined(windows):
   import std/posix
-import ./[types, config, process_io, terminal_io, trust]
+import ./[types, config, process_io, clipboard, trust]
 
 const
   DedicatedBrowserPort* = "19222"
@@ -291,19 +291,6 @@ proc applyBrowserEnv*(env: StringTableRef, agentDir: string, cfg: BrowserSetting
   for (key, value) in browserEnvironment(baseAgentDir, norm, dedicatedOpen):
     env[key] = value
 
-proc browserEnvironmentForDisplay*(agentDir: string, cfg: BrowserSettings):
-    seq[(string, string)] =
-  let baseAgentDir = if agentDir.strip.len > 0: agentDir else: getAgentDir()
-  let norm = normalizeBrowserSettings(cfg)
-  let dedicatedOpen = norm.mode == "profile" and isLocalPortOpen(DedicatedBrowserPort)
-  result = browserEnvironment(baseAgentDir, norm, dedicatedOpen)
-  let binDir = normalizedPath(baseAgentDir / "bin")
-  if dirExists(binDir):
-    let oldPath = getEnv("PATH")
-    let updated = prependAgentBin(baseAgentDir, oldPath)
-    if updated != oldPath:
-      result.add(("PATH", updated))
-
 proc browserStatus*(agentDir: string, cfg: BrowserSettings): BrowserStatus =
   let baseAgentDir = if agentDir.strip.len > 0: agentDir else: getAgentDir()
   let norm = normalizeBrowserSettings(cfg)
@@ -339,16 +326,6 @@ proc browserStatusToJson*(st: BrowserStatus): JsonNode =
     result["remoteDebugPort"] = %st.remoteDebugPort
   if st.remoteDebugBrowser.len > 0:
     result["remoteDebugBrowser"] = %st.remoteDebugBrowser
-
-proc browserConfigToJson*(cfg: BrowserSettings): JsonNode =
-  let norm = normalizeBrowserSettings(cfg)
-  %*{
-    "mode": norm.mode,
-    "headed": norm.headed,
-    "cdp": norm.cdp,
-    "profileDir": norm.profileDir,
-    "executablePath": norm.executablePath
-  }
 
 proc formatBrowserStatusLines*(st: BrowserStatus): seq[string] =
   result.add("Mode           : " & st.mode & (if st.headed: " (headed)" else: " (headless)"))
@@ -401,6 +378,7 @@ proc applyBrowserConfigJson*(base: BrowserSettings, node: JsonNode,
   result.ok = true
 
 proc validateBrowserStartURL*(raw: string): tuple[ok: bool, url, error: string] =
+  if raw.contains({chr(0)..chr(31), chr(127), '"' }): return (false, "", "Invalid URL character")
   let trimmed = raw.strip()
   if trimmed.len == 0:
     return (true, "", "")
@@ -414,32 +392,6 @@ proc validateBrowserStartURL*(raw: string): tuple[ok: bool, url, error: string] 
     (true, trimmed, "")
   except ValueError:
     (false, "", "Enter a valid http(s) URL")
-
-proc launchDetached(exe: string, args: seq[string]): tuple[ok: bool, error: string] =
-  try:
-    when defined(windows):
-      # Pass URLs as individual CreateProcess arguments, without cmd expansion.
-      let p = startProcess(exe, args = args, options = {poUsePath, poDaemon})
-      p.close()
-      (true, "")
-    else:
-      let p = startProcess("/bin/sh",
-        args = @["-c", "nohup \"$@\" </dev/null >/dev/null 2>&1 &", "sh", exe] & args,
-        options = {poUsePath})
-      defer:
-        try: p.close() except CatchableError: discard
-      let code = p.waitForExit(timeout = 3000)
-      if code == -1 and p.peekExitCode() == -1:
-        try: p.terminate() except CatchableError: discard
-        if p.waitForExit(timeout = 500) == -1:
-          p.kill()
-          discard p.waitForExit(timeout = 500)
-        return (false, "Timed out launching browser")
-      if code != 0:
-        return (false, "Failed to launch browser (exit " & $code & ")")
-      (true, "")
-  except CatchableError as e:
-    (false, e.msg)
 
 proc macAppBundlePath(executable: string): string =
   var dir = normalizedPath(executable)

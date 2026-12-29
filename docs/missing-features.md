@@ -12,7 +12,7 @@
 | Plan Mode、持久化与 Handoff | 已有 | 已有（`get_plan`/`set_plan_mode`/`approve_plan`/`handoff_plan`） | 已有（`set_config_option`、`_niya/plan`） | 已有（`GET/POST /plan`） | 已有（`setPlanMode`/`approvePlan`/`handoffPlan`） |
 | 后台 Shell 任务（`background: true` / `/tasks`） | 已有（跨会话/跨进程持久化接管、滚动、脱敏与磁盘上限） | 已有（`list_tasks`/`run_task`/`task_log`/`stop_task`，`taskId` 或旧版 `id`） | 已有（`_niya/tasks`） | 已有（`GET/POST /tasks`） | 已有（嵌入式保持进程内执行：`startShellTask`/`listShellTasks`/`readShellTaskLog`/`stopShellTask`） |
 | Worktree `merge` / `discard` | 已有（`/agents`） | 已有（`merge_agent_worktree`/`discard_agent_worktree`） | 已有（`_niya/agents`） | 已有（`POST /agents/{id}/merge\|discard`） | 已有（`mergeAgentWorktree`/`discardAgentWorktree`） |
-| `ask_question` 交互桥接 | 已有 | 已有（完整 `multiSelect`/`description`/`allowOther`） | 未桥接时自动对模型隐藏工具 | 未桥接时自动对模型隐藏工具 | 可选 `askQuestion` 回调（未提供时自动隐藏） |
+| `ask_question` 交互桥接 | 已有 | 已有（完整 `multiSelect`/`description`/`allowOther`） | 按客户端能力启用问答桥接 | 通过会话对话框提交答案 | 可选 `askQuestion` 回调（未提供时自动隐藏） |
 | 权限审批桥接（`security.prompt`） | 已有 | 已有（`confirm_permission` 对话框） | 已有 | 已有 | 已有（`permissionPrompt` 选项） |
 | 图片提示输入 | 已有 | 已有 | 已有 | 已有（支持纯图无文本提示） | 已有（`prompt(..., images = ...)`） |
 | 独立侧问 `/btw` 与跨工作区搜索 | 已有（`/btw`、`/resume --all`、`/search --all`） | 已有（`btw`、`search_sessions`） | 已有（`_niya/btw`、`_niya/search_sessions`） | 已有（`POST /btw`、`GET /v1/sessions/search`） | 已有（`askSideQuestion`、`searchSessions`） |
@@ -41,7 +41,6 @@
 ### 1. 已知中低危边界项
 - **Windows 多行粘贴健壮性**：`terminal_io.nim` 的 `takeConsolePaste` 要求剪贴板文本在单次 `PeekConsoleInputW` 完整就绪，且未处理 `wRepeatCount > 1` 或穿插鼠标/焦点事件，大段分包粘贴可能退化为逐行回车提交。
 - **多文件 `edit` 审批体验**：对 `.env`/`.git` 与 `ask` 规则的审批发生在 `beginFileMutation` 阶段（早于 `oldText` 匹配预检且无 diff 预览）。
-- **活跃轮次 `Shift+Tab` 与状态可见性**：活跃轮次中 `Shift+Tab` 无锁改写 `rt.security.mode`，且窄终端下 `[YOLO]` 标识会被截断。
 - **HTTP 异步循环与连接加固**：`serve.nim` 的 `GET /v1/models` 在异步循环内执行同步配置与 `!command` 调用，且 `asynchttpserver` 缺少连接数上限与读超时（Slowloris）保护。
 - **Profile `output_schema` 预检失败放行**：`subagent_profiles.nim` 对非法或含不支持关键字的 profile `output_schema` 仅记启动诊断并清空 schema，运行期无校验。
 
@@ -52,8 +51,6 @@
 
 ---
 
-## 四、架构重构待办（P2）
+## 四、架构维护
 
-1. **统一运行时装配**：让 `src/niya.nim` 复用 `src/niya/runtime_factory.nim`，消除双轨初始化（同步解决 CLI/TUI/RPC 启动时 MCP 早于 `secPolicy.rules` 加载、以及 `discoverSubagentProfiles` 重复扫描问题），并将无头模式（`runPrintMode` / `runJsonMode`）从 `tui.nim` 拆出。
-2. **共享操作层下沉**：将 `/mode`、Plan 状态机、Worktree `merge`/`discard` 下沉至 `src/niya/session_ops.nim`，让 TUI / RPC / ACP / HTTP / SDK 共享同一套契约；在未提供 `askQuestion` 桥接的前端中自动隐藏 `ask_question` 工具。
-3. **拆分超大模块与收敛并发边界**：按职责拆分 `tui.nim`（3,775 行）、`provider.nim`（2,940 行，按协议适配器拆分）与 `terminal_io.nim`（2,105 行）；逐步消除 22 处 `{.cast(gcsafe).}:` 并在 HTTP/RPC/TUI 边界明确单写者所有权。
+继续按协议拆分 Provider 适配器，缩小跨线程回调的 `cast(gcsafe)` 范围，并验证 HTTP、RPC 和 TUI 的状态所有权。

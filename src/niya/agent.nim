@@ -5,6 +5,9 @@ import ./[shared_mutex, types, config, trust, provider, tools, skills, mcp, sess
           subagent_profiles, loopguard, file_snapshots, utf8, taint, hooks, goal, plan_state,
           workspace_diff, jsonschema, redaction, lsp, shell_tasks, memory]
 
+import ./agent_events
+export agent_events
+
 const MaxAgentTurnsPerRun* = 0 # No default turn limit for the primary agent.
 const EmptyReplyNudge* = "Continue the task. Your previous reply was empty; if the work is complete, briefly confirm what changed."
 const TruncatedToolArgsNudge* = "Your previous response hit the output token limit while generating tool arguments, so the partial tool call was discarded. Split large edits into smaller `edit` or `apply_patch` calls and continue."
@@ -26,84 +29,6 @@ const PlanModeExitReminder* = "<system-reminder>\n" &
   "Exited read-only Plan Mode. Standard write, edit, and shell tools are restored.\n</system-reminder>"
 
 type
-  AgentEventKind* = enum
-    aekRunStart
-    aekTurnStart
-    aekStream
-    aekMessage
-    aekAssistantEnd
-    aekToolStart
-    aekToolUpdate
-    aekToolEnd
-    aekCompactionStart
-    aekCompaction
-    aekTurnEnd
-    aekQueueUpdate
-    aekNotice
-    aekRunEnd
-
-  RunMetrics* = object
-    durationMs*: int64
-    timeToFirstTokenMs*: int64
-    timeToFirstToolMs*: int64
-    timeToFirstUsefulResultMs*: int64
-    modelDurationMs*: int64
-    toolDurationMs*: int64
-    approvalWaitMs*: int64
-    modelRounds*: int
-    toolCalls*: int
-    cacheHitTokens*: int
-
-  AgentEvent* = object
-    case kind*: AgentEventKind
-    of aekRunStart: discard
-    of aekTurnStart:
-      turnIndex*: int
-      modelId*: string
-    of aekStream:
-      streamEvent*: StreamEvent
-    of aekMessage:
-      observedMessage*: AgentMessage
-      observedEntryId*: string
-    of aekToolStart:
-      toolCallId*: string
-      toolName*: string
-      toolArgs*: JsonNode
-    of aekToolUpdate:
-      updateToolCallId*: string
-      updateToolName*: string
-      updateToolArgs*: JsonNode
-      partialOutput*: string
-    of aekToolEnd:
-      endToolCallId*: string
-      endToolName*: string
-      toolOutput*: ToolOutput
-      toolDurationMs*: int64
-    of aekCompactionStart, aekCompaction:
-      tokensBefore*: int
-      summaryText*: string
-      firstKeptId*: string
-      compactionReason*: string
-      compactionError*: string
-      compactionAborted*: bool
-      estimatedTokensAfter*: int
-      compactionUsage*: Usage
-    of aekAssistantEnd, aekTurnEnd:
-      assistantMessage*: AgentMessage
-      assistantEntryId*: string
-      turnToolResults*: seq[AgentMessage]
-    of aekQueueUpdate:
-      queuedSteering*, queuedFollowUps*: seq[string]
-    of aekNotice:
-      text*: string
-    of aekRunEnd:
-      finalMessage*: AgentMessage
-      totalTurns*: int
-      runMessages*: seq[AgentMessage]
-      metrics*: RunMetrics
-
-  AgentEventCallback* = proc(ev: AgentEvent) {.closure.}
-
   QueueMode* = enum
     qmOneAtATime = "one-at-a-time"
     qmAll = "all"
@@ -216,14 +141,6 @@ proc discoverRuntimeResources*(cfg: ConfigBundle, overrides: RuntimeConfigOverri
 # Prompt preprocessing: `/skill:<name>` expansion and `@filepath` inline file/image attachments
 
 const MaxAttachmentBytes* = 10 * 1024 * 1024
-
-proc detectPromptImageMime*(path: string): string =
-  case splitFile(path).ext.toLowerAscii()
-  of ".png": "image/png"
-  of ".jpg", ".jpeg": "image/jpeg"
-  of ".gif": "image/gif"
-  of ".webp": "image/webp"
-  else: ""
 
 proc buildUserPromptMessage*(
   rt: AgentRuntime,
@@ -652,10 +569,6 @@ proc renderTranscriptForSummary(entries: openArray[SessionEntry],
   for i in countdown(keptRev.high, 0):
     parts.add(keptRev[i])
   parts.join("\n\n")
-
-proc goalKickoffPrompt*(goalText: string): string =
-  "Work toward this goal. Treat the goal as the completion contract, verify your work, " &
-  "and continue until it is satisfied.\n\n<goal>\n" & goalText.strip() & "\n</goal>"
 
 proc goalEvidence(rt: AgentRuntime, startEntryId: string): string =
   let entries = rt.session.activeBranchEntries()
@@ -1262,7 +1175,8 @@ proc newAgentRuntime*(
   promptTemplates: seq[PromptTemplate] = @[],
   keepModel = false,
   keepThinking = false,
-  maxTurnsPerRun: Natural = MaxAgentTurnsPerRun
+  maxTurnsPerRun: Natural = MaxAgentTurnsPerRun,
+  discoverProfiles = true
 ): AgentRuntime =
   ## Wire together all subsystems into a ready-to-run AgentRuntime.
   result = AgentRuntime(
@@ -1295,9 +1209,10 @@ proc newAgentRuntime*(
   result.statusLock = newSharedMutex()
   if not toolRegistry.isNil:
     toolRegistry.syncInitialToolOrder()
-  let discoveredProfiles = discoverSubagentProfiles(cfg.agentDir, cfg.cwd, cfg.projectTrusted)
-  result.subagentProfiles = discoveredProfiles.profiles
-  result.subagentProfileDiagnostics = discoveredProfiles.diagnostics
+  if discoverProfiles:
+    let discoveredProfiles = discoverSubagentProfiles(cfg.agentDir, cfg.cwd, cfg.projectTrusted)
+    result.subagentProfiles = discoveredProfiles.profiles
+    result.subagentProfileDiagnostics = discoveredProfiles.diagnostics
   result.maxAgentDepth = SubagentMaxDepth
   result.goalStore = openGoalStore(session)
   result.planStore = openPlanStore(session)

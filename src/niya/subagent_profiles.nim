@@ -389,20 +389,3 @@ proc effectiveMaxTurns*(profile: AgentProfile, parentRemaining: int): int =
   let wanted = if profile.maxTurns > 0: profile.maxTurns else: SubagentDefaultMaxTurns
   let bounded = min(wanted, SubagentHardMaxTurns)
   max(1, min(parentRemaining, bounded))
-
-proc profileToJson*(profile: AgentProfile): JsonNode =
-  %*{
-    "name": profile.name,
-    "description": profile.description,
-    "tools": profile.tools,
-    "mode": $profile.mode,
-    "model": profile.model,
-    "maxTurns": profile.maxTurns,
-    "spawn": profile.spawn,
-    "context": $profile.context,
-    "isolation": $profile.isolation,
-    "background": profile.background,
-    "network": profile.network,
-    "source": profile.source,
-    "filePath": profile.filePath
-  }

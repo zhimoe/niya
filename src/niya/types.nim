@@ -5,6 +5,11 @@ import std/[atomics, json, options, tables, times, strutils]
 const MaxFileSnapshotBytes* = 8 * 1024 * 1024
 
 type
+  ToolSchemaDef* = object
+    name*: string
+    description*: string
+    parameters*: JsonNode
+
   ThinkingLevel* = enum
     tlOff = "off"
     tlMinimal = "minimal"

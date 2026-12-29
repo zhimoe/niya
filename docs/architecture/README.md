@@ -4,11 +4,11 @@ See [dual-mode operation and migration](dual-mode.md) and the [activity display 
 
 ## Runtime
 
-The CLI loads user settings, resolves project trust, and loads the permitted workspace configuration. It opens a session and selects the TUI, print mode, JSONL stream, or stdio RPC. ACP, HTTP and the Nim SDK build the same agent runtime through `runtime_factory.nim`, without loading the TUI.
+The CLI loads user settings, resolves project trust, and loads the permitted workspace configuration. It opens a session and selects the TUI, print mode, JSONL stream, or stdio RPC. The CLI, ACP, HTTP and SDK construct the runtime through `runtime_factory.nim`. Only terminal clients need the dock renderer.
 
 The agent expands file references, skills, and prompt templates (while `literalPrompt = true` skips expansion and still preserves attached `extraImages` across ACP, HTTP, and queued prompts). It combines the active session branch with instructions and tool schemas, repairing any incomplete tool transactions left by a prior crash, then sends the request to the selected provider. Provider adapters translate requests and responses into shared message and stream event types, subtracting `cached_tokens` from `inputTokens` across OpenAI, DeepSeek, and Gemini so cost and context accounting do not double-count cached prefixes. Consecutive built-in read-only tool calls (`read`, `ls`, `find`, `grep`) execute concurrently in bounded worker threads and commit their results in deterministic call order; mutating and interactive tools run sequentially. The fullscreen TUI, RPC and ACP frontends run each turn on a background `turn_runner.nim` thread so UI input, scrolling, cancellation, and modal dialogs stay decoupled from blocking provider and tool I/O without monkey-patching provider idle callbacks.
 
-Auto-compaction triggers on provider-reported token usage (falling back to character heuristics after a compaction boundary), budgets carried verbatim user messages against the active context window to prevent re-compaction loops, scales the retained split budget when reported tokens exceed character estimates, and tracks touched files from `read`, `write`, and single- or multi-file `edit` calls (ignoring failed calls and `preview: true` dry runs). Read-only Plan Mode restricts active tools to `PlanReadOnlyTools` (allowing `edit` strictly for `preview: true` dry runs and excluding `tool_search` so external mutating MCP tools cannot be activated), captures plan drafts only on clean `srStop` replies with no tool calls, clears stale drafts on session switch or exit, and re-applies restrictions across `/reload`.
+Auto-compaction triggers on provider-reported token usage (falling back to character heuristics after a compaction boundary), budgets carried verbatim user messages against the active context window to prevent re-compaction loops, scales the retained split budget when reported tokens exceed character estimates, and tracks touched files from `read`, `write`, and single- or multi-file `edit` calls (ignoring failed calls and `preview: true` dry runs). Read-only Plan Mode restricts active tools to `PlanReadOnlyTools` (excluding both `edit` and `tool_search` so external mutating MCP tools cannot be activated), captures plan drafts only on clean `srStop` replies with no tool calls, clears stale drafts on session switch or exit, and re-applies restrictions across `/reload`.
 
 The terminal interface renders stream events above the editor. Fullscreen mode keeps a bounded transcript (`DefaultMaxTranscriptLines = 20_000`) above a fixed input dock, pruning oldest rows while keeping segment indices and sticky headers consistent. Resuming a session or selecting a branch rebuilds the transcript from the active entries. Niya records the branch cursor beside the Pi-compatible JSONL and ignores it once that log changes. Active-branch context reconstruction is cached by session revision, and session listing streams JSONL headers/metadata with an `(mtime, size)` cache.
 
@@ -52,6 +52,18 @@ Git worktree isolation starts from the parent's committed `HEAD`. Niya removes u
 | File | Responsibility |
 | --- | --- |
 | `src/niya.nim` | Parse CLI arguments, initialize the runtime, and select the output mode. |
+| `src/niya/agent_events.nim` | Shared event types, image format detection and goal prompts. |
+| `src/niya/clipboard.nim` | Native clipboard writers and OSC 52 encoding. |
+| `src/niya/headless.nim` | Print and JSONL runners, output schema checks and output files. |
+| `src/niya/http_runtime.nim` | Proxy resolution and per-thread TLS and dispatcher ownership. |
+| `src/niya/memory.nim` | User memory storage and retrieval. |
+| `src/niya/network_policy.nim` | Validate public HTTP destinations and DNS results. |
+| `src/niya/question_json.nim` | Decode question options and validate dialog answers. |
+| `src/niya/remote.nim` | Attach a terminal or print client to an HTTP session. |
+| `src/niya/shared_mutex.nim` | Release synchronization primitives with their final owner. |
+| `src/niya/tool_output.nim` | Construct tool success and error messages. |
+| `src/niya/tui_dock.nim` | Shared terminal input, transcript, status and activity rendering. |
+| `src/niya/web_fetch.nim` | Bounded HTTP requests, redirect checks, JSON selectors and web search. |
 | `src/niya/cli_options.nim` | Validate shared CLI, ACP and HTTP option values. |
 | `src/niya/config.nim` | Load settings, models, credentials, and project instructions. Resolve `$ENV` and `!command` config values. |
 | `src/niya/trust.nim` | Resolve project trust and enforce workspace and command permissions. |

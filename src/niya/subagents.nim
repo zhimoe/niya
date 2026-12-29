@@ -484,14 +484,6 @@ proc evictIdleWorkersLocked(m: SubagentManager) =
     if not victim.worktreeFinalized:
       victim.finalizeWorktree()
 
-proc evictIdleWorkers*(m: SubagentManager) =
-  ## Reclaim completed idle subagent worker processes that exceeded the TTL or idle pool cap.
-  if m.isNil:
-    return
-  acquire(m.pollLock)
-  defer: release(m.pollLock)
-  m.evictIdleWorkersLocked()
-
 proc drainUnreportedUsage*(m: SubagentManager): Usage =
   ## Collect any subagent token/cost usage not yet accounted on the parent session.
   if m.isNil:

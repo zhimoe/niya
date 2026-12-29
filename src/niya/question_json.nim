@@ -28,3 +28,41 @@ proc validateAnswers*(questions, answers: JsonNode): seq[AskQuestionAnswer] =
         if count == 0 or (count > 1 and not q["multiSelect"].getBool): invalid()
       result.add(answer)
     if not found: invalid()
+
+proc parseAskQuestions*(args: JsonNode): seq[AskQuestionItem] =
+  if args.isNil or args.kind != JObject:
+    return @[]
+  var qArr = args{"questions"}
+  # Also allow single-question shorthand { question: "...", options: [...] }
+  if qArr.isNil and args.hasKey("question"):
+    qArr = newJArray()
+    qArr.add(args)
+  if qArr.isNil or qArr.kind != JArray:
+    return @[]
+
+  for idx, qnode in qArr.elems.pairs:
+    if qnode.kind != JObject:
+      continue
+    let qText = qnode{"question"}.getStr("").strip()
+    if qText.len == 0:
+      continue
+    var opts: seq[QuestionOption] = @[]
+    if qnode.hasKey("options") and qnode["options"].kind == JArray:
+      for optNode in qnode["options"].items:
+        if optNode.kind == JString:
+          let lbl = optNode.getStr().strip()
+          if lbl.len > 0:
+            opts.add(QuestionOption(label: lbl, description: ""))
+        elif optNode.kind == JObject:
+          let lbl = optNode{"label"}.getStr(optNode{"title"}.getStr("")).strip()
+          let desc = optNode{"description"}.getStr("").strip()
+          if lbl.len > 0:
+            opts.add(QuestionOption(label: lbl, description: desc))
+    result.add(AskQuestionItem(
+      id: qnode{"id"}.getStr("q" & $(idx + 1)),
+      header: qnode{"header"}.getStr(""),
+      question: qText,
+      options: opts,
+      multiSelect: qnode{"multiSelect"}.getBool(qnode{"is_multi_select"}.getBool(false)),
+      allowOther: qnode{"allowOther"}.getBool(true)
+    ))

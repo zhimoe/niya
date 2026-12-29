@@ -1022,6 +1022,9 @@ for raw in sys.stdin:
       writeFile(mockLsp, """
 import json, sys
 
+sys.stderr.write("x" * 262144)
+sys.stderr.flush()
+
 def read_msg():
     headers = {}
     while True:

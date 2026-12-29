@@ -3,7 +3,7 @@
 from ./goal import GoalDefaultMaxCycles
 import std/[atomics, json, locks, options, os, strutils]
 import ./[types, config, trust, provider, session, agent, runtime_factory,
-          rewind, session_ops, browser]
+          rewind, session_ops]
 
 type
   NiyaAgentOptions* = object
@@ -338,7 +338,7 @@ proc securityMode*(a: NiyaAgent): SecurityMode =
 
 proc setSecurityMode*(a: NiyaAgent, mode: SecurityMode) =
   acquireIdleBundle(a, b):
-    let res = opSetSecurityMode(b.rt, $mode)
+    let res = opSetSecurityMode(b.rt, mode)
     if not res.ok:
       raise newException(ValueError, res.error)
 
@@ -449,60 +449,23 @@ proc browserStatusJson*(a: NiyaAgent): JsonNode =
   if a.closed.load(moAcquire) or a.bundle.isNil:
     return newJNull()
   if a.busy: raise newException(IOError, "NiyaAgent already has an active turn.")
-  let cfg = a.bundle.rt.cfg
-  browserStatusToJson(browserStatus(cfg.agentDir, cfg.settings.browser))
+  opBrowser(a.bundle.rt.cfg, baStatus).value
+
+proc browserAction(a: NiyaAgent, action: BrowserAction, payload: JsonNode = nil): JsonNode =
+  acquireIdleBundle(a, b):
+    let res = opBrowser(b.rt.cfg, action, payload)
+    if res.errorKind == soekInvalidArgs: raise newException(ValueError, res.error)
+    if not res.ok: raise newException(IOError, res.error)
+    return res.value
 
 proc setBrowserConfig*(a: NiyaAgent, config: JsonNode): JsonNode =
-  ## Update user-scoped browser settings; raises ValueError on invalid input or IOError on save failure.
-  acquireIdleBundle(a, b):
-    let parsed = applyBrowserConfigJson(b.rt.cfg.settings.browser, config, b.rt.cfg.cwd)
-    if not parsed.ok:
-      raise newException(ValueError, parsed.error)
-    if not saveBrowserSettings(b.rt.cfg.agentDir, parsed.cfg):
-      raise newException(IOError, "Failed to save browser settings.")
-    b.rt.cfg.settings.browser = normalizeBrowserSettings(parsed.cfg)
-    return browserStatusToJson(browserStatus(b.rt.cfg.agentDir, b.rt.cfg.settings.browser))
+  a.browserAction(baConfig, config)
 
-proc connectBrowser*(a: NiyaAgent): JsonNode =
-  ## Authorize auto-connect against the running Chrome instance; returns status plus output.
-  acquireIdleBundle(a, b):
-    let res = connectChrome(b.rt.cfg.agentDir, b.rt.cfg.settings.browser)
-    if not res.ok:
-      raise newException(IOError, res.error)
-    var next = b.rt.cfg.settings.browser
-    next.mode = "auto-connect"
-    let saved = saveBrowserSettings(b.rt.cfg.agentDir, next)
-    b.rt.cfg.settings.browser = normalizeBrowserSettings(next)
-    var data = browserStatusToJson(browserStatus(b.rt.cfg.agentDir, b.rt.cfg.settings.browser))
-    data["output"] = %res.output
-    data["settingsSaved"] = %saved
-    return data
+proc connectBrowser*(a: NiyaAgent): JsonNode = a.browserAction(baConnect)
 
 proc openBrowserLogin*(a: NiyaAgent, url = ""): JsonNode =
-  ## Open the dedicated persistent profile Chrome login window.
-  acquireIdleBundle(a, b):
-    let res = openBrowserForLogin(b.rt.cfg.agentDir, b.rt.cfg.settings.browser, url)
-    if not res.ok:
-      raise newException(IOError, res.error)
-    return browserStatusToJson(browserStatus(b.rt.cfg.agentDir, b.rt.cfg.settings.browser))
+  a.browserAction(baOpenLogin, %*{"url": url})
 
-proc resetBrowserProfile*(a: NiyaAgent): JsonNode =
-  ## Clear the dedicated persistent browser profile directory.
-  acquireIdleBundle(a, b):
-    let res = resetBrowserProfile(b.rt.cfg.agentDir, b.rt.cfg.settings.browser)
-    if not res.ok:
-      raise newException(IOError, res.error)
-    return browserStatusToJson(browserStatus(b.rt.cfg.agentDir, b.rt.cfg.settings.browser))
+proc resetBrowserProfile*(a: NiyaAgent): JsonNode = a.browserAction(baReset)
 
-proc openBrowserDebug*(a: NiyaAgent): JsonNode =
-  ## Copy chrome://inspect/#remote-debugging to the clipboard and foreground Chrome.
-  acquireIdleBundle(a, b):
-    let res = openChromeDebugPage(b.rt.cfg.settings.browser, allowOsc52 = false)
-    if not res.ok:
-      raise newException(IOError, res.error)
-    return %*{
-      "copied": res.copied,
-      "clipboard": res.clipboard,
-      "chrome": res.chrome,
-      "url": ChromeDebugURL
-    }
+proc openBrowserDebug*(a: NiyaAgent): JsonNode = a.browserAction(baDebug)

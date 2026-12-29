@@ -238,7 +238,7 @@ proc formatDoctorReport*(checks: seq[DoctorCheck]): string =
 
 proc generateShellCompletions*(shell: string): string =
   ## Generate shell autocompletion script for bash, zsh, or fish.
-  const subcmds = "serve log rewind checkpoint mcp auth doctor completions"
+  const subcmds = "serve connect acp rpc login log rewind checkpoint mcp auth doctor completions"
   const flags = "-p --print --mode --no-alt-screen --max-turns --max-cost --timeout --output-schema --output-file --goal -m --model --provider --api-key --thinking --list-models -c --continue -r --resume --session --session-id --fork --session-dir --no-session -n --name -t --tools -nt --no-tools --subagents --no-mcp --skill -ns --no-skills --prompt-template -np --no-prompt-templates -nc --no-context-files --system-prompt --append-system-prompt -a --approve -na --no-approve --security --sandbox --add-dir --yolo --agent-dir --acp -v --version -h --help"
 
   case shell.toLowerAscii().strip()
@@ -275,7 +275,7 @@ _niya_completions() {
       COMPREPLY=( $(compgen -W "list add remove login logout enable disable reconnect" -- "$cur") )
       return 0 ;;
     auth)
-      COMPREPLY=( $(compgen -W "login logout check" -- "$cur") )
+      COMPREPLY=( $(compgen -W "login logout check status" -- "$cur") )
       return 0 ;;
     checkpoint)
       COMPREPLY=( $(compgen -W "export import" -- "$cur") )
@@ -300,6 +300,10 @@ complete -F _niya_completions niya
 _niya() {
   local -a subcommands
   subcommands=(
+    'acp:Run editor protocol over stdio'
+    'rpc:Run JSONL RPC over stdio'
+    'connect:Attach to a Niya server'
+    'login:Sign in to a provider'
     'serve:Start local HTTP API + SSE server'
     'log:Show the session tree'
     'rewind:Restore conversation branch and tracked files'
@@ -345,7 +349,7 @@ _niya() {
       case $words[1] in
         completions) _values 'shell' bash zsh fish ;;
         mcp) _values 'action' list add remove login logout enable disable reconnect ;;
-        auth) _values 'action' login logout check ;;
+        auth) _values 'action' login logout check status ;;
         checkpoint) _values 'action' export import ;;
         doctor) _arguments '--json[Emit JSON report]' '--check-mcp[Probe live MCP connections]' '--agent-dir[Override agent dir]:dir:_directories' ;;
       esac
@@ -357,6 +361,10 @@ compdef _niya niya
 """
   of "fish":
     result = """# fish completion for niya
+complete -c niya -n "__fish_use_subcommand" -a "acp" -d "Run editor protocol over stdio"
+complete -c niya -n "__fish_use_subcommand" -a "rpc" -d "Run JSONL RPC over stdio"
+complete -c niya -n "__fish_use_subcommand" -a "connect" -d "Attach to a Niya server"
+complete -c niya -n "__fish_use_subcommand" -a "login" -d "Sign in to a provider"
 complete -c niya -n "__fish_use_subcommand" -a "serve" -d "Start local HTTP API + SSE server"
 complete -c niya -n "__fish_use_subcommand" -a "log" -d "Show the session tree"
 complete -c niya -n "__fish_use_subcommand" -a "rewind" -d "Restore conversation branch and tracked files"
@@ -368,7 +376,7 @@ complete -c niya -n "__fish_use_subcommand" -a "completions" -d "Generate shell 
 
 complete -c niya -n "__fish_seen_subcommand_from completions" -a "bash zsh fish"
 complete -c niya -n "__fish_seen_subcommand_from mcp" -a "list add remove login logout enable disable reconnect"
-complete -c niya -n "__fish_seen_subcommand_from auth" -a "login logout check"
+complete -c niya -n "__fish_seen_subcommand_from auth" -a "login logout check status"
 complete -c niya -n "__fish_seen_subcommand_from checkpoint" -a "export import"
 complete -c niya -n "__fish_seen_subcommand_from doctor" -l json -d "Output JSON"
 complete -c niya -n "__fish_seen_subcommand_from doctor" -l check-mcp -d "Test live MCP connections"

@@ -461,3 +461,28 @@ proc runProcessPtyCapture*(
     let wall = (getMonoTime() - startMono).inMilliseconds.float / 1000.0
     (output, code, timedOut, wasAborted, wall)
 
+proc launchDetached*(exe: string, args: seq[string]): tuple[ok: bool, error: string] =
+  try:
+    when defined(windows):
+      # Pass URLs as individual CreateProcess arguments, without cmd expansion.
+      let p = startProcess(exe, args = args, options = {poUsePath, poDaemon})
+      p.close()
+      (true, "")
+    else:
+      let p = startProcess("/bin/sh",
+        args = @["-c", "nohup \"$@\" </dev/null >/dev/null 2>&1 &", "sh", exe] & args,
+        options = {poUsePath})
+      defer:
+        try: p.close() except CatchableError: discard
+      let code = p.waitForExit(timeout = 3000)
+      if code == -1 and p.peekExitCode() == -1:
+        try: p.terminate() except CatchableError: discard
+        if p.waitForExit(timeout = 500) == -1:
+          p.kill()
+          discard p.waitForExit(timeout = 500)
+        return (false, "Timed out launching process")
+      if code != 0:
+        return (false, "Failed to launch process (exit " & $code & ")")
+      (true, "")
+  except CatchableError as e:
+    (false, e.msg)

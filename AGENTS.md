@@ -7,7 +7,8 @@ Niya 是基于 Nim（`>= 2.4.0`，`--mm:yrc`、`--threads:on`、`-d:ssl`）开�
 以下均在仓库根目录运行，与 [CI 配置](.github/workflows/ci.yml) 一致：
 
 - 静态与命名风格检查（CI 必检）：`nim check --hints:off --styleCheck:error src/niya.nim`
-- 嵌入 SDK 示例检查：`nim check --hints:off examples/embed_niya.nim`
+- 嵌入 SDK 示例检查：`nim check --hints:off --styleCheck:error examples/embed_niya.nim`
+- 快速单测：`nimble unit`。模块依赖、测试注册与资源回收检查：`python3 scripts/check_repo_hygiene.py`。
 - 构建发布二进制：`nim c -d:release -o:niya src/niya.nim`（或 `nimble build`）
 - 完整构建并运行单元测试与集成测试：`nimble test`
 - 发布版本：先同步 `src/niya/release_info.nim`，再推送 `vX.Y.Z` 标签。标签会触发 [Release 工作流](.github/workflows/release.yml)，自动构建 macOS / Linux / Windows x64 包、生成 `SHA256SUMS` 并发布 GitHub Release。已有标签可在 Actions 中手动输入标签补发。安装脚本为 [install.sh](install.sh)。
@@ -27,7 +28,7 @@ Niya 是基于 Nim（`>= 2.4.0`，`--mm:yrc`、`--threads:on`、`-d:ssl`）开�
 修改对应模块前，先阅读相关文档，避免重复踩坑或破坏既有不变量：
 
 - 整体架构、入口与模块职责：[架构文档](docs/architecture/README.md)
-- **修改 TUI 渲染、视口滚动、鼠标/键盘输入、宽字符或 ANSI 处理**（`tui.nim`、`viewport.nim`、`terminal_io.nim`、`editor.nim`、`markdown.nim`）：必读 [TUI 渲染约定](docs/conventions/tui-rendering.md)，并参考 [TUI 渲染踩坑记录](docs/lessons/tui-rendering.md)
+- **修改 TUI 渲染、视口滚动、鼠标/键盘输入、宽字符或 ANSI 处理**（`tui.nim`、`tui_dock.nim`、`viewport.nim`、`terminal_io.nim`、`editor.nim`、`markdown.nim`）：必读 [TUI 渲染约定](docs/conventions/tui-rendering.md)，并参考 [TUI 渲染踩坑记录](docs/lessons/tui-rendering.md)
 - **修改并发、子 Agent、worktree、权限/沙箱、文件写入、上下文压缩、Plan Mode 或 Provider**：必读 [运行时与安全历史缺陷](docs/lessons/runtime-defects.md)
 - **修改 Windows 控制台、IME 或输入降级**：必读 [Windows 控制台兼容性](docs/lessons/windows-console.md)
 - **修改工具脱敏、Hooks、Goal Mode 或 SDK**：查阅 [工具输出与脱敏](docs/architecture/transcript-safety.md)、[Hooks](docs/architecture/hooks.md)、[Goal Mode](docs/architecture/goal-mode.md)、[SDK](docs/architecture/sdk.md)
@@ -36,7 +37,7 @@ Niya 是基于 Nim（`>= 2.4.0`，`--mm:yrc`、`--threads:on`、`-d:ssl`）开�
 ## 全局约定
 
 - **编译与风格门禁**：改动提交前确保 `nim check --hints:off --styleCheck:error src/niya.nim` 与 `nimble test` 通过；涉及 SDK 或运行时公共接口时同步检查 `examples/embed_niya.nim`。
-- **并发与资源回收**：保持单向锁序（如 `SubagentManager` 的 `pollLock -> ioLock | questionLock`，SDK 公开入口统一经 `stateLock`）；强杀子进程后必须有界 `waitForExit`；任何后台线程使用 `asyncdispatch` 前须调用 `markThreadUsedAsyncDispatcher()` 以避免退出时泄漏 FD。
+- **并发与资源回收**：保持单向锁序（如 `SubagentManager` 的 `pollLock -> ioLock | questionLock`，SDK 公开入口统一经 `stateLock`）。异步线程须在使用分派器前标记，并在所有退出路径回收资源。
 - **权限、沙箱与文件写入安全**：保持审批策略、OS 进程沙箱、传输鉴权和输出脱敏职责分离。`yolo` 模式下显式 `deny` 规则、受保护路径和访问凭据文件的 Shell 命令（`paSensitiveFile`）仍须拦截；新建文件不得降级为普通覆盖移动，写入与编辑必须尊重 `expectedContent` 冲突校验。
 - **终端模式与 Windows 兼容**：终端模式变更（全屏、鼠标上报、隐藏回显、Windows 代码页/输出模式）必须成对实现进入与清理，覆盖正常退出、中断与可捕获错误。Windows 下不得假设 `TERM` 已设置，全屏不可用时必须可降级到行内编辑器或原生行提示。
 - **针对性回归验证**：改哪个入口就补跑对应的 Python 端到端脚本；涉及 TUI 视口、输入批处理或帧提交的改动，必须同步验证单元测试（[test_tui_markdown_rpc.nim](tests/test_tui_markdown_rpc.nim)）与 PTY 回归（[check_tui_scroll.py](tests/check_tui_scroll.py)），不能只比对最终一帧。

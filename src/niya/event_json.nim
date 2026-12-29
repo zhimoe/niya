@@ -1,7 +1,7 @@
 # Pi-compatible JSON event encoding shared by JSONL, RPC, TUI, ACP, and HTTP.
 
 import std/[json, tables]
-import ./[types, agent, utf8]
+import ./[types, agent_events, utf8]
 
 proc runStopMessage*(msg: AgentMessage, turnLimit: int): string =
   case msg.stopReason

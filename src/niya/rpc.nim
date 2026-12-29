@@ -2,7 +2,7 @@
 
 import std/[atomics, deques, json, options, os, strutils]
 import ./[types, config, trust, tools, skills, session, agent, event_json, state_json, rewind,
-          utf8, taint, session_ops, turn_runner, shell_tasks, browser]
+          utf8, taint, session_ops, turn_runner, shell_tasks]
 
 type
   RpcInputKind = enum
@@ -616,63 +616,18 @@ proc runRpcMode*(rt: AgentRuntime): int =
       else:
         writeRpcLine(rpcOk(reqId, cmdType, %*{"mode": $res.value}))
 
-    of "get_browser_status":
-      writeRpcLine(rpcOk(reqId, cmdType,
-        browserStatusToJson(browserStatus(rt.cfg.agentDir, rt.cfg.settings.browser))))
-
-    of "set_browser_config":
-      let parsed = applyBrowserConfigJson(rt.cfg.settings.browser, cmdNode, rt.cfg.cwd)
-      if not parsed.ok:
-        writeRpcLine(rpcErr(reqId, cmdType, parsed.error))
-      elif not saveBrowserSettings(rt.cfg.agentDir, parsed.cfg):
-        writeRpcLine(rpcErr(reqId, cmdType, "Failed to save browser settings"))
-      else:
-        rt.cfg.settings.browser = normalizeBrowserSettings(parsed.cfg)
-        writeRpcLine(rpcOk(reqId, cmdType,
-          browserStatusToJson(browserStatus(rt.cfg.agentDir, rt.cfg.settings.browser))))
-
-    of "connect_browser":
-      let res = connectChrome(rt.cfg.agentDir, rt.cfg.settings.browser)
-      if not res.ok:
-        writeRpcLine(rpcErr(reqId, cmdType, res.error))
-      else:
-        var next = rt.cfg.settings.browser
-        next.mode = "auto-connect"
-        let saved = saveBrowserSettings(rt.cfg.agentDir, next)
-        rt.cfg.settings.browser = normalizeBrowserSettings(next)
-        var data = browserStatusToJson(browserStatus(rt.cfg.agentDir, rt.cfg.settings.browser))
-        data["output"] = %res.output
-        data["settingsSaved"] = %saved
-        writeRpcLine(rpcOk(reqId, cmdType, data))
-
-    of "open_browser_login":
-      let url = cmdNode{"url"}.getStr(cmdNode{"startUrl"}.getStr(""))
-      let res = openBrowserForLogin(rt.cfg.agentDir, rt.cfg.settings.browser, url)
-      if not res.ok:
-        writeRpcLine(rpcErr(reqId, cmdType, res.error))
-      else:
-        writeRpcLine(rpcOk(reqId, cmdType,
-          browserStatusToJson(browserStatus(rt.cfg.agentDir, rt.cfg.settings.browser))))
-
-    of "reset_browser_profile":
-      let res = resetBrowserProfile(rt.cfg.agentDir, rt.cfg.settings.browser)
-      if not res.ok:
-        writeRpcLine(rpcErr(reqId, cmdType, res.error))
-      else:
-        writeRpcLine(rpcOk(reqId, cmdType,
-          browserStatusToJson(browserStatus(rt.cfg.agentDir, rt.cfg.settings.browser))))
-
-    of "open_browser_debug":
-      let res = openChromeDebugPage(rt.cfg.settings.browser, allowOsc52 = false)
-      if not res.ok:
-        writeRpcLine(rpcErr(reqId, cmdType, res.error))
-      else:
-        writeRpcLine(rpcOk(reqId, cmdType, %*{
-          "copied": res.copied,
-          "clipboard": res.clipboard,
-          "chrome": res.chrome,
-          "url": ChromeDebugURL
-        }))
+    of "get_browser_status", "set_browser_config", "connect_browser", "open_browser_login",
+       "reset_browser_profile", "open_browser_debug":
+      let action = case cmdType
+        of "get_browser_status": baStatus
+        of "set_browser_config": baConfig
+        of "connect_browser": baConnect
+        of "open_browser_login": baOpenLogin
+        of "reset_browser_profile": baReset
+        else: baDebug
+      let res = opBrowser(rt.cfg, action, cmdNode)
+      if res.ok: writeRpcLine(rpcOk(reqId, cmdType, res.value))
+      else: writeRpcLine(rpcErr(reqId, cmdType, res.error))
 
     of "get_plan":
       writeRpcLine(rpcOk(reqId, cmdType, opGetPlan(rt)))

@@ -1,11 +1,12 @@
 # Model Context Protocol (MCP) client: stdio & streamable HTTP transports, mcp.json config, tools, and resources.
 
+from std/rlocks import RLock, initRLock, deinitRLock
 import std/[algorithm, asyncdispatch, asyncstreams, atomics, base64, hashes, httpclient, json, locks, monotimes, options, os, osproc, sets, streams, strtabs, strutils, tables, tempfiles, times, uri]
 when defined(windows):
   import std/winlean
 else:
   import std/posix
-import ./[redaction, types, config, provider, tools, trust, taint, utf8, mcp_oauth, release_info]
+import ./[redaction, types, config, http_runtime, tools, trust, taint, utf8, mcp_oauth, release_info]
 
 const
   McpProtocolVersion* = "2025-06-18"
@@ -82,6 +83,7 @@ type
     remoteTools*: seq[McpRemoteTool]
     nextReqId*: int
     rpcLock*: Lock
+    connectionLock: RLock
     lockInit*: bool
     # Stdio state
     process*: Process
@@ -135,12 +137,14 @@ when defined(windows):
 proc `=destroy`(x: McpServerSessionObj) =
   if x.lockInit:
     deinitLock(x.rpcLock)
+    deinitRLock(x.connectionLock)
 
 proc `=copy`(dest: var McpServerSessionObj, src: McpServerSessionObj) {.error.}
 
 proc newMcpServerSession*(config: McpServerConfig, state = mcsIdle): McpServerSession =
   result = McpServerSession(config: config, state: state)
   initLock(result.rpcLock)
+  initRLock(result.connectionLock)
   result.lockInit = true
 
 proc sanitizeMcpIdent*(raw: string): string =
@@ -312,9 +316,9 @@ proc signInMcp*(cfg: ConfigBundle, server: McpServerConfig, openBrowser = true,
       raise newException(ValueError, "Remove the configured Authorization header before OAuth sign-in")
   var options = server.oauth
   if options.clientSecret.len > 0:
-    if server.source == "project" and (options.clientSecret.strip() & " ")[0] in {'!', '$'}:
-      raise newException(ValueError, "Project OAuth secrets cannot reference host settings")
-    let resolved = resolveConfigValue(options.clientSecret, cfg.commandCache, cacheCommands = true)
+    let userScope = server.source != "project"
+    let resolved = resolveConfigValue(options.clientSecret, cfg.commandCache, cacheCommands = true,
+      allowCommands = userScope, allowHostEnv = userScope)
     if resolved.isNone:
       raise newException(ValueError, "The configured OAuth client secret could not be resolved")
     options.clientSecret = resolved.get
@@ -932,6 +936,10 @@ proc connectServer*(sess: McpServerSession, cfgBundle: ConfigBundle, security: S
                     abort: AbortFlag = nil)
 
 proc rpcRequest(sess: McpServerSession, meth: string, params: JsonNode, workspaceRoot: string, abort: AbortFlag = nil): JsonNode =
+  # Reconnection runs initialize RPCs on the same thread.
+  if sess.lockInit: rlocks.acquire(sess.connectionLock)
+  defer:
+    if sess.lockInit: rlocks.release(sess.connectionLock)
   case sess.config.transportKind
   of mtkStdio:
     rpcRequestStdio(sess, meth, params, workspaceRoot, abort)
@@ -1053,6 +1061,10 @@ proc fetchServerTools(sess: McpServerSession, workspaceRoot: string,
 
 proc connectServer*(sess: McpServerSession, cfgBundle: ConfigBundle, security: SecurityPolicy = nil,
                     abort: AbortFlag = nil) =
+  # Reconnection runs initialize RPCs on the same thread.
+  if sess.lockInit: rlocks.acquire(sess.connectionLock)
+  defer:
+    if sess.lockInit: rlocks.release(sess.connectionLock)
   ## Start transport, run MCP initialize handshake, and fetch paginated tools/list.
   if not sess.config.enabled:
     sess.state = mcsDisabled
@@ -1165,9 +1177,12 @@ proc connectServer*(sess: McpServerSession, cfgBundle: ConfigBundle, security: S
       sess.process = nil
 
 proc closeServer*(sess: McpServerSession) =
+  if sess.isNil: return
+  # Reconnection runs initialize RPCs on the same thread.
+  if sess.lockInit: rlocks.acquire(sess.connectionLock)
+  defer:
+    if sess.lockInit: rlocks.release(sess.connectionLock)
   ## Gracefully close an MCP server connection (stdin close -> SIGTERM/taskkill or HTTP DELETE).
-  if sess.isNil:
-    return
   case sess.config.transportKind
   of mtkStdio:
     if not sess.process.isNil:
@@ -1803,10 +1818,6 @@ proc runMcpBgConnect(job: McpBgConnectJob) {.thread, gcsafe.} =
       cleanupThreadAsyncDispatcher()
       if not job.pendingCounter.isNil:
         discard job.pendingCounter[].fetchSub(1, moRelease)
-
-proc isReady*(mgr: McpManager): bool =
-  if mgr.isNil: return true
-  mgr.bgPending.load(moAcquire) <= 0
 
 proc finalizeBackgroundConnect*(mgr: McpManager) =
   if mgr.isNil or not mgr.bgStarted:

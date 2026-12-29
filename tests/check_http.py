@@ -349,7 +349,14 @@ def main():
                 assert ("read" in resources["activeTools"]) == enabled, resources
             assert api(other + "agents")["agents"] == []
             assert api(other + "diff", expected=422)["code"] == "not_a_git_worktree"
+            stored = created_two["sessionPath"]
+            for suffix in [".goal", ".plan"]:
+                with open(stored + suffix, "w") as f:
+                    f.write("{}")
+            os.makedirs(stored + ".files", exist_ok=True)
             api(other + "delete", {"deleteFile": True}, 202)
+            for suffix in [".goal", ".plan", ".files", ".leaf", ".lock"]:
+                assert not os.path.exists(stored + suffix), suffix
             assert not os.path.exists(created_two["sessionPath"])
             base = "sessions/" + session_id + "/"
             assert api(base + "steer", {"text": "idle"}, 409)["code"] == "not_running"

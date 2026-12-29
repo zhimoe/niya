@@ -14,7 +14,7 @@ proc isPrivateHost*(host: string): bool =
     if ip.family == IpAddressFamily.IPv4:
       return $ip != h or privateV4(ip.address_v4[0], ip.address_v4[1])
     let v = ip.address_v6
-    if v[0..9] == newSeq[byte](10) and v[10] == 255 and v[11] == 255:
+    if v[0..9] == default(array[10, byte]) and v[10] == 255 and v[11] == 255:
       return privateV4(v[12], v[13])
     return (v[0] and 0xe0) != 0x20
   except ValueError:

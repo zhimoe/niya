@@ -284,3 +284,9 @@ suite "Browser control configuration and environment":
     check lines.len >= 5
     check lines.join("\n").contains("remote") or lines.join("\n").contains("Remote Debug")
     check lines.join("\n").contains("Google Chrome")
+
+  test "Login preserves query delimiters and rejects terminal controls and quotes":
+    let url = "https://example.org/login?a=1&b=2"
+    check validateBrowserStartURL(url).url == url
+    for invalid in [url & "\n", url & "\""]:
+      check not validateBrowserStartURL(invalid).ok

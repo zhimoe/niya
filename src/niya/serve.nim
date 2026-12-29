@@ -7,7 +7,7 @@ when defined(windows):
 else:
   from std/posix import kill, Pid, SIGTERM, signal, ESRCH
 import ./[question_json, file_snapshots, skills, process_io, types, config, trust, provider, session, agent, runtime_factory, event_json,
-          state_json, release_info, rewind, utf8, cli_options, session_ops, workspace_diff, subagents, mcp, browser, shell_tasks]
+          state_json, release_info, rewind, utf8, cli_options, session_ops, workspace_diff, subagents, mcp, shell_tasks]
 
 const
   SseHistoryLimit* = 512
@@ -32,7 +32,7 @@ type
 
   DialogInfo = ref object
     resolved: Atomic[bool]
-    decision: string
+    decision: PermissionDecision
     payload, answers: string
 
   SseSubscriber = object
@@ -49,8 +49,41 @@ type
     ready: Atomic[bool]
     reply: WorkerReply
 
+  WorkerOp = enum
+    woClose = "close"
+    woPrompt = "prompt"
+    woCompact = "compact"
+    woRename = "rename"
+    woEntries = "entries"
+    woExport = "export"
+    woDiff = "diff"
+    woResources = "resources"
+    woMessages = "messages"
+    woTree = "tree"
+    woStats = "stats"
+    woSetModel = "set_model"
+    woSetThinking = "set_thinking"
+    woSetMode = "set_mode"
+    woPlanGet = "plan_get"
+    woPlanAction = "plan_action"
+    woTasksList = "tasks_list"
+    woTasksRun = "tasks_run"
+    woTasksLog = "tasks_log"
+    woTasksStop = "tasks_stop"
+    woAgentsWorktree = "agents_worktree"
+    woBtw = "btw"
+    woGoalGet = "goal_get"
+    woGoalSet = "goal_set"
+    woGoalAction = "goal_action"
+    woRewind = "rewind"
+    woRewindPlan = "rewind_plan"
+    woRewindJournalGet = "rewind_journal_get"
+    woRewindJournalClear = "rewind_journal_clear"
+    woRewindJournalRecover = "rewind_journal_recover"
+    woForkFile = "fork_file"
+
   WorkerRequest = object
-    op: string
+    op: WorkerOp
     payload: string
     replyBox: WorkerReplyBox
 
@@ -320,7 +353,10 @@ proc resolveDialog(session: HttpSession, id, decision: string, answers: JsonNode
       elif decision notin ["allow", "allow_session", "deny"] or
           (decision == "allow_session" and payload["sessionPermissionLabel"].getStr.len == 0):
         raise newException(ValueError, "Invalid permission decision")
-    dialog.decision = decision
+    dialog.decision = case decision
+      of "allow": pdAllow
+      of "allow_session": pdAllowSession
+      else: pdDeny
     session.dialogs.del(id)
     session.publishLocked(encodeJsonUtf8(%*{"type":"dialog_resolved", "dialogId":id,
       "decision":decision, "reason":decision}))
@@ -335,7 +371,7 @@ proc listDialogs(session: HttpSession): JsonNode =
   withLock session.subscribersLock: result = session.dialogsLocked()
 
 proc waitDialog(session: HttpSession, payload: JsonNode): DialogInfo =
-  result = DialogInfo()
+  result = DialogInfo(decision: pdDeny)
   var id: string
   withLock session.subscribersLock:
     inc session.nextDialogId
@@ -357,10 +393,7 @@ proc httpPermission(session: HttpSession, action: PermissionAction,
                     target, reason: string): PermissionDecision =
   let dialog = session.waitDialog(%*{"kind":"permission", "action": $action,
     "target":target, "reason":reason, "sessionPermissionLabel":action.sessionPermissionLabel()})
-  case dialog.decision
-  of "allow": pdAllow
-  of "allow_session": pdAllowSession
-  else: pdDeny
+  dialog.decision
 
 proc httpQuestions(session: HttpSession, questions: seq[AskQuestionItem]): seq[AskQuestionAnswer] =
   let payload = %*{"kind":"question", "questions":questions}
@@ -377,11 +410,11 @@ proc publishRecord(session: HttpSession, record: JsonNode) =
     of "compaction_start": session.compacting.store(true)
     of "compaction_end":
       session.compacting.store(false)
-      {.cast(gcsafe).}: refreshSessionMeta(session)
+      refreshSessionMeta(session)
     of "message_end", "turn_end", "agent_end":
       session.draft = ""
       session.thinking = ""
-      {.cast(gcsafe).}: refreshSessionMeta(session)
+      refreshSessionMeta(session)
     else: discard
     if record["type"].getStr == "agent_end":
       session.lastRun = encodeJsonUtf8(%*{"type":"agent_end", "turnId":session.activeTurnId,
@@ -442,7 +475,7 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
   try:
     while not session.closing.load(moAcquire):
       let req = session.commands.recv()
-      if req.op.len == 0 or req.op == "close":
+      if req.op == woClose:
         sendWorkerReply(req, replyOk(%*{"closed": true}, 202))
         break
       if session.closing.load(moAcquire):
@@ -456,7 +489,7 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
           newJObject()
 
       case req.op
-      of "prompt":
+      of woPrompt:
         session.busy.store(true, moRelease)
         let emit = proc(record: JsonNode) =
           session.publishRecord(record)
@@ -481,7 +514,7 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
           session.compacting.store(false)
           session.busy.store(false, moRelease)
 
-      of "compact":
+      of woCompact:
         session.abort.aborted = false
         let emit = proc(record: JsonNode) =
           session.publishRecord(record)
@@ -500,24 +533,24 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
           publish(session, encodeJsonUtf8(%*{"type": "error", "message": e.msg}))
           sendWorkerReply(req, replyErr(500, e.msg))
 
-      of "rename", "entries", "export", "diff", "resources":
+      of woRename, woEntries, woExport, woDiff, woResources:
         {.cast(gcsafe).}:
           let rt = session.bundle.rt
           try:
             case req.op
-            of "rename":
+            of woRename:
               let res = opSetSessionName(rt, payload["name"].getStr)
               if res.ok:
                 refreshSessionMeta(session)
                 sendWorkerReply(req, replyOk(newJObject()))
               else: sendWorkerReply(req, replyErr(500, "Rename failed"))
-            of "entries":
+            of woEntries:
               let since = payload{"sinceEntryId"}.getStr
               let res = opGetEntries(rt, if since.len > 0: some(since) else: none(string))
               sendWorkerReply(req, if res.ok: replyOk(res.value) else: replyErr(404, "Unknown entry"))
-            of "export":
+            of woExport:
               sendWorkerReply(req, replyOk(%*{"markdown":rt.session.exportSessionMarkdown()}))
-            of "diff":
+            of woDiff:
               let sections = readWorkspaceDiff(session.cwd, rt.security)
               let reply = replyOk(%*{"scope":"workspace","sections":sections,"partial":false})
               withLock session.metaLock: session.workspaceDiff = reply.body
@@ -525,23 +558,22 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
             else:
               sendWorkerReply(req, resources(rt, settings, payload))
           except CatchableError:
-            sendWorkerReply(req, if req.op == "diff": replyErr(422, "Cannot read Git worktree")
+            sendWorkerReply(req, if req.op == woDiff: replyErr(422, "Cannot read Git worktree")
               else: replyErr(500, "Session operation failed"))
 
-      of "messages":
+      of woMessages:
         {.cast(gcsafe).}:
           let arr = opGetMessages(session.bundle.rt, includeSystem = false)
           sendWorkerReply(req, replyOk(%*{"messages": arr}))
 
-      of "tree":
-        {.cast(gcsafe).}:
-          sendWorkerReply(req, replyOk(opGetTree(session.bundle.rt)))
+      of woTree:
+        sendWorkerReply(req, replyOk(opGetTree(session.bundle.rt)))
 
-      of "stats":
+      of woStats:
         {.cast(gcsafe).}:
           sendWorkerReply(req, replyOk(opGetSessionStats(session.bundle.rt)))
 
-      of "set_model":
+      of woSetModel:
         {.cast(gcsafe).}:
           let res = opSetModel(session.bundle.rt, payload{"provider"}.getStr(""),
             payload{"modelId"}.getStr(payload{"model"}.getStr("")), allowPatternFallback = true)
@@ -551,7 +583,7 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
           else:
             sendWorkerReply(req, replyErr(statusForOpError(res.errorKind), res.error))
 
-      of "set_thinking":
+      of woSetThinking:
         {.cast(gcsafe).}:
           let res = opSetThinkingLevel(session.bundle.rt, payload{"level"}.getStr(""), strict = true)
           if res.ok:
@@ -560,7 +592,7 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
           else:
             sendWorkerReply(req, replyErr(statusForOpError(res.errorKind), res.error))
 
-      of "set_mode":
+      of woSetMode:
         {.cast(gcsafe).}:
           let res = opSetSecurityMode(session.bundle.rt, payload{"mode"}.getStr(""))
           if res.ok:
@@ -569,11 +601,10 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
           else:
             sendWorkerReply(req, replyErr(statusForOpError(res.errorKind), res.error))
 
-      of "plan_get":
-        {.cast(gcsafe).}:
-          sendWorkerReply(req, replyOk(%*{"plan": opGetPlan(session.bundle.rt)}))
+      of woPlanGet:
+        sendWorkerReply(req, replyOk(%*{"plan": opGetPlan(session.bundle.rt)}))
 
-      of "plan_action":
+      of woPlanAction:
         {.cast(gcsafe).}:
           let action = payload{"action"}.getStr("").toLowerAscii()
           case action
@@ -604,49 +635,46 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
           else:
             sendWorkerReply(req, replyErr(400, "Unknown plan action: " & action))
 
-      of "tasks_list":
-        {.cast(gcsafe).}:
-          sendWorkerReply(req, replyOk(%*{"tasks": opListShellTasks(session.bundle.rt)}))
+      of woTasksList:
+        sendWorkerReply(req, replyOk(%*{"tasks": opListShellTasks(session.bundle.rt)}))
 
-      of "tasks_run":
+      of woTasksRun:
         {.cast(gcsafe).}:
           let res = opStartShellTask(session.bundle.rt, payload{"command"}.getStr(""))
           sendWorkerReply(req, if res.ok: replyOk(res.value, status = 201)
                                else: replyErr(statusForOpError(res.errorKind), res.error))
 
-      of "tasks_log":
+      of woTasksLog:
         {.cast(gcsafe).}:
           let res = opReadShellTaskLog(session.bundle.rt, payload{"id"}.getInt(0))
           sendWorkerReply(req, if res.ok: replyOk(res.value)
                                else: replyErr(statusForOpError(res.errorKind), res.error))
 
-      of "tasks_stop":
-        {.cast(gcsafe).}:
-          let res = opStopShellTask(session.bundle.rt, payload{"id"}.getInt(0))
-          sendWorkerReply(req, if res.ok: replyOk(res.value)
-                               else: replyErr(statusForOpError(res.errorKind), res.error))
+      of woTasksStop:
+        let res = opStopShellTask(session.bundle.rt, payload{"id"}.getInt(0))
+        sendWorkerReply(req, if res.ok: replyOk(res.value)
+                             else: replyErr(statusForOpError(res.errorKind), res.error))
 
-      of "agents_worktree":
+      of woAgentsWorktree:
         {.cast(gcsafe).}:
           let res = opManageAgentWorktree(session.bundle.rt, payload{"id"}.getStr(""),
             payload{"action"}.getStr(""))
           sendWorkerReply(req, if res.ok: replyOk(res.value)
                                else: replyErr(statusForOpError(res.errorKind), res.error))
 
-      of "btw":
+      of woBtw:
         {.cast(gcsafe).}:
           let res = opSideQuestion(session.bundle.rt,
             payload{"question"}.getStr(payload{"text"}.getStr("")), abort = session.abort)
           sendWorkerReply(req, if res.ok: replyOk(res.value)
                                else: replyErr(statusForOpError(res.errorKind), res.error))
 
-      of "goal_get":
-        {.cast(gcsafe).}:
-          sendWorkerReply(req, replyOk(%*{"goal": opGetGoal(session.bundle.rt)}))
+      of woGoalGet:
+        sendWorkerReply(req, replyOk(%*{"goal": opGetGoal(session.bundle.rt)}))
 
-      of "goal_set", "goal_action":
+      of woGoalSet, woGoalAction:
         {.cast(gcsafe).}:
-          let res = if req.op == "goal_set":
+          let res = if req.op == woGoalSet:
             opSetGoalJson(session.bundle.rt, payload)
           else:
             opUpdateGoal(session.bundle.rt, payload{"action"}.getStr(""))
@@ -654,7 +682,7 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
           sendWorkerReply(req, if res.ok: replyOk(%*{"goal": res.value})
                                else: replyErr(statusForOpError(res.errorKind), res.error))
 
-      of "rewind":
+      of woRewind:
         {.cast(gcsafe).}:
           let res = opRewindSession(session.bundle.rt, payload{"entryId"}.getStr(""),
             moveFiles = payload{"files"}.getBool(true), force = payload{"force"}.getBool(false),
@@ -663,21 +691,18 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
           sendWorkerReply(req, if res.ok: replyOk(resultToJson(res.value))
                                else: replyErr(statusForOpError(res.errorKind), res.error))
 
-      of "rewind_plan":
-        {.cast(gcsafe).}:
-          let res = opGetRewindPlan(session.bundle.rt, payload{"entryId"}.getStr(""))
-          sendWorkerReply(req, if res.ok: replyOk(planToJson(res.value))
-                               else: replyErr(statusForOpError(res.errorKind), res.error))
+      of woRewindPlan:
+        let res = opGetRewindPlan(session.bundle.rt, payload{"entryId"}.getStr(""))
+        sendWorkerReply(req, if res.ok: replyOk(planToJson(res.value))
+                             else: replyErr(statusForOpError(res.errorKind), res.error))
 
-      of "rewind_journal_get":
-        {.cast(gcsafe).}:
-          sendWorkerReply(req, replyOk(journalInfoToJson(opGetRewindJournal(session.bundle.rt))))
+      of woRewindJournalGet:
+        sendWorkerReply(req, replyOk(journalInfoToJson(opGetRewindJournal(session.bundle.rt))))
 
-      of "rewind_journal_clear":
-        {.cast(gcsafe).}:
-          sendWorkerReply(req, replyOk(%*{"cleared": opClearRewindJournal(session.bundle.rt)}))
+      of woRewindJournalClear:
+        sendWorkerReply(req, replyOk(%*{"cleared": opClearRewindJournal(session.bundle.rt)}))
 
-      of "rewind_journal_recover":
+      of woRewindJournalRecover:
         {.cast(gcsafe).}:
           let rawMode = payload{"mode"}.getStr("resume").toLowerAscii()
           if rawMode notin ["resume", "retry", "rollback", "abort"]:
@@ -689,25 +714,26 @@ proc httpSessionWorker(session: HttpSession) {.thread, gcsafe.} =
             sendWorkerReply(req, if res.ok: replyOk(resultToJson(res.value))
                                  else: replyErr(statusForOpError(res.errorKind), res.error))
 
-      of "fork_file":
-        {.cast(gcsafe).}:
-          let entryId = payload{"entryId"}.getStr("")
-          let before = payload{"before"}.getBool(false)
-          if entryId.len > 0 and not session.bundle.rt.session.indexById.hasKey(entryId):
-            sendWorkerReply(req, replyErr(404, "Unknown session entry: " & entryId))
-          else:
-            try:
-              let forked = session.bundle.rt.session.forkSessionAtEntry(
+      of woForkFile:
+        let entryId = payload{"entryId"}.getStr("")
+        let before = payload{"before"}.getBool(false)
+        if entryId.len > 0 and not session.bundle.rt.session.indexById.hasKey(entryId):
+          sendWorkerReply(req, replyErr(404, "Unknown session entry: " & entryId))
+        else:
+          try:
+            var forked: SessionManager
+            {.cast(gcsafe).}:
+              forked = session.bundle.rt.session.forkSessionAtEntry(
                 entryId, session.bundle.rt.sessionsRoot, before = before)
-              let forkedPath = forked.filePath
-              let forkedId = forked.id
-              forked.close()
-              sendWorkerReply(req, replyOk(%*{"sessionId": forkedId, "sessionPath": forkedPath}))
-            except CatchableError as e:
-              sendWorkerReply(req, replyErr(500, e.msg))
+            let forkedPath = forked.filePath
+            let forkedId = forked.id
+            forked.close()
+            sendWorkerReply(req, replyOk(%*{"sessionId": forkedId, "sessionPath": forkedPath}))
+          except CatchableError as e:
+            sendWorkerReply(req, replyErr(500, e.msg))
 
       else:
-        sendWorkerReply(req, replyErr(400, "Unknown worker operation: " & req.op))
+        sendWorkerReply(req, replyErr(400, "Unknown worker operation: " & $req.op))
   finally:
     # Drain any queued requests that were still waiting on replies before marking closed.
     while true:
@@ -740,7 +766,7 @@ proc tryReleaseSessionResources(session: HttpSession) =
     deinitLock(session.subscribersLock)
     session.bundle = nil
 
-proc callWorker(session: HttpSession, op: string, payload: JsonNode = newJObject(),
+proc callWorker(session: HttpSession, op: WorkerOp, payload: JsonNode = newJObject(),
                 requireIdle = false): Future[WorkerReply] {.async.} =
   if session.closing.load(moAcquire) or session.closed.load(moAcquire):
     return replyErr(410, "Session is closed")
@@ -755,7 +781,7 @@ proc callWorker(session: HttpSession, op: string, payload: JsonNode = newJObject
       if session.busy.exchange(true, moAcquireRelease):
         return replyErr(409, "Session is busy")
       acquiredBusy = true
-      if op == "compact": session.compacting.store(true)
+      if op == woCompact: session.compacting.store(true)
     let req = WorkerRequest(op: op, payload: encodeJsonUtf8(payload), replyBox: replyBox)
     if not session.commands.trySend(req):
       return replyErr(503, "Session queue is full")
@@ -769,7 +795,7 @@ proc callWorker(session: HttpSession, op: string, payload: JsonNode = newJObject
       await sleepAsync(5)
   finally:
     if acquiredBusy:
-      if op == "compact": session.compacting.store(false)
+      if op == woCompact: session.compacting.store(false)
       session.busy.store(false, moRelease)
     discard session.activeWorkerCalls.fetchSub(1, moRelease)
     tryReleaseSessionResources(session)
@@ -894,7 +920,7 @@ proc buildSessionWorker(job: SessionBuildJob) {.thread, gcsafe.} =
   except CatchableError as e:
     job.errorMsg = e.msg
   finally:
-    {.cast(gcsafe).}: cleanupThreadAsyncDispatcher()
+    cleanupThreadAsyncDispatcher()
     job.done.store(true, moRelease)
 
 proc buildHttpSessionAsync(state: ServeState, cwd: string, existingSessionPath = "", name = ""): Future[HttpSession] {.async.} =
@@ -925,10 +951,10 @@ proc closeHttpSession(state: ServeState, session: HttpSession) {.async.} =
   if not session.workerDone.load(moAcquire):
     session.abort.aborted = true
     while session.activeAgentCalls.load(moAcquire) > 0: await sleepAsync(10)
-    var closeSent = session.commands.trySend(WorkerRequest(op: "close"))
+    var closeSent = session.commands.trySend(WorkerRequest(op: woClose))
     while not session.workerDone.load(moAcquire):
       if not closeSent:
-        closeSent = session.commands.trySend(WorkerRequest(op: "close"))
+        closeSent = session.commands.trySend(WorkerRequest(op: woClose))
       await sleepAsync(10)
   joinThread(session.thread)
   reset(session.thread)
@@ -1101,69 +1127,24 @@ proc runAgentJob(session: HttpSession, job: AgentHttpJob) {.async.} =
 
 type
   BrowserHttpJob = ref object
-    agentDir, workspace, action: string
+    agentDir, workspace: string
+    action: BrowserAction
     payload: JsonNode
     done: Atomic[bool]
     status: int
     body: string
     errorMsg: string
 
-proc runBrowserHttpAction(agentDir, workspace, action: string, payload: JsonNode):
+proc runBrowserHttpAction(agentDir, workspace: string, action: BrowserAction, payload: JsonNode):
     tuple[status: int, body: string] =
   let cfg = loadConfigBundle(workspace, agentDir, projectTrusted = false, loadContext = false)
-  case action
-  of "status":
-    let st = browserStatus(cfg.agentDir, cfg.settings.browser)
-    (200, encodeJsonUtf8(browserStatusToJson(st)))
-  of "config":
-    let parsed = applyBrowserConfigJson(cfg.settings.browser, payload, workspace)
-    if not parsed.ok:
-      (400, encodeJsonUtf8(%*{"error": parsed.error, "code": "invalid_request"}))
-    elif not saveBrowserSettings(cfg.agentDir, parsed.cfg):
-      (500, encodeJsonUtf8(%*{"error": "Failed to save browser settings", "code": "internal"}))
-    else:
-      let st = browserStatus(cfg.agentDir, parsed.cfg)
-      (200, encodeJsonUtf8(browserStatusToJson(st)))
-  of "connect":
-    let res = connectChrome(cfg.agentDir, cfg.settings.browser)
-    if not res.ok:
-      (409, encodeJsonUtf8(%*{"error": res.error, "code": "conflict"}))
-    else:
-      var next = cfg.settings.browser
-      next.mode = "auto-connect"
-      let saved = saveBrowserSettings(cfg.agentDir, next)
-      var data = browserStatusToJson(browserStatus(cfg.agentDir, next))
-      data["output"] = %res.output
-      data["settingsSaved"] = %saved
-      (200, encodeJsonUtf8(data))
-  of "open-login":
-    let url = payload{"url"}.getStr(payload{"startUrl"}.getStr(""))
-    let res = openBrowserForLogin(cfg.agentDir, cfg.settings.browser, url)
-    if not res.ok:
-      (409, encodeJsonUtf8(%*{"error": res.error, "code": "conflict"}))
-    else:
-      (200, encodeJsonUtf8(browserStatusToJson(
-        browserStatus(cfg.agentDir, cfg.settings.browser))))
-  of "reset":
-    let res = resetBrowserProfile(cfg.agentDir, cfg.settings.browser)
-    if not res.ok:
-      (409, encodeJsonUtf8(%*{"error": res.error, "code": "conflict"}))
-    else:
-      (200, encodeJsonUtf8(browserStatusToJson(
-        browserStatus(cfg.agentDir, cfg.settings.browser))))
-  of "debug":
-    let res = openChromeDebugPage(cfg.settings.browser, allowOsc52 = false)
-    if not res.ok:
-      (409, encodeJsonUtf8(%*{"error": res.error, "code": "conflict"}))
-    else:
-      (200, encodeJsonUtf8(%*{
-        "copied": res.copied,
-        "clipboard": res.clipboard,
-        "chrome": res.chrome,
-        "url": ChromeDebugURL
-      }))
-  else:
-    (404, encodeJsonUtf8(%*{"error": "Not found", "code": "not_found"}))
+  let reply = opBrowser(cfg, action, payload)
+  if reply.ok: return (200, encodeJsonUtf8(reply.value))
+  let code = case reply.errorKind
+    of soekInvalidArgs: "invalid_request"
+    of soekConflict: "conflict"
+    else: "internal"
+  (statusForOpError(reply.errorKind), encodeJsonUtf8(%*{"error": reply.error, "code": code}))
 
 proc browserHttpWorker(job: BrowserHttpJob) {.thread, gcsafe.} =
   try:
@@ -1176,7 +1157,7 @@ proc browserHttpWorker(job: BrowserHttpJob) {.thread, gcsafe.} =
   finally:
     job.done.store(true, moRelease)
 
-proc runBrowserJob(state: ServeState, action: string, payload: JsonNode):
+proc runBrowserJob(state: ServeState, action: BrowserAction, payload: JsonNode):
     Future[tuple[status: int, body: string]] {.async.} =
   ## Run potentially blocking browser discovery/launch work off the HTTP event loop.
   let job = BrowserHttpJob(agentDir: state.opts.agentDir, workspace: state.opts.workspace,
@@ -1199,7 +1180,7 @@ proc handleBrowserRequest(state: ServeState, req: Request, path: string) {.async
     if req.reqMethod != HttpGet:
       await respondError(req, Http405, "Method not allowed")
       return
-    let res = await runBrowserJob(state, "status", newJObject())
+    let res = await runBrowserJob(state, baStatus, newJObject())
     await respondRawJson(req, HttpCode(res.status), res.body)
     return
   if action notin ["config", "connect", "open-login", "reset", "debug"]:
@@ -1218,7 +1199,7 @@ proc handleBrowserRequest(state: ServeState, req: Request, path: string) {.async
     if payload.kind != JObject:
       await respondError(req, Http400, "Expected an object")
       return
-  let res = await runBrowserJob(state, action, payload)
+  let res = await runBrowserJob(state, parseEnum[BrowserAction](action), payload)
   await respondRawJson(req, HttpCode(res.status), res.body)
 
 proc handleRequest(state: ServeState, req: Request) {.async.} =
@@ -1457,7 +1438,7 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
         else:
           await respondError(req, Http400, "Invalid scope")
           return
-      let reply = await callWorker(session, action, args, requireIdle = true)
+      let reply = await callWorker(session, parseEnum[WorkerOp](action), args, requireIdle = true)
       if action == "rename" and reply.status == 200:
         # The worker can have exited while this coroutine awaited its reply.
         if session.closing.load(moAcquire) or session.closed.load(moAcquire):
@@ -1522,7 +1503,7 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
         session.activeTurnId = turnId
         session.lastRun = ""
       let command = %*{"text": text, "images": images}
-      if not session.commands.trySend(WorkerRequest(op: "prompt", payload: encodeJsonUtf8(command))):
+      if not session.commands.trySend(WorkerRequest(op: woPrompt, payload: encodeJsonUtf8(command))):
         session.streaming.store(false)
         session.busy.store(false, moRelease)
         await respondError(req, Http503, "Session queue is full")
@@ -1617,19 +1598,19 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
             release(session.metaLock)
             await respondRawJson(req, Http200, goalBody)
           else:
-            let reply = await callWorker(session, "goal_get")
+            let reply = await callWorker(session, woGoalGet)
             await respondRawJson(req, HttpCode(reply.status), reply.body)
         elif req.reqMethod == HttpPost:
           let body = try: parseJson(req.body)
             except CatchableError:
               await respondError(req, Http400, "Invalid JSON body")
               return
-          let reply = await callWorker(session, "goal_set", body, requireIdle = true)
+          let reply = await callWorker(session, woGoalSet, body, requireIdle = true)
           await respondRawJson(req, HttpCode(reply.status), reply.body)
         else:
           await respondError(req, Http405, "Method not allowed")
       elif parts.len == 6 and req.reqMethod == HttpPost:
-        let reply = await callWorker(session, "goal_action", %*{"action": parts[5]}, requireIdle = true)
+        let reply = await callWorker(session, woGoalAction, %*{"action": parts[5]}, requireIdle = true)
         await respondRawJson(req, HttpCode(reply.status), reply.body)
       else:
         await respondError(req, (if parts.len == 6: Http405 else: Http404), "Not found")
@@ -1640,7 +1621,7 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
       if session.busy.load():
         await respondJson(req, Http200, %*{"messages":parseJson(session.metadata().messages),"partial":true})
         return
-      let reply = await callWorker(session, "messages", requireIdle = true)
+      let reply = await callWorker(session, woMessages, requireIdle = true)
       await respondRawJson(req, HttpCode(reply.status), reply.body)
     of "tree":
       if req.reqMethod != HttpGet:
@@ -1649,7 +1630,7 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
       if session.busy.load():
         await respondRawJson(req, Http200, session.metadata().tree)
         return
-      let reply = await callWorker(session, "tree", requireIdle = true)
+      let reply = await callWorker(session, woTree, requireIdle = true)
       await respondRawJson(req, HttpCode(reply.status), reply.body)
     of "stats":
       if req.reqMethod != HttpGet:
@@ -1658,7 +1639,7 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
       if session.busy.load():
         await respondRawJson(req, Http200, session.metadata().stats)
         return
-      let reply = await callWorker(session, "stats", requireIdle = true)
+      let reply = await callWorker(session, woStats, requireIdle = true)
       await respondRawJson(req, HttpCode(reply.status), reply.body)
     of "model":
       if req.reqMethod != HttpPost:
@@ -1668,7 +1649,7 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
         except CatchableError:
           await respondError(req, Http400, "Invalid JSON body")
           return
-      let reply = await callWorker(session, "set_model", body, requireIdle = true)
+      let reply = await callWorker(session, woSetModel, body, requireIdle = true)
       await respondRawJson(req, HttpCode(reply.status), reply.body)
     of "thinking":
       if req.reqMethod != HttpPost:
@@ -1678,7 +1659,7 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
         except CatchableError:
           await respondError(req, Http400, "Invalid JSON body")
           return
-      let reply = await callWorker(session, "set_thinking", body, requireIdle = true)
+      let reply = await callWorker(session, woSetThinking, body, requireIdle = true)
       await respondRawJson(req, HttpCode(reply.status), reply.body)
     of "mode":
       if req.reqMethod != HttpPost:
@@ -1688,18 +1669,18 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
         except CatchableError:
           await respondError(req, Http400, "Invalid JSON body")
           return
-      let reply = await callWorker(session, "set_mode", body, requireIdle = true)
+      let reply = await callWorker(session, woSetMode, body, requireIdle = true)
       await respondRawJson(req, HttpCode(reply.status), reply.body)
     of "plan":
       if parts.len == 5 and req.reqMethod == HttpGet:
-        let reply = await callWorker(session, "plan_get", requireIdle = true)
+        let reply = await callWorker(session, woPlanGet, requireIdle = true)
         await respondRawJson(req, HttpCode(reply.status), reply.body)
       elif parts.len == 5 and req.reqMethod == HttpPost:
         let body = try: parseJson(req.body)
           except CatchableError:
             await respondError(req, Http400, "Invalid JSON body")
             return
-        let reply = await callWorker(session, "plan_action", body, requireIdle = true)
+        let reply = await callWorker(session, woPlanAction, body, requireIdle = true)
         await respondRawJson(req, HttpCode(reply.status), reply.body)
       elif parts.len == 6 and req.reqMethod == HttpPost:
         var body = if req.body.strip().len == 0: newJObject()
@@ -1709,28 +1690,28 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
               await respondError(req, Http400, "Invalid JSON body")
               return
         body["action"] = %parts[5]
-        let reply = await callWorker(session, "plan_action", body, requireIdle = true)
+        let reply = await callWorker(session, woPlanAction, body, requireIdle = true)
         await respondRawJson(req, HttpCode(reply.status), reply.body)
       else:
         await respondError(req, Http405, "Method not allowed")
     of "tasks":
       if parts.len == 5 and req.reqMethod == HttpGet:
-        let reply = await callWorker(session, "tasks_list")
+        let reply = await callWorker(session, woTasksList)
         await respondRawJson(req, HttpCode(reply.status), reply.body)
       elif parts.len == 5 and req.reqMethod == HttpPost:
         let body = try: parseJson(req.body)
           except CatchableError:
             await respondError(req, Http400, "Invalid JSON body")
             return
-        let reply = await callWorker(session, "tasks_run", body, requireIdle = true)
+        let reply = await callWorker(session, woTasksRun, body, requireIdle = true)
         await respondRawJson(req, HttpCode(reply.status), reply.body)
       elif parts.len == 6 and req.reqMethod == HttpGet:
         let taskId = try: parseInt(parts[5]) except ValueError: 0
-        let reply = await callWorker(session, "tasks_log", %*{"id": taskId})
+        let reply = await callWorker(session, woTasksLog, %*{"id": taskId})
         await respondRawJson(req, HttpCode(reply.status), reply.body)
       elif parts.len == 7 and parts[6] == "stop" and req.reqMethod == HttpPost:
         let taskId = try: parseInt(parts[5]) except ValueError: 0
-        let reply = await callWorker(session, "tasks_stop", %*{"id": taskId})
+        let reply = await callWorker(session, woTasksStop, %*{"id": taskId})
         await respondRawJson(req, HttpCode(reply.status), reply.body)
       else:
         await respondError(req, Http404, "Not found")
@@ -1753,7 +1734,7 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
         if job.failed: await respondError(req, Http400, "Agent operation failed")
         else: await respondRawJson(req, Http200, job.body)
       elif parts.len == 7 and parts[6] in ["merge", "discard"] and req.reqMethod == HttpPost:
-        let reply = await callWorker(session, "agents_worktree",
+        let reply = await callWorker(session, woAgentsWorktree,
           %*{"id": parts[5], "action": parts[6]}, requireIdle = true)
         await respondRawJson(req, HttpCode(reply.status), reply.body)
       else:
@@ -1766,7 +1747,7 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
         except CatchableError:
           await respondError(req, Http400, "Invalid JSON body")
           return
-      let reply = await callWorker(session, "btw", body, requireIdle = true)
+      let reply = await callWorker(session, woBtw, body, requireIdle = true)
       await respondRawJson(req, HttpCode(reply.status), reply.body)
     of "compact":
       if req.reqMethod != HttpPost:
@@ -1778,7 +1759,7 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
           except CatchableError:
             await respondError(req, Http400, "Invalid JSON body")
             return
-      let reply = await callWorker(session, "compact", body, requireIdle = true)
+      let reply = await callWorker(session, woCompact, body, requireIdle = true)
       await respondRawJson(req, HttpCode(reply.status), reply.body)
     of "fork":
       if req.reqMethod != HttpPost:
@@ -1796,7 +1777,7 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
           except CatchableError:
             await respondError(req, Http400, "Invalid JSON body")
             return
-      let reply = await callWorker(session, "fork_file", body, requireIdle = true)
+      let reply = await callWorker(session, woForkFile, body, requireIdle = true)
       if reply.status != 200:
         await respondRawJson(req, HttpCode(reply.status), reply.body)
         return
@@ -1857,7 +1838,7 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
           except CatchableError:
             await respondError(req, Http400, "Invalid JSON body")
             return
-        let reply = await callWorker(session, "rewind", body, requireIdle = true)
+        let reply = await callWorker(session, woRewind, body, requireIdle = true)
         await respondRawJson(req, HttpCode(reply.status), reply.body)
       elif parts.len == 6 and parts[5] == "plan":
         if req.reqMethod != HttpPost:
@@ -1867,11 +1848,11 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
           except CatchableError:
             await respondError(req, Http400, "Invalid JSON body")
             return
-        let reply = await callWorker(session, "rewind_plan", body, requireIdle = true)
+        let reply = await callWorker(session, woRewindPlan, body, requireIdle = true)
         await respondRawJson(req, HttpCode(reply.status), reply.body)
       elif parts.len == 6 and parts[5] == "journal":
         if req.reqMethod == HttpGet:
-          let reply = await callWorker(session, "rewind_journal_get", requireIdle = true)
+          let reply = await callWorker(session, woRewindJournalGet, requireIdle = true)
           await respondRawJson(req, HttpCode(reply.status), reply.body)
         elif req.reqMethod == HttpPost:
           let body = if req.body.strip().len == 0: newJObject()
@@ -1880,10 +1861,10 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
               except CatchableError:
                 await respondError(req, Http400, "Invalid JSON body")
                 return
-          let reply = await callWorker(session, "rewind_journal_recover", body, requireIdle = true)
+          let reply = await callWorker(session, woRewindJournalRecover, body, requireIdle = true)
           await respondRawJson(req, HttpCode(reply.status), reply.body)
         elif req.reqMethod == HttpDelete:
-          let reply = await callWorker(session, "rewind_journal_clear", requireIdle = true)
+          let reply = await callWorker(session, woRewindJournalClear, requireIdle = true)
           await respondRawJson(req, HttpCode(reply.status), reply.body)
         else:
           await respondError(req, Http405, "Method not allowed")
@@ -2059,7 +2040,7 @@ proc runServer*(opts: ServeOptions): int =
       for session in state.sessions.values:
         remaining.add(session)
         session.abort.aborted = true
-        discard session.commands.trySend(WorkerRequest(op: "close"))
+        discard session.commands.trySend(WorkerRequest(op: woClose))
       for session in remaining:
         await closeHttpSession(state, session)
       server.close()

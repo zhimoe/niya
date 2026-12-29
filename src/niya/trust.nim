@@ -22,8 +22,8 @@ const ProtectedProjectEntries = [
 type
   SandboxKind* = enum
     sbNone = "none"
-    sbSeatbelt = "seatbelt"       # Reserved: macOS sandbox-exec profile wrapper
-    sbBubblewrap = "bubblewrap"   # Reserved: Linux bwrap namespace isolation
+    sbSeatbelt = "seatbelt"       # macOS sandbox-exec profile wrapper
+    sbBubblewrap = "bubblewrap"   # Linux bwrap namespace isolation
     sbWindowsJob = "windows_job"  # Reserved: Windows Job Object / restricted token
 
   SandboxMode* = enum

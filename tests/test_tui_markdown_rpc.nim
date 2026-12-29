@@ -1145,9 +1145,12 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
       let bashRpc = startProcess(niyaBin, workingDir = ws, args = @["--mode", "rpc", "--no-session",
         "--no-mcp", "--agent-dir", agentDir], options = {poUsePath})
       defer: bashRpc.close()
-      bashRpc.inputStream.writeLine($(%*{"id": "shell", "type": "bash", "command": "printf '\\360'; sleep 15"}))
+      bashRpc.inputStream.writeLine($(%*{"id": "shell", "type": "bash", "command": "printf '\\360'; touch .rpc-ready; sleep 15"}))
       bashRpc.inputStream.flush()
-      sleep(200)
+      for attempt in 0..<300:
+        if fileExists(ws / ".rpc-ready"): break
+        sleep(10)
+      check fileExists(ws / ".rpc-ready")
       bashRpc.inputStream.writeLine("""{"id":"stop-shell","type":"abort_bash"}""")
       bashRpc.inputStream.close()
       let bashRecords = readRpcOutput(bashRpc.outputStream).strip().splitLines()

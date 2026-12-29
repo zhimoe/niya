@@ -107,3 +107,13 @@ suite "Untrusted-data framing":
     check awsRes.changed
     check "wJalrXUtnFEMI" notin awsRes.text
     check awsRes.text == "AWS_SECRET_ACCESS_KEY=[REDACTED:aws-secret-key] end"
+
+suite "Audit redaction regressions":
+  test "Basic whitespace, oversized PEM and MCP discovery":
+    check "dXNlcjpwYXNz" notin redactSecrets("Authorization: Basic\t  dXNlcjpwYXNz").text
+    let stream = newStreamRedactor()
+    let first = stream.feed("-----BEGIN PRIVATE KEY-----\n" & repeat("a", 18000))
+    let rest = stream.feed("\nprivatepayload\n-----END PRIVATE KEY-----\nvisible\n") & stream.flush()
+    check "privatepayload" notin first & rest
+    check "visible" in rest
+    check sourceForTool("tool_search").len > 0

@@ -4,7 +4,7 @@ import std/[asyncdispatch, asynchttpserver, asyncstreams, base64, browsers, http
   monotimes, net, os, strutils, sysrand, times, uri]
 import ./[sha256, network_policy]
 when defined(posix): import std/posix
-import ./[types, config, provider, utf8, release_info]
+import ./[types, config, http_runtime, utf8, release_info]
 
 type
   McpOAuthError* = object of IOError

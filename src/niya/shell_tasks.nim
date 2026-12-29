@@ -2,7 +2,7 @@
 # When constructed with a storeDir, tasks are supervised by a detached helper
 # process and persisted across sessions and Niya processes.
 
-import std/[algorithm, atomics, json, locks, monotimes, options, os, osproc, strtabs, strutils, tempfiles, times]
+import std/[algorithm, atomics, json, locks, monotimes, options, os, strtabs, strutils, tempfiles, times]
 when defined(windows):
   import std/winlean
 else:
@@ -402,40 +402,6 @@ proc pruneFinishedLocked(storeDir: string) =
         try: removeFile(p) except OSError: discard
     dec toRemove
 
-proc launchDetachedSupervisor(exe: string, args: seq[string]): bool =
-  try:
-    when defined(windows):
-      var cmdArgs = @["/d", "/c", "start", "", "/b", quoteShell(exe)]
-      for arg in args:
-        cmdArgs.add(quoteShell(arg))
-      let p = startProcess("cmd.exe", args = cmdArgs, options = {poUsePath, poDaemon})
-      defer:
-        try: p.close() except CatchableError: discard
-      let code = p.waitForExit(timeout = 5000)
-      if code == -1 and p.peekExitCode() == -1:
-        try: p.terminate() except CatchableError: discard
-        if p.waitForExit(timeout = 500) == -1:
-          p.kill()
-          discard p.waitForExit(timeout = 500)
-        return false
-      code == 0
-    else:
-      let p = startProcess("/bin/sh",
-        args = @["-c", "nohup \"$@\" </dev/null >/dev/null 2>&1 &", "sh", exe] & args,
-        options = {poUsePath})
-      defer:
-        try: p.close() except CatchableError: discard
-      let code = p.waitForExit(timeout = 3000)
-      if code == -1 and p.peekExitCode() == -1:
-        try: p.terminate() except CatchableError: discard
-        if p.waitForExit(timeout = 500) == -1:
-          p.kill()
-          discard p.waitForExit(timeout = 500)
-        return false
-      code == 0
-  except CatchableError:
-    false
-
 proc startPersistent(m: ShellTaskManager, command, exe, cwd: string, args: seq[string],
                      env: StringTableRef, timeout: float, redactSecrets: bool,
                      maxLogBytes: int): int =
@@ -503,7 +469,7 @@ proc startPersistent(m: ShellTaskManager, command, exe, cwd: string, args: seq[s
       if fileExists(p):
         try: removeFile(p) except OSError: discard
     raise newException(IOError, "Niya executable is unavailable for the shell task supervisor")
-  if not launchDetachedSupervisor(app, @[ShellTaskSupervisorArg, specPath]):
+  if not launchDetached(app, @[ShellTaskSupervisorArg, specPath]).ok:
     for p in [metaPath, logPath, specPath, stopPath]:
       if fileExists(p):
         try: removeFile(p) except OSError: discard

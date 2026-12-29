@@ -17,7 +17,8 @@ type
     thinking*: Option[ThinkingLevel]
     appendPrompts*: seq[string]
     toolOverrides*: seq[seq[string]]
-    noTools*, noMcp*: bool
+    noTools*, noMcp*, backgroundMcp*, bridgeQuestions*: bool
+    sessionsRoot*: string
     subagentsEnabled*: bool
     maxTurns*: int
     transport*: HttpStreamTransport
@@ -61,7 +62,8 @@ proc buildRuntimeBundle*(opts: RuntimeBuildOptions, session: SessionManager,
     effectiveCfg.settings.securityMode, opts.securityPrompt)
   security.rules = effectiveCfg.settings.permissions
   for rawDir in effectiveCfg.settings.additionalDirs & opts.additionalDirs:
-    discard security.addWorkspaceDir(rawDir)
+    let added = security.addWorkspaceDir(rawDir)
+    if not added.ok and rawDir in opts.additionalDirs: raise newException(ValueError, added.error)
   var sandboxConfigured = false
   var mcpManager: McpManager = nil
   var rt: AgentRuntime = nil
@@ -76,11 +78,12 @@ proc buildRuntimeBundle*(opts: RuntimeBuildOptions, session: SessionManager,
     let extraTools = if opts.subagentsEnabled: subagentTools(discoveredProfiles.profiles) else: @[]
     var toolRegistry: ToolRegistry
     (toolRegistry, mcpManager) = configureRuntimeTools(effectiveCfg, opts.toolOverrides,
-      opts.noTools, opts.noMcp, security, extraTools)
-    if opts.askQuestion.isNil:
+      opts.noTools, opts.noMcp, security, extraTools, backgroundMcp = opts.backgroundMcp)
+    if opts.askQuestion.isNil and not opts.bridgeQuestions:
       toolRegistry.activeNames.excl("ask_question")
     if not opts.noTools:
       toolRegistry.enableShellTaskParameters()
+    toolRegistry.syncInitialToolOrder()
     let (skillList, promptTemplates, resourceDiagnostics) =
       discoverRuntimeResources(effectiveCfg, opts.overrides)
 
@@ -112,8 +115,10 @@ proc buildRuntimeBundle*(opts: RuntimeBuildOptions, session: SessionManager,
       promptTemplates = promptTemplates,
       keepModel = opts.modelPattern.len > 0 or opts.providerOverride.len > 0,
       keepThinking = opts.thinking.isSome or suffixThinking.isSome,
+      discoverProfiles = false,
       maxTurnsPerRun = maxTurns
     )
+    if opts.sessionsRoot.len > 0: rt.sessionsRoot = opts.sessionsRoot
     rt.configOverrides = opts.overrides
     rt.toolOverrides = opts.toolOverrides
     rt.noTools = opts.noTools
@@ -152,6 +157,8 @@ proc close*(bundle: RuntimeBundle) =
   bundle.closed = true
   if not bundle.rt.isNil and not bundle.rt.subagentManager.isNil:
     bundle.rt.subagentManager.close()
+  if not bundle.rt.isNil and not bundle.rt.mcpManager.isNil and bundle.rt.mcpManager != bundle.mcpManager:
+    bundle.rt.mcpManager.closeAll()
   if not bundle.mcpManager.isNil:
     bundle.mcpManager.closeAll()
   if not bundle.rt.isNil and not bundle.rt.session.isNil:

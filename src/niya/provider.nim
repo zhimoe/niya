@@ -1,16 +1,11 @@
 # Extensible LLM provider registry and real-time SSE streaming adapters (OpenAI, DeepSeek, and OpenAI-compatible endpoints).
 
-import std/[asyncdispatch, deques, httpclient, json, monotimes, net, options, os, selectors, strutils, tables, times, uri]
-when defined(windows):
-  import std/winlean
+import std/[asyncdispatch, httpclient, json, monotimes, options, os, strutils, tables, times]
+import ./http_runtime
+export http_runtime
 import ./[redaction, types, config, utf8, release_info]
 
 type
-  ToolSchemaDef* = object
-    name*: string
-    description*: string
-    parameters*: JsonNode
-
   ProviderRequest* = object
     model*: ModelConfig
     apiKey*: string
@@ -66,67 +61,6 @@ type
     started: bool
 
 proc parseRetryAfterMs*(headers: Table[string, string]): int
-
-proc shouldBypassProxy*(url: string): bool =
-  ## Check NO_PROXY / no_proxy rules (exact host, .domain suffix, optional :port, or *).
-  let noProxyRaw =
-    if getEnv("NO_PROXY").strip().len > 0: getEnv("NO_PROXY")
-    else: getEnv("no_proxy")
-  if noProxyRaw.strip().len == 0:
-    return false
-  let parsed = try: parseUri(url) except CatchableError: Uri()
-  let host = parsed.hostname.toLowerAscii().strip(chars = {'[', ']'})
-  if host.len == 0:
-    return false
-  let port =
-    if parsed.port.len > 0: parsed.port
-    elif parsed.scheme.toLowerAscii() == "https": "443"
-    elif parsed.scheme.toLowerAscii() == "http": "80"
-    else: ""
-
-  for rawEntry in noProxyRaw.split(','):
-    var entry = rawEntry.strip().toLowerAscii()
-    if entry.len == 0:
-      continue
-    if entry == "*":
-      return true
-    var entryPort = ""
-    if not entry.startsWith("[") and entry.count(':') == 1:
-      let idx = entry.rfind(':')
-      entryPort = entry[idx + 1 .. ^1]
-      entry = entry[0 ..< idx]
-    elif entry.startsWith("["):
-      let closeIdx = entry.find(']')
-      if closeIdx > 0:
-        if closeIdx + 1 < entry.len and entry[closeIdx + 1] == ':':
-          entryPort = entry[closeIdx + 2 .. ^1]
-        entry = entry[1 ..< closeIdx]
-    if entryPort.len > 0 and port.len > 0 and entryPort != port:
-      continue
-    let bare = entry.strip(leading = true, trailing = false, chars = {'.'})
-    if bare.len == 0:
-      continue
-    if host == bare or host.endsWith("." & bare):
-      return true
-  false
-
-proc resolveEffectiveProxy*(url, proxyOverride: string): string =
-  ## Resolve proxy URL supporting explicit override, uppercase/lowercase env vars, and NO_PROXY.
-  if proxyOverride.strip().len > 0:
-    return proxyOverride.strip()
-  if shouldBypassProxy(url):
-    return ""
-  let isHttps = url.toLowerAscii().startsWith("https://")
-  let candidates =
-    if isHttps:
-      @["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"]
-    else:
-      @["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
-  for key in candidates:
-    let val = getEnv(key).strip()
-    if val.len > 0:
-      return val
-  ""
 
 type
   SseEventAccumulator = object
@@ -234,18 +168,6 @@ proc applySamplingParams(target: JsonNode, model: ModelConfig, camelCaseGemini =
     target[outKey] = v
 
 # Default real-time SSE / HTTP line transport backed by AsyncHttpClient
-
-when defined(ssl):
-  var workerSslCtx {.threadvar.}: SslContext
-
-  proc acquireThreadSslContext*(url, proxyUrl: string): SslContext =
-    let needSsl = not url.toLowerAscii().startsWith("http://") or
-      proxyUrl.toLowerAscii().startsWith("https://")
-    if not needSsl:
-      return nil
-    if workerSslCtx.isNil:
-      workerSslCtx = newContext(verifyMode = CVerifyPeer)
-    workerSslCtx
 
 proc streamHttpAsync(
   url: string,
@@ -362,41 +284,6 @@ proc streamHttpAsync(
 
   return HttpStreamResponse(statusCode: code, headers: respHeaders, errorBody: "")
 
-var threadUsedAsyncDisp {.threadvar.}: bool
-
-proc markThreadUsedAsyncDispatcher*() =
-  ## Record that the current thread initialized std/asyncdispatch so
-  ## `cleanupThreadAsyncDispatcher` releases its selector/IOCP handles on exit.
-  threadUsedAsyncDisp = true
-
-proc cleanupThreadAsyncDispatcher*() =
-  ## Release this worker thread's thread-local asyncdispatch selector/IOCP
-  ## handles, FD array, and OpenSSL context before exit so worker threads do not leak.
-  when defined(ssl):
-    if not workerSslCtx.isNil:
-      try: destroyContext(workerSslCtx)
-      except CatchableError: discard
-      workerSslCtx = nil
-  if not threadUsedAsyncDisp:
-    return
-  threadUsedAsyncDisp = false
-  try:
-    let disp = getGlobalDispatcher()
-    if not disp.isNil:
-      while disp.callbacks.len > 0:
-        discard disp.callbacks.popFirst()
-      when defined(windows):
-        let h = getIoHandler(disp)
-        if h != 0 and h != INVALID_HANDLE_VALUE:
-          discard closeHandle(h)
-      else:
-        let sel = getIoHandler(disp)
-        if not sel.isNil:
-          sel.close()
-    setGlobalDispatcher(nil)
-  except CatchableError:
-    discard
-
 proc defaultHttpStreamTransport*(
   url: string,
   httpMethod: string,
@@ -408,7 +295,7 @@ proc defaultHttpStreamTransport*(
   onLine: HttpLineChunkCallback
 ): HttpStreamResponse =
   ## Execute a streaming HTTP request synchronously via waitFor over AsyncHttpClient.
-  threadUsedAsyncDisp = true
+  markThreadUsedAsyncDispatcher()
   waitFor streamHttpAsync(url, httpMethod, headers, body, proxyUrl, timeoutMs, abort, onLine)
 
 # Cost calculation
@@ -459,7 +346,7 @@ proc resolveMaxTokensField(model: ModelConfig): string =
     return "max_completion_tokens"
   "max_tokens"
 
-# Thinking levels (Pi's getSupportedThinkingLevels / clampThinkingLevel over `thinkingLevelMap`)
+# Thinking levels
 
 const ThinkingLevelOrder = [tlOff, tlMinimal, tlLow, tlMedium, tlHigh, tlXHigh, tlMax]
 
@@ -503,7 +390,7 @@ proc offEffort(model: ModelConfig): Option[string] =
 proc supportsReasoningEffort(model: ModelConfig): bool =
   if model.compat.supportsReasoningEffort.isSome:
     return model.compat.supportsReasoningEffort.get
-  # Pi's detected default: every OpenAI-compatible host except these.
+  # Default: every OpenAI-compatible host except these.
   let u = model.baseUrl.toLowerAscii()
   not (model.provider in ["xai", "zai", "moonshot"] or "api.x.ai" in u or "bigmodel.cn" in u or "moonshot" in u)
 
@@ -512,7 +399,7 @@ const
   MinOutputWithRatioMargin = 32_768
 
 proc clampMaxTokens*(model: ModelConfig, inputTokens: int): int =
-  ## Fit maxTokens into the context window like Pi's clampMaxTokensToContext.
+  ## Fit maxTokens into the context window.
   if model.contextWindow <= 0:
     return max(1, model.maxTokens)
   let margin = max(ContextSafetyTokens, (inputTokens * 15 + 99) div 100)
@@ -649,7 +536,7 @@ proc buildCompletionsMessages*(req: ProviderRequest): JsonNode =
   flushPendingToolImages()
 
 proc applyReasoningParams(body: JsonNode, model: ModelConfig, level: ThinkingLevel) =
-  ## Mirror Pi's openai-completions reasoning parameters per thinkingFormat.
+  ## Apply openai-completions reasoning parameters per thinkingFormat.
   if not model.reasoning:
     return
   let lv = clampThinkingLevel(model, level)
@@ -968,7 +855,7 @@ proc openAICompletionsAdapter*(
     errorMessage: ""
   )
 
-# OpenAI Responses API adapter (/v1/responses - used by Pi's built-in openai models like gpt-5.x)
+# OpenAI Responses API adapter (/v1/responses)
 
 proc buildResponsesInput*(req: ProviderRequest): JsonNode =
   result = newJArray()
@@ -2157,7 +2044,7 @@ proc googleGenerativeAIAdapter*(
     errorMessage: ""
   )
 
-# Built-in provider catalog, aligned with Pi's packages/ai/catalog (deepseek.ts, openai.ts, kimi-coding.ts)
+# Built-in provider catalog
 
 proc makeBuiltInModel(
   provider, id, name, api, baseUrl: string,
@@ -2198,7 +2085,7 @@ const
                         (tlHigh, some("high")), (tlMax, some("max"))]
   DeepSeekFlashThinking = [(tlMinimal, NoLevel), (tlLow, some("low")), (tlMedium, NoLevel),
                            (tlHigh, some("high")), (tlMax, some("max"))]
-  # GPT-6.2 rejects effort "none" and "minimal" (Pi catalog/families/openai.ts).
+  # GPT-6.2 rejects effort "none" and "minimal".
   Gpt62Thinking = [(tlOff, NoLevel), (tlMinimal, NoLevel), (tlLow, some("low")), (tlMedium, some("medium")),
                    (tlHigh, some("high")), (tlXHigh, some("xhigh")), (tlMax, some("max"))]
   # Kimi Code reports every model as always-thinking; K3-style models take low/high/max efforts.
@@ -2367,7 +2254,7 @@ proc newProviderRegistry*(cfg: ConfigBundle, customTransport: HttpStreamTranspor
   ## Build a ProviderRegistry merging built-in providers -> models-store.json -> models.json overrides.
   var provs = builtInProviders()
 
-  # 1. Apply Pi's cached models-store.json (authoritative refreshed model list per provider)
+  # 1. Apply cached models-store.json (authoritative refreshed model list per provider)
   for pid, storeProv in cfg.storeProviders.pairs:
     if storeProv.models.len == 0:
       continue
@@ -2453,12 +2340,8 @@ proc newProviderRegistry*(cfg: ConfigBundle, customTransport: HttpStreamTranspor
     transport: chosenTransport
   )
 
-proc registerApiAdapter*(reg: ProviderRegistry, apiName: string, adapter: ApiAdapterProc) =
-  ## Extension point: register or override an LLM wire protocol adapter.
-  reg.adapters[apiName] = adapter
-
 proc resolveProviderApiKey*(reg: ProviderRegistry, cfg: ConfigBundle, providerId: string, cliApiKey = ""): Option[string] =
-  ## Resolve API key using Pi's exact precedence: --api-key -> auth.json -> models.json -> env vars.
+  ## Resolve API key in priority order: --api-key -> auth.json -> models.json -> env vars.
   if cliApiKey.strip().len > 0:
     return some(cliApiKey.strip())
 
@@ -2523,7 +2406,7 @@ proc listSelectableModels*(
   cliApiKey = "",
   includeUnconfigured = false
 ): seq[tuple[model: ModelConfig, configured: bool]] =
-  ## List models matching Pi's `/model` visibility rules (configured providers by default; all models when requested).
+  ## List models matching `/model` visibility rules (configured providers by default; all models when requested).
   var configuredList: seq[tuple[model: ModelConfig, configured: bool]] = @[]
   var allList: seq[tuple[model: ModelConfig, configured: bool]] = @[]
 

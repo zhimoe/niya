@@ -1,7 +1,7 @@
 # CLI entry point for `niya` coding agent (`niya`, `niya mcp ...`, `niya auth ...`).
 
-import std/[json, options, os, sets, strutils, tables, uri]
-import ./niya/[remote, types, config, trust, provider, tools, mcp, session, agent, terminal_io, tui, rpc, acp, serve, sandbox, subagents, subagent_profiles, subagent_worker, file_snapshots, rewind, checkpoint, utf8, release_info, cli_options, doctor, shell_tasks]
+import std/[json, options, os, strutils, tables, uri]
+import ./niya/[runtime_factory, remote, types, config, trust, provider, tools, mcp, session, agent, terminal_io, tui, rpc, acp, serve, subagents, subagent_worker, file_snapshots, rewind, checkpoint, utf8, release_info, cli_options, doctor, shell_tasks]
 
 proc printCliHelp() =
   stdout.writeLine("""
@@ -1131,18 +1131,6 @@ proc main(): int =
     if outputMode == "text" and printMode:
       raise newException(CliArgumentError, "--print requires a prompt argument or piped stdin")
 
-  let secPolicy = newSecurityPolicy(
-    cwd, agentDir, cfg.settings.securityMode,
-    (if isInteractive: interactiveSecurityPrompt else: nil)
-  )
-  for rawDir in cfg.settings.additionalDirs & extraWorkspaceDirs:
-    let added = secPolicy.addWorkspaceDir(rawDir)
-    if not added.ok and rawDir in extraWorkspaceDirs:
-      stderr.writeLine("Error: " & added.error)
-      return 1
-  secPolicy.configureSandbox(sandboxMode)
-  defer: secPolicy.closeSandbox()
-
   # Claim the session before connecting MCP servers or starting a model request.
   let sessionsRoot = resolveSessionsRoot(cfg, cliSessionDir)
   customSessionId = customSessionId.strip()
@@ -1179,68 +1167,25 @@ proc main(): int =
     stderr.writeLine("Warning: " & diagnostic)
 
   let toolOverrides = if toolsSpec.len > 0: @[toolsSpec] else: @[]
-  let subagentProfileSet = discoverSubagentProfiles(cfg.agentDir, cfg.cwd, cfg.projectTrusted)
-  let extraTools = if subagentsEnabled: subagentTools(subagentProfileSet.profiles) else: @[]
-  let (toolReg, mcpMgr) = configureRuntimeTools(cfg, toolOverrides, noTools, noMcp, secPolicy, extraTools,
-    backgroundMcp = isInteractive)
-  if not isInteractive and outputMode != "rpc":
-    toolReg.activeNames.excl("ask_question")
-  if not noTools:
-    toolReg.enableShellTaskParameters()
-  toolReg.syncInitialToolOrder()
-  defer: mcpMgr.closeAll()
-  let (skillList, promptTplList, _) = discoverRuntimeResources(cfg, configOverrides)
-
-  # Resolve startup model and thinking level
-  let (resolvedModel, suffixThink) = provReg.resolveModel(cfg, modelPat, providerOv, cliApiKey)
-  let fullModelKey = resolvedModel.provider & "/" & resolvedModel.id
-  var startThinking = cfg.settings.defaultThinkingLevel
-  if cfg.settings.modelThinkingLevels.hasKey(fullModelKey):
-    startThinking = cfg.settings.modelThinkingLevels[fullModelKey]
-  if suffixThink.isSome:
-    startThinking = suffixThink.get
-  if thinkingOv.isSome:
-    startThinking = thinkingOv.get
-
-  let rt = newAgentRuntime(
-    cfg = cfg,
-    providerRegistry = provReg,
-    toolRegistry = toolReg,
-    mcpManager = mcpMgr,
-    skills = skillList,
-    security = secPolicy,
-    session = sessMgr,
-    initialModel = resolvedModel,
-    thinkingLevel = startThinking,
-    cliApiKey = cliApiKey,
-    cliAppendPrompts = resolvedAppends,
-    askQuestion = (if isInteractive: promptAskQuestionsInteractive else: nil),
-    promptTemplates = promptTplList,
-    keepModel = modelPat.len > 0 or providerOv.len > 0,
-    keepThinking = thinkingOv.isSome or suffixThink.isSome,
-    maxTurnsPerRun = maxTurns
-  )
-  rt.configOverrides = configOverrides
-  rt.toolOverrides = toolOverrides
-  rt.noTools = noTools
-  rt.noMcp = noMcp
-  rt.subagentsEnabled = subagentsEnabled and not noTools
-  rt.sessionsRoot = sessionsRoot
-  let taskStoreDir = if noSession: "" else: shellTaskStoreDir(cfg.agentDir, cfg.cwd)
-  rt.shellTasks = newShellTaskManager(taskStoreDir)
+  let options = RuntimeBuildOptions(
+    cwd: cwd, agentDir: agentDir, overrides: configOverrides,
+    projectTrusted: cfg.projectTrusted, additionalDirs: extraWorkspaceDirs,
+    sandboxMode: sandboxMode, sessionsRoot: sessionsRoot,
+    securityPrompt: (if isInteractive: interactiveSecurityPrompt else: nil),
+    askQuestion: (if isInteractive: promptAskQuestionsInteractive else: nil),
+    bridgeQuestions: outputMode == "rpc", backgroundMcp: isInteractive,
+    modelPattern: modelPat, providerOverride: providerOv, cliApiKey: cliApiKey,
+    thinking: thinkingOv, appendPrompts: resolvedAppends, toolOverrides: toolOverrides,
+    noTools: noTools, noMcp: noMcp, subagentsEnabled: subagentsEnabled, maxTurns: maxTurns,
+    shellTaskStoreDir: (if noSession: "" else: shellTaskStoreDir(cfg.agentDir, cfg.cwd)))
+  let bundle = buildRuntimeBundle(options, sessMgr, cfg)
+  defer: bundle.close()
+  let rt = bundle.rt
   if goalText.strip().len > 0:
     if not rt.setGoal(goalText):
       raise newException(CliArgumentError, "Goal mode is disabled in settings.")
     if outputMode != "rpc" and initialPrompt.strip().len == 0:
       initialPrompt = goalKickoffPrompt(goalText)
-  defer: rt.close()
-  defer:
-    if not rt.mcpManager.isNil:
-      rt.mcpManager.closeAll()
-  defer: rt.session.close()
-  defer:
-    if not rt.subagentManager.isNil:
-      rt.subagentManager.close()
   for diagnostic in rt.subagentProfileDiagnostics:
     stderr.writeLine("Warning: " & diagnostic)
 

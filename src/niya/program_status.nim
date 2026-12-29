@@ -40,11 +40,6 @@ proc newProgramStatusReporter*(): ProgramStatusReporter =
 proc state*(reporter: ProgramStatusReporter): ProgramStatus =
   if reporter.isNil: psUnreported else: reporter.latest
 
-proc invalidate*(reporter: ProgramStatusReporter) =
-  ## Forget the last reported status so the next report re-emits even if unchanged.
-  if not reporter.isNil:
-    reporter.latest = psUnreported
-
 proc report*(reporter: ProgramStatusReporter, status: ProgramStatus) =
   if reporter.isNil or status == psUnreported or status == reporter.latest:
     return
