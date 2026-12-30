@@ -2594,7 +2594,8 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
               var nextQuery = filterQuery
               chosen = pickSavedSession(sessions, showWorkspace = showAll,
                 title = (if showAll: "Resume session (all workspaces)" else: "Resume session"),
-                initialQuery = filterQuery, selectedQuery = addr nextQuery, allowToggleAll = true)
+                initialQuery = filterQuery, selectedQuery = addr nextQuery, allowToggleAll = true,
+                currentSessionId = rt.session.id)
               if chosen == -2:
                 showAll = not showAll
                 filterQuery = nextQuery

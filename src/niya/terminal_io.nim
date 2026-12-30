@@ -1787,18 +1787,18 @@ proc selectSearchableOption*(title: string, options: openArray[QuestionOption], 
     let first = clamp(cursor - visible + 1, 0, max(0, matches.len - visible))
     let togglePart = if allowToggleAll and toggleAllHint.len > 0: " · " & toggleAllHint else: ""
     var lines = @[styleBold(title), "  Filter: " & fitScreenRow(stripAnsi(query), max(1, cols - 12)),
-      styleMuted("  ↑/↓ move · PgUp/PgDn page" & togglePart & " · Enter select · Esc cancel")]
+      styleMuted("  ↑/↓ select" & togglePart & " · Enter resume · Esc cancel")]
     if matches.len == 0: lines.add(styleMuted("  No matching entries"))
     for position in first ..< min(matches.len, first + visible):
       let option = options[matches[position]]
-      let pointer = if position == cursor: styleBrand("❯ ") else: "  "
+      let pointer = if position == cursor: styleBrand("▸ ") else: "  "
       let row = "  " & pointer & truncateVisible(option.label, max(1, cols - 5))
       lines.add(if position == cursor: selectedRow(row, cols - 1) else: row)
       if option.description.len > 0:
-        let width = max(1, cols - 7)
+        let width = max(1, cols - 5)
         let preview = if selectedQuery.isNil: truncateVisible(option.description, width)
           else: searchExcerpt(option.description, terms, width)
-        lines.add("      " & styleMuted(fitScreenRow(preview, width)))
+        lines.add("    " & styleMuted(fitScreenRow(preview, width)))
     beginSyncOutput()
     clearRenderedLines(rendered)
     for line in lines: stdout.writeLine(line)

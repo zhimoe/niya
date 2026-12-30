@@ -286,3 +286,4 @@ Mote 支持非阻塞 `spawn_agent` + `wait_agent` + `send_agent` + `merge_agent`
 - **历史消息展示**：用户消息已含 `[Image #N]` 时原位保留高亮；纯图或无行内 chip 时展示 `[Image #1]` 徽标，不回显临时文件路径。
 - **四路统一入口**：Bracketed Paste 本地图片路径拦截（含 Rex `Cmd+V`、Finder 多图拖入、空格转义、引号、`file://` 与图文混排）、macOS 空粘贴回退剪贴板、`Ctrl+V` / `Alt+V`、`/paste` / `/paste clear`。
 - **路径与安全边界**：首词含第二个 `/` 或 `\` 的绝对路径（如 `/var/...`）严禁按 Slash Command 报错 `Unknown command`；用户主动粘贴/拖入的图片放行工作区外临时/桌面目录（如 `/var/folders/.../rex-clipboard-*.png`），同时坚持敏感路径拒绝与魔数/大小校验（PNG/JPEG/GIF/WebP，`<= 10 MiB`）。
+- **`/resume` 统一展示顺序**：标题为 `Resume session` / `Resume session (all workspaces)`（支持 `--all` 与 `Ctrl+A` 切换）；每项固定双行：第 1 行 `▸ <标题或首条用户消息>`（当前会话追加 `  ✓ current`），第 2 行 `  <YYYY-MM-DD HH:MM> · <N msgs> · <workspace> · <short-id>`；底栏提示 `↑/↓ select · Ctrl+A all workspaces · Enter resume · Esc cancel`。

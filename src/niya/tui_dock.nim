@@ -2223,19 +2223,54 @@ proc showConversationMatch*(vp: DockViewport, item: ConversationSearchItem, quer
   vp.transcript.scrollToBottom()
   vp.printAboveDock(lines)
 
+proc formatSessionTimestamp(info: SessionSummaryInfo): string =
+  if info.modifiedTime != Time():
+    try:
+      return info.modifiedTime.local().format("yyyy-MM-dd HH:mm")
+    except CatchableError:
+      discard
+  let raw = info.timestamp.strip()
+  if raw.len >= 16 and raw[10] in {'T', ' '}:
+    return raw[0 ..< 10] & " " & raw[11 ..< 16]
+  raw
+
+proc formatSessionMsgCount(n: int): string =
+  if n == 1: "1 msg" else: $n & " msgs"
+
+proc shortenResumePath(path: string, maxCols = 24): string =
+  let home = getHomeDir().strip(leading = false, chars = {'/', '\\'})
+  var s = path.strip()
+  if home.len > 0 and s.startsWith(home):
+    s = "~" & s[home.len .. ^1]
+  truncateVisible(s, maxCols)
+
+proc shortResumeId(id: string): string =
+  let s = id.strip()
+  if s.len > 8: s[0 ..< 8] else: s
+
 proc pickSavedSession*(sessions: openArray[SessionSummaryInfo],
                        showWorkspace = false,
                        title = "Resume session",
                        initialQuery = "",
                        selectedQuery: ptr string = nil,
-                       allowToggleAll = false): int =
+                       allowToggleAll = false,
+                       currentSessionId = ""): int =
+  ## Unified 2-line resume display across Mote / Angus / Niya:
+  ## Line 1: `<title>  ✓ current`
+  ## Line 2: `<YYYY-MM-DD HH:MM> · <N msgs> · <workspace> · <short-id>`
   var options: seq[QuestionOption]
   for info in sessions:
-    let wsTag = if showWorkspace and info.cwd.len > 0:
-        "[" & lastPathPart(info.cwd) & "] "
-      else: ""
-    options.add(QuestionOption(label: info.displayName,
-      description: wsTag & info.id & " · " & $info.messageCount & " messages · " & info.timestamp))
+    var label = info.displayName
+    if currentSessionId.len > 0 and info.id == currentSessionId:
+      label.add("  ✓ current")
+    var meta: seq[string] = @[
+      formatSessionTimestamp(info),
+      formatSessionMsgCount(info.messageCount)
+    ]
+    if info.cwd.len > 0:
+      meta.add(shortenResumePath(info.cwd, 24))
+    meta.add(shortResumeId(info.id))
+    options.add(QuestionOption(label: label, description: meta.join(" · ")))
   let toggleHint = if showWorkspace: "Ctrl+A current workspace" else: "Ctrl+A all workspaces"
   selectSearchableOption(title, options, initialQuery, selectedQuery = selectedQuery,
     allowToggleAll = allowToggleAll, toggleAllHint = toggleHint)
