@@ -1470,6 +1470,28 @@ when defined(windows):
       if cast[uint16](wide[i]) == 0:
         return $wide
 
+  proc consolePathPacket(records: openArray[ConsoleInputRecord]): string =
+    # WriteConsoleInputW can queue a dropped path as a single VK_PACKET
+    # batch. Avoid a clipboard lookup and several syscalls per character
+    # within the dock's 12 ms key collection window.
+    if records.len < 4 or records.len > 32768: return
+    var units = newSeqOfCap[uint16](records.len + 1)
+    for record in records:
+      let key = record.key
+      if key.eventType != 1 or key.wVirtualKeyCode != 0xe7 or key.dwControlKeyState != 0: return
+      if key.bKeyDown == 0: continue
+      let unit = cast[uint16](key.uChar)
+      if unit < 32 or key.wRepeatCount != 1: return
+      units.add(unit)
+    if units.len < 4: return
+    let offset = if units[0] == ord('"').uint16: 1 else: 0
+    if offset == 1 and units[^1] != units[0]: return
+    if units[offset] > 127 or char(units[offset]) notin Letters or
+        units[offset + 1] != ord(':').uint16 or units[offset + 2] notin [47'u16, 92'u16]:
+      return
+    units.add(0)
+    result = $cast[WideCString](addr units[0])
+
   proc takeConsolePaste(handle: Handle): bool =
     # A conhost paste can arrive in several writes. Only consume a complete
     # clipboard match, leaving ordinary keystrokes and trailing Enter queued.
@@ -1477,6 +1499,14 @@ when defined(windows):
     if getPendingConsoleInput(handle, addr count) == 0 or count < 1: return false
     var records = newSeq[ConsoleInputRecord](count)
     if peekConsoleInput(handle, addr records[0], count, addr count) == 0: return false
+    if count > 0:
+      let path = consolePathPacket(records.toOpenArray(0, count.int - 1))
+      if path.len > 0:
+        var consumed: cint
+        if readConsoleInput(handle, addr records[0], count, addr consumed) == 0 or consumed != count:
+          return false
+        consolePasteText = path
+        return true
     # Avoid opening the clipboard for ordinary individual key presses.
     var candidate = false
     for record in records:
