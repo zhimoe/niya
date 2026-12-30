@@ -44,7 +44,7 @@ proc report*(reporter: ProgramStatusReporter, status: ProgramStatus) =
   if reporter.isNil or status == psUnreported or status == reporter.latest:
     return
   let (state, kind, message) = fields[status]
-  var report = "\x1b]7501;state=" & state & ":app=niya"
+  var report = "\x1b]7501;state=" & state & ":app=Niya"
   if kind.len > 0:
     report.add(":kind=" & kind)
   if message.len > 0:

@@ -127,7 +127,7 @@ def exercise(rex, command, label, model_server):
             received += 1
         assert event["reason"] == "report" and event["id"] == "", event
         record = event["record"]
-        assert record["app"] == "niya" and record["state"] == expected, record
+        assert record["app"] == "Niya" and record["state"] == expected, record
         assert record.get("kind") == kind and record.get("msg") == message, record
 
     status("idle")

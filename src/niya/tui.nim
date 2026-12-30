@@ -1125,6 +1125,105 @@ proc wrapInteractivePermission(reporter: HerdrReporter, status: ProgramStatusRep
     withBlockedStatus(reporter, status, psWaitPermission):
       permission(action, target, reason)
 
+proc shortenBannerWorkspace(p: string, maxCols: int): string =
+  let home = normalizedPath(getHomeDir())
+  let norm = normalizedPath(p)
+  var disp =
+    if home.len > 0 and norm.startsWith(home):
+      "~" & norm[home.len .. ^1]
+    else:
+      norm
+  disp = disp.replace('\\', '/')
+  if visibleWidth(disp) <= maxCols:
+    return disp
+  let parts = disp.split('/')
+  if parts.len >= 2:
+    let tail2 = "…/" & parts[^2] & "/" & parts[^1]
+    if visibleWidth(tail2) <= maxCols:
+      return tail2
+  truncateVisible("…/" & extractFilename(norm), maxCols)
+
+proc buildStartupBanner*(rt: AgentRuntime, cols: int): seq[string] =
+  const
+    bannerLabelWidth = 11
+    bannerSlogan = "Coding agent written in Nim"
+    bannerShortcutsReady = "/resume · /model · /help · Shift+Tab mode · Ctrl+V image"
+    bannerShortcutsNoKey = "/login · /resume · /model · /help · Ctrl+V image"
+
+  let keyReady = rt.providerRegistry.resolveProviderApiKey(rt.cfg, rt.currentModel.provider, rt.cliApiKey).isSome
+  let bannerWidth = max(16, cols - 1)
+  let bannerRule = styleBorder("─".repeat(bannerWidth))
+
+  proc bannerRow(label, value: string): seq[string] =
+    ## Keep values aligned in their own column; stack them under the label when too narrow.
+    if bannerWidth - bannerLabelWidth - 4 >= 20:
+      wrapAnsiText(value, bannerWidth, firstIndent = "    " & styleHint(alignLeft(label, bannerLabelWidth)),
+        contIndent = " ".repeat(bannerLabelWidth + 4))
+    else:
+      @["    " & styleHint(label)] &
+        wrapAnsiText(value, bannerWidth, firstIndent = "      ", contIndent = "      ")
+
+  proc bannerRowNoWrap(label, value: string): string =
+    if bannerWidth - bannerLabelWidth - 4 >= 20:
+      let room = bannerWidth - bannerLabelWidth - 4
+      "    " & styleHint(alignLeft(label, bannerLabelWidth)) & truncateVisible(value, room)
+    else:
+      let room = max(6, bannerWidth - label.len - 6)
+      "    " & styleHint(label) & " " & truncateVisible(value, room)
+
+  var runtimeItems = @[$rt.toolRegistry.activeNames.len & " tools"]
+  if rt.skills.len > 0:
+    runtimeItems.add($rt.skills.len & " skills")
+  if rt.promptTemplates.len > 0:
+    runtimeItems.add($rt.promptTemplates.len & " prompts")
+  if not rt.mcpManager.isNil and rt.mcpManager.servers.len > 0:
+    runtimeItems.add($rt.mcpManager.servers.len & " MCP")
+  if rt.cfg.contextFiles.len > 0:
+    runtimeItems.add($rt.cfg.contextFiles.len & " AGENTS.md")
+  if not rt.security.isNil:
+    runtimeItems.add("mode:" & $rt.security.mode)
+
+  var modelRef = rt.currentModel.provider & "/" & rt.currentModel.id
+  let thinkStr = $rt.thinkingLevel
+  if thinkStr.len > 0 and thinkStr != "off":
+    modelRef.add(":" & thinkStr)
+  let modelText =
+    if keyReady:
+      styleText(modelRef) & styleSuccess(" ✓")
+    else:
+      styleWarning(modelRef & " (no key — run /login " & rt.currentModel.provider & ")")
+
+  result = @[]
+  result.add(bannerRule)
+  let bannerTitle = styleBold(styleBrand(NiyaMark & " Niya")) & styleMuted(" · v" & NiyaVersion)
+  if 2 + visibleWidth(bannerTitle) + 5 + bannerSlogan.len <= bannerWidth:
+    result.add("  " & bannerTitle & styleMuted("  —  " & bannerSlogan))
+  else:
+    result.add("  " & bannerTitle)
+    result.add(wrapAnsiText(styleMuted(bannerSlogan), bannerWidth, firstIndent = "    ", contIndent = "    "))
+  result.add("")
+
+  if rt.cfg.cwd.len > 0:
+    let wsRoom = max(20, bannerWidth - bannerLabelWidth - 4)
+    let branch = detectGitBranch(rt.cfg.cwd)
+    let pathRoom =
+      if branch.len > 0: max(12, wsRoom - branch.len - 3)
+      else: wsRoom
+    var wsVal = styleText(shortenBannerWorkspace(rt.cfg.cwd, pathRoom))
+    if branch.len > 0:
+      wsVal.add(styleMuted(" (" & branch & ")"))
+    result.add(bannerRowNoWrap("Workspace", wsVal))
+
+  result.add(bannerRow("Model", modelText))
+  result.add(bannerRow("Runtime", styleMuted(dotJoin(runtimeItems))))
+  let shortcuts = if keyReady: bannerShortcutsReady else: bannerShortcutsNoKey
+  result.add(bannerRowNoWrap("Shortcuts", styleMuted(shortcuts)))
+  result.add(bannerRule)
+  result.add("")
+  let mcpDiags = if not rt.mcpManager.isNil: rt.mcpManager.diagnostics else: @[]
+  for d in rt.cfg.diagnostics & mcpDiags:
+    result.add(wrapAnsiText(styleWarning("! " & d), bannerWidth, firstIndent = "  ", contIndent = "    "))
+
 proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq[string] = @[],
                          noAltScreen = false): int =
   ## Run the interactive editor in a fixed viewport or the terminal's regular scrollback.
@@ -1149,51 +1248,8 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
     rt.security.prompt = permission
     reporter.close()
 
-  let keyReady = rt.providerRegistry.resolveProviderApiKey(rt.cfg, rt.currentModel.provider, rt.cliApiKey).isSome
-
   let (bannerCols, _) = terminalSize()
-  let bannerWidth = clamp(bannerCols - 1, 16, 76)
-  let bannerRule = styleBorder("─".repeat(bannerWidth))
-  proc bannerRow(label, value: string): seq[string] =
-    ## Keep values aligned in their own column; stack them under the label when too narrow.
-    if bannerWidth - 15 >= 24:
-      wrapAnsiText(value, bannerWidth, firstIndent = "    " & styleHint(alignLeft(label, 11)),
-        contIndent = " ".repeat(15))
-    else:
-      @["    " & styleHint(label)] &
-        wrapAnsiText(value, bannerWidth, firstIndent = "      ", contIndent = "      ")
-  var resources = @[$rt.toolRegistry.activeNames.len & " tools"]
-  if rt.skills.len > 0:
-    resources.add($rt.skills.len & " skills")
-  if rt.promptTemplates.len > 0:
-    resources.add($rt.promptTemplates.len & " prompts")
-  if rt.mcpManager.servers.len > 0:
-    resources.add($rt.mcpManager.servers.len & " MCP")
-  if rt.cfg.contextFiles.len > 0:
-    resources.add($rt.cfg.contextFiles.len & " AGENTS.md")
-  let modelText = styleText(rt.currentModel.provider & "/" & rt.currentModel.id & " (" & rt.currentModel.name & ")") &
-                   (if keyReady: styleSuccess(" ✓")
-                    else: styleWarning(" (no key — run /login " & rt.currentModel.provider & ")"))
-
-  var banner: seq[string] = @[]
-  banner.add(bannerRule)
-  const bannerSlogan = "Native intelligence, built with Nim."
-  let bannerTitle = styleBold(styleBrand(NiyaMark & " niya")) & styleText(" · v" & NiyaVersion)
-  if 2 + visibleWidth(bannerTitle) + 5 + bannerSlogan.len <= bannerWidth:
-    banner.add("  " & bannerTitle & styleText("  —  " & bannerSlogan))
-  else:
-    banner.add("  " & bannerTitle)
-    banner.add(wrapAnsiText(styleText(bannerSlogan), bannerWidth, firstIndent = "    ", contIndent = "    "))
-  banner.add(wrapAnsiText(styleMuted("Use /login to configure a provider · /help for commands."),
-                   bannerWidth, firstIndent = "    ", contIndent = "    "))
-  banner.add("")
-  banner.add(bannerRow("Model", modelText))
-  banner.add(bannerRow("Resources", dotJoin(resources)))
-  banner.add(bannerRow("Shortcuts", dotJoin(["/model", "/help", "Tab complete", "Ctrl+J newline", "Esc stop"])))
-  banner.add(bannerRule)
-  banner.add("")
-  for d in rt.cfg.diagnostics & rt.mcpManager.diagnostics:
-    banner.add(wrapAnsiText(styleWarning("! " & d), bannerWidth, firstIndent = "  ", contIndent = "    "))
+  let banner = buildStartupBanner(rt, bannerCols)
 
   let ed = newInputEditor(
     workspaceRoot = rt.cfg.cwd,

@@ -1950,3 +1950,42 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     check validateCustomProviderParams("local", "openai-completions", "http://127.0.0.1:8000/v1", "qwen3-coder-plus", "") == ""
     check validateCustomProviderParams("proxy", "openai-completions", "https://api.example.com/v1", "qwen3-coder-plus", "sk-test") == ""
     check validateCustomProviderParams("proxy", "invalid-api", "https://api.example.com/v1", "m", "sk-test").len > 0
+
+  test "Startup banner uses Niya ◈ mark, unified slogan, full width, and key-aware shortcuts":
+    let tmp = getTempDir() / ("niya_banner_test_" & $nowUnixMs())
+    let agentDir = tmp / "agent"
+    createDir(agentDir)
+    defer: removeDir(tmp)
+
+    let cfg = loadConfigBundle(tmp, agentDir, projectTrusted = false, loadContext = false)
+    let reg = newProviderRegistry(cfg)
+    let (model, _) = reg.resolveModel(cfg, "openai/gpt-4o", "", "")
+    let sess = newSessionManager(tmp, tmp / "sessions", persist = false)
+    defer: sess.close()
+    let rt = newAgentRuntime(cfg, reg, newToolRegistry(DefaultBuiltInTools), nil, @[],
+      newSecurityPolicy(tmp, agentDir, smAuto), sess, model, tlOff)
+    rt.thinkingLevel = tlMedium
+    defer: rt.close()
+
+    # Without API key: shows warning and puts /login first in Shortcuts.
+    let noKeyLines = buildStartupBanner(rt, 100)
+    check visibleWidth(stripAnsi(noKeyLines[0])) == 99
+    let noKeyPlain = noKeyLines.mapIt(stripAnsi(it)).join("\n")
+    check "◈ Niya" in noKeyPlain
+    check "Coding agent written in Nim" in noKeyPlain
+    check "Use /login to configure" notin noKeyPlain
+    check "Workspace" in noKeyPlain
+    check "Model" in noKeyPlain
+    check "openai/gpt-4o:medium" in noKeyPlain
+    check "no key — run /login" in noKeyPlain
+    check "Runtime" in noKeyPlain
+    check "mode:auto" in noKeyPlain
+    check "Shortcuts" in noKeyPlain
+    check "/login · /resume · /model" in noKeyPlain
+
+    # With API key: shows ✓ and puts /resume first in Shortcuts.
+    rt.cliApiKey = "sk-fixture-test"
+    let readyPlain = buildStartupBanner(rt, 100).mapIt(stripAnsi(it)).join("\n")
+    check "openai/gpt-4o:medium ✓" in readyPlain
+    check "/resume · /model · /help" in readyPlain
+    check "sk-fixture-test" notin readyPlain

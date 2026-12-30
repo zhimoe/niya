@@ -1,5 +1,5 @@
-# Terminal symbols for Niya (strict 1-cell EAW=N aligned with Mote/Ris spec).
+# Terminal symbols for Niya (◈ brand mark + 8-dot Braille spinner).
 
 const
-  NiyaMark* = "✦"
+  NiyaMark* = "◈"
   ThinkingFrames* = ["⣾", "⣷", "⣯", "⣟", "⡿", "⢿", "⣻", "⣽"]

@@ -14,7 +14,7 @@ Niya 支持开放终端协议 Program Status Protocol（OSC 7501，由 Rex 提�
 | 轮次、shell 命令或凭据保存成功 | `done` |
 | 工作最终失败或达到用量、输出、时间等限制 | `error` |
 
-整个 run 可能包含多个模型回合和工具调用。`done` 和 `error` 由最终结果决定，用户开始新任务时才用下一条状态替换。普通 `/quit` 保留最后的终态，终端按自己的规则消除提示。根记录始终携带 `app=niya`，相同状态去重。上报只携带 Niya 内置的状态文案，审批细节、命令、路径、模型输出和凭据留在原有交互界面。[协议状态和记录寿命](https://www.superlogical.com/rex/docs/build/program-status#states)
+整个 run 可能包含多个模型回合和工具调用。`done` 和 `error` 由最终结果决定，用户开始新任务时才用下一条状态替换。普通 `/quit` 保留最后的终态，终端按自己的规则消除提示。根记录始终携带 `app=Niya`，相同状态去重。上报只携带 Niya 内置的状态文案，审批细节、命令、路径、模型输出和凭据留在原有交互界面。[协议状态和记录寿命](https://www.superlogical.com/rex/docs/build/program-status#states)
 
 ## 实现与兼容性
 

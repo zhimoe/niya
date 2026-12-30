@@ -6,8 +6,8 @@ import ../src/niya/[types, config, trust, tools, mcp, mcp_oauth, session, agent,
                     rewind, file_snapshots, storage_paths]
 
 suite "Mote & Ris Alignment":
-  test "8-dot clockwise Braille spinner and strict 1-cell glyph invariants":
-    check NiyaMark == "✦"
+  test "8-dot clockwise Braille spinner and brand glyph invariants":
+    check NiyaMark == "◈"
     check visibleWidth(NiyaMark) == 1
     check ThinkingFrames.len == 8
     check ThinkingFrames == ["⣾", "⣷", "⣯", "⣟", "⡿", "⢿", "⣻", "⣽"]
