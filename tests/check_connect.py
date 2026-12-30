@@ -1,4 +1,5 @@
 """Cross-process remote CLI and PTY checks using a loopback provider."""
+import http.server
 import json
 import os
 from pathlib import Path
@@ -80,6 +81,50 @@ def check_terminal(cmd, env, client_dir, root, url, sid):
         os.close(master)
 
 
+def check_mid_turn_resync(binary, env):
+    # A history gap can cover message_end while agent_end is still pending.
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            data = {
+                "/v1/capabilities": {"protocolVersion": 1, "features": ["updates"]},
+                "/v1/sessions/s/snapshot": {
+                    "session": {"instanceId": "i", "busy": self.server.started},
+                    "eventId": 600, "turnId": "t", "dialogs": [],
+                    "messages": [{"role": "assistant", "content": [{"type": "text", "text": "recovered"}]}]
+                    if self.server.started else []},
+                "/v1/sessions/s/prompt": {"eventId": 1, "turnId": "t"},
+                "/v1/sessions/s/updates?after=1": {"resync": True},
+                "/v1/sessions/s/updates?after=600": {
+                    "events": [{"type": "agent_end", "exitCode": 0}], "cursor": 601, "latest": 601},
+            }[self.path]
+            payload = json.dumps(data).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.server.started = True
+            self.do_GET()
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.started = False
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            proc = subprocess.run([binary, "connect", f"http://127.0.0.1:{server.server_port}",
+                                   "--session", "s", "-p", "test"], env=dict(env, NIYA_HTTP_TOKEN="test"),
+                                  text=True, capture_output=True, timeout=10)
+            assert proc.returncode == 0 and proc.stdout.strip() == "recovered", proc
+        finally:
+            server.shutdown()
+
+
 def main():
     binary = str(Path(sys.argv[1]).resolve())
     with tempfile.TemporaryDirectory() as tmp, Server(("127.0.0.1", 0), Provider) as provider:
@@ -94,6 +139,7 @@ def main():
             "api": "openai-completions", "models": [{"id": "http"}]}}}))
         env = {k: v for k, v in os.environ.items() if k.upper() not in
                {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NIYA_SESSION_DIR", "NIYA_HTTP_TOKEN"}}
+        check_mid_turn_resync(binary, env)
         process = subprocess.Popen([binary, "serve", "--port", "0", "--print-ready", "--no-mcp",
                                     "--agent-dir", str(agent), "--model", "local-test/http", "--api-key", "local"],
                                    cwd=workspace, env=env, stdout=subprocess.PIPE, text=True)
@@ -132,7 +178,8 @@ def main():
             image = root / "tiny.png"
             image.write_bytes(b"\x89PNG\r\n\x1a\n")
             assert run("--image", str(image)) == "image ok"
-            assert run("-p", "burst") == "x" * 540
+            burst = run("-p", "burst")
+            assert burst == "x" * 540, (len(burst), burst[:40])
             if os.name == "posix":
                 check_terminal(cmd, env, client_dir, root, url, sid)
                 run("--session", sid, "--cwd", str(client_dir), "-p", "wrong-root", code=1)

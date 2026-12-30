@@ -249,9 +249,12 @@ proc updates(r: Remote): bool =
       if r.jsonLines:
         writeAgentJson(%*{"type":"resync_required", "reason":"history_truncated"})
         writeAgentJson(snap)
+      # The snapshot may cover message_end but precede agent_end. Once
+      # restore advances the cursor, the completed message won't be replayed.
+      let messages = snap.requireArray("messages")
+      if messages.len > 0 and messages[messages.len - 1]{"role"}.getStr == "assistant":
+        r.finalText = messageText(messages[messages.len - 1])
       if snap{"lastRun","turnId"}.getStr == r.turnId:
-        for msg in snap.requireArray("messages"):
-          if msg{"role"}.getStr == "assistant": r.finalText = messageText(msg)
         r.event(snap["lastRun"])
         return false
       if not snap{"session","busy"}.getBool:
