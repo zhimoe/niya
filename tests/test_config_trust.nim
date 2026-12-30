@@ -547,8 +547,9 @@ suite "Config, Auth, Models, and Trust Security":
     check not afterPermit.needsConfirmation()
     check afterPermit.error.len == 0
     # Sensitive files inside ws2 (like .env) still require approval.
-    let envPermit = policy.beginFileMutation(ws2 / ".env", isEdit = false)
-    check envPermit.error.len > 0
+    var envPermit = policy.beginFileMutation(ws2 / ".env", isEdit = false)
+    check envPermit.needsConfirmation()
+    check policy.confirmFileMutation(envPermit).len > 0
 
   test "YOLO still enforces shell deny rules and protected configuration":
     let policy = newSecurityPolicy(getCurrentDir(), getCurrentDir() / "agent", smYolo)

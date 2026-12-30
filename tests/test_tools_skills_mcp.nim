@@ -462,6 +462,61 @@ suite "Tools, Agent Skills, Live Stdio MCP Server, and Clipboard":
     check readFile(first) == "first original\n"
     check readFile(second) == "second changed by editor\n"
 
+  test "Multi-file edit prechecks oldText before prompting with diff preview for sensitive and ask rules":
+    let root = createTempDir("niya-edit-precheck-approval-", "")
+    defer: removeDir(root)
+    let ws = root / "workspace"
+    createDir(ws)
+    let envFile = ws / ".env"
+    let cfgFile = ws / "app.conf"
+    writeFile(envFile, "MODE=dev\n")
+    writeFile(cfgFile, "workers=2\n")
+
+    var prompted: seq[tuple[action: PermissionAction, target, reason: string]] = @[]
+    var decision = pdAllow
+    let policy = newSecurityPolicy(ws, ws / ".agent", smAuto,
+      proc(action: PermissionAction, target, reason: string): PermissionDecision =
+        prompted.add((action, target, reason))
+        decision)
+    policy.rules.ask.add("edit(*app.conf)")
+    let ctx = ToolContext(cwd: ws, settings: defaultSettings(), security: policy)
+    let reg = newToolRegistry(DefaultBuiltInTools)
+
+    # A failing oldText match in the second file must reject before prompting for .env or app.conf.
+    let badOut = reg.invokeTool("edit", %*{"files": [
+      {"path": ".env", "edits": [{"oldText": "MODE=dev", "newText": "MODE=prod"}]},
+      {"path": "app.conf", "edits": [{"oldText": "missing-line", "newText": "workers=4"}]}
+    ]}, ctx)
+    check badOut.isError
+    check prompted.len == 0
+    check readFile(envFile) == "MODE=dev\n"
+    check readFile(cfgFile) == "workers=2\n"
+
+    # Session-wide allow is still rejected for one-time sensitive/ask approvals.
+    decision = pdAllowSession
+    let sessOut = reg.invokeTool("edit", %*{"files": [
+      {"path": ".env", "edits": [{"oldText": "MODE=dev", "newText": "MODE=prod"}]}
+    ]}, ctx)
+    check sessOut.isError
+    check "one-time approval" in collectText(sessOut.content)
+    check readFile(envFile) == "MODE=dev\n"
+
+    # Once all files match, approvals fire with unified diff previews.
+    prompted.setLen(0)
+    decision = pdAllow
+    let okOut = reg.invokeTool("edit", %*{"files": [
+      {"path": ".env", "edits": [{"oldText": "MODE=dev", "newText": "MODE=prod"}]},
+      {"path": "app.conf", "edits": [{"oldText": "workers=2", "newText": "workers=4"}]}
+    ]}, ctx)
+    check not okOut.isError
+    check prompted.len == 2
+    check prompted[0].action == paSensitiveFile
+    check "-MODE=dev" in prompted[0].reason and "+MODE=prod" in prompted[0].reason
+    check prompted[1].action == paFileEdit
+    check "-workers=2" in prompted[1].reason and "+workers=4" in prompted[1].reason
+    check readFile(envFile) == "MODE=prod\n"
+    check readFile(cfgFile) == "workers=4\n"
+
   test "Auto and YOLO file and shell policies enforce boundaries and reuse outside directory grants":
     let root = createTempDir("niya-auto-policy-", "")
     defer: removeDir(root)

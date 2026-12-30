@@ -697,7 +697,7 @@ proc execReadTool(args: JsonNode, ctx: ToolContext): ToolOutput =
   if trunc.truncated or lastShownLine < totalFileLines:
     let nextOffset = lastShownLine + 1
     outText.add("\n\n[Showing lines " & $offset1 & "-" & $lastShownLine & " of " & $totalFileLines &
-                ". Use offset=" & $nextOffset & " to read more.]")
+                ". Use offset=" & $nextOffset & " to continue, or use grep to jump directly to matching lines in large files.]")
     if jsonFile and clean.len <= 10 * 1024 * 1024:
       try:
         let parsedRoot = parseJson(clean)
@@ -2455,7 +2455,7 @@ proc registerBuiltInTools(reg: ToolRegistry, includePowerShell = defined(windows
       "Do not re-read a file immediately after editing or writing it just to verify — edit/write errors on failure and tracks file state.",
     snippet: "Make precise single- or multi-file edits with exact text replacement",
     guidelines: @[
-      "Read the target file before editing. Copy a short, unique oldText from the current file without using placeholders or line numbers.",
+      "Read the target file with read before editing — even if a traceback or command output already showed code lines. Copy a short, unique oldText from the current file without using placeholders or line numbers.",
       "Batch disjoint changes to one file (merging nearby overlapping edits), or use files for related atomic changes across multiple files.",
       "To insert after an existing line, use oldText=\"anchor\\n\" and newText=\"anchor\\nadded\\n\", with the actual line in place of anchor. To delete oldText, use an empty newText."
     ],

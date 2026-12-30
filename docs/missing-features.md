@@ -1,10 +1,6 @@
 # 未完成事项
 
-已支持的操作见[前端能力对照](architecture/interfaces.md)。这里区分已知问题、待验证场景和候选功能。候选项没有承诺发布版本。
-
-## 已知问题
-
-- **多文件 `edit` 审批体验**：对 `.env`/`.git` 与 `ask` 规则的审批发生在 `beginFileMutation` 阶段（早于 `oldText` 匹配预检且无 diff 预览）。
+已支持的操作见[前端能力对照](architecture/interfaces.md)。这里区分待验证场景和候选功能。候选项没有承诺发布版本。
 
 ## 验证缺口
 

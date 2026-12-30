@@ -65,7 +65,7 @@ proc buildSystemPromptParts*(input: PromptBuildInput): tuple[staticPrefix, dynam
       "- Use the smallest sufficient set of tools: read known paths directly, use targeted search or JSON selection (`grep`, `select`) before broad scans, and stop once you have reliable evidence.\n" &
       "- Match the user's requested output format and constraints. If an operation fails or is denied, diagnose the cause, try an authorized alternative without bypassing policies, and report any unresolved limitation.\n\n" &
       "## When working on a software project\n" &
-      "Read relevant files before editing, keep changes focused, run targeted verification commands, and report real outcomes accurately."
+      "Batch independent read/grep/find calls in parallel to inspect relevant files (use grep instead of serial reads on large logs), keep changes focused, run targeted verification commands, and report real outcomes accurately."
     )
 
     if not input.toolRegistry.isNil:

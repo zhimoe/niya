@@ -781,12 +781,12 @@ proc beginFileMutation*(policy: SecurityPolicy, targetPath: string, isEdit: bool
     if sensitive or ".git" in segments or ".git" in originalSegments or
         ProjectConfigDirName in segments or ProjectConfigDirName in originalSegments or
         (policy.agentDir.len > 0 and isPathWithinDir(policy.agentDir, path)):
-      result.error = policy.askOrDeny(paSensitiveFile, path,
-        if sensitive: why else: "Modifies protected Git or agent metadata")
+      result.action = paSensitiveFile
+      result.reason = if sensitive: why else: "Modifies protected Git or agent metadata"
       return
     if rule == prdAsk:
-      let action = if isEdit: paFileEdit else: paFileWrite
-      result.error = policy.askOrDeny(action, path, "Matched permission ask rule: " & matched)
+      result.action = if isEdit: paFileEdit else: paFileWrite
+      result.reason = "Matched permission ask rule: " & matched
       return
     if rule == prdAllow or policy.mode == smYolo:
       return
