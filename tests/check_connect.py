@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,9 @@ def check_terminal(cmd, env, client_dir, root, url, sid):
                             cwd=client_dir, stdin=slave, stdout=slave, stderr=slave)
     os.close(slave)
     output = bytearray()
+    # Strip only SGR styling. Keep cursor motion and alternate-screen exits
+    # observable, and match codes split between successive PTY reads.
+    sgr = re.compile(rb"\x1b\[[0-9;:]*m")
 
     def wait(text, timeout=8):
         if text in output:
@@ -39,6 +43,7 @@ def check_terminal(cmd, env, client_dir, root, url, sid):
                 if not data:
                     break
                 output.extend(data)
+                output[:] = sgr.sub(b"", output)
                 if text in output:
                     del output[:output.index(text) + len(text)]
                     return
@@ -113,7 +118,9 @@ def main():
             assert len(sessions) == 1, (sessions, list(agent.rglob("*.jsonl")), workspace, ready["workspace"])
             sid = sessions[0].get("sessionId", sessions[0].get("id"))
             assert sid, sessions
-            rows = [json.loads(line) for line in run("--session", sid, "-p", "permission", "--json").splitlines()]
+            # Isolate the denied turn so a PTY repaint cannot match its old
+            # tool summary and stop draining output before approval is sent.
+            rows = [json.loads(line) for line in run("-p", "permission", "--json").splitlines()]
             assert any(row["type"] == "dialog_resolved" and row["decision"] == "deny" for row in rows)
             assert rows[-1]["type"] == "agent_end"
             assert (root / "outside-http.txt").read_text() == "original\n"

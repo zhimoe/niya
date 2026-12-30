@@ -379,6 +379,8 @@ suite "Worktree isolation":
       check git("add", "file.txt").exitCode == 0
       check git("commit", "-qm", "base").exitCode == 0
 
+      # Make checkout bytes deterministic regardless of the runner’s Git defaults.
+      check git("config", "core.autocrlf", "false").exitCode == 0
       # A clean, committed worktree merges into the parent and is removed.
       let mergedWt = createWorktree(repo, agentDir, "session-m", "agent-m")
       check mergedWt.ok

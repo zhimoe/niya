@@ -1352,7 +1352,7 @@ suite "Provider SSE Streaming, Session Tree, and Multi-turn Agent Loop":
     # Non-forced compaction must trigger using reported tokens even though char estimate < keepRecentTokens.
     let compacted = rt.compactSession(force = false)
     check compacted.isSome
-    let summary = compacted.get
+    let summary = compacted.get.replace('\\', '/')
     check "src/a.nim" in summary
     check "src/b.nim" in summary
     check "src/preview_only.nim" notin summary

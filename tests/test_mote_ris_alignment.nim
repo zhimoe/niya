@@ -3,7 +3,7 @@
 import std/[json, options, os, sets, strutils, tables, tempfiles, unittest]
 import ../src/niya/[types, config, trust, tools, mcp, mcp_oauth, session, agent, brand,
                     terminal_io, editor, viewport, loopguard, goal, redaction, memory,
-                    rewind, file_snapshots]
+                    rewind, file_snapshots, storage_paths]
 
 suite "Mote & Ris Alignment":
   test "8-dot clockwise Braille spinner and strict 1-cell glyph invariants":
@@ -215,7 +215,7 @@ suite "Mote & Ris Alignment":
 
   test "apply_patch, delete_file, move_file, memory, scoped instructions, and rewind preview":
     let tmpDir = createTempDir("niya-align-tools-", "")
-    defer: removeDir(tmpDir)
+    defer: removeDir(storagePath(tmpDir))
     let agentDir = tmpDir / "agent"
     createDir(agentDir)
     let subDir = tmpDir / "pkg"
