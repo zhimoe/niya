@@ -1,6 +1,6 @@
 # Amber 终端配色
 
-Niya 默认使用 **Amber Dark**。在浅色终端中，用 `NIYA_THEME=light niya` 启动 **Amber Light**。PowerShell 中先执行 `$env:NIYA_THEME = "light"`，再启动 `niya`。主题在启动时读取。
+Niya 默认使用 **Amber Dark**。在浅色终端中，用 `NIYA_THEME=light niya` 启动 **Amber Light**。PowerShell 中先执行 `$env:NIYA_THEME = "light"`，再启动 `niya`。主题在启动时读取。色值和终端降级逻辑见 [amber_theme.nim](../../src/niya/amber_theme.nim)。
 
 | Token | Amber Dark | Amber Light | 界面用途 |
 | --- | --- | --- | --- |

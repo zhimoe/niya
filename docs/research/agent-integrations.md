@@ -2,7 +2,7 @@
 
 ## 浏览器控制与 agent-browser 访问
 
-Niya 使用独立安装的 `agent-browser` CLI 与技能（安装于 `~/.niya/agent/bin/agent-browser` 与 `~/.niya/agent/skills/agent-browser`）。访问控制参考 Pi Desk 最近提交的浏览器持久化与连接管理策略（`browser.go`），由 [`browser.nim`](../../src/niya/browser.nim) 统一实现：
+控制入口见[前端能力对照](../architecture/interfaces.md)。Niya 使用独立安装的 `agent-browser` CLI 与技能（安装于 `~/.niya/agent/bin/agent-browser` 与 `~/.niya/agent/skills/agent-browser`）。访问控制参考 Pi Desk 的浏览器持久化与连接管理策略（`browser.go`），由 [`browser.nim`](../../src/niya/browser.nim) 统一实现：
 
 - **环境注入**：模型 `bash`/`powershell` 工具、后台 Shell 任务与用户 `!` 命令在原有环境中追加 `AGENT_BROWSER_*`、`AGENT_BROWSER_SKILLS_DIR`（目录存在时），并将 `<agent-dir>/bin` 前置到 `PATH`。子 Agent 继承同一套 Shell 环境。
 - **模式**：默认 `auto-connect` 设置 `AGENT_BROWSER_AUTO_CONNECT=1` 与 `AGENT_BROWSER_PIN_TAB=1`，复用用户已登录的 Chrome/Edge 并用严格 tab pinning 避免干扰其他标签页；`profile` 在专用登录窗口关闭时设置 `AGENT_BROWSER_PROFILE`（默认 `<agent-dir>/browser-profile`），窗口打开时改用 `AGENT_BROWSER_CDP=19222` 与 `AGENT_BROWSER_PIN_TAB=1`，避免 Chrome SingletonLock 冲突；`cdp` 连接显式 target（默认端口 9222）；`isolated` 不设置持久化目标，可配合 `headed` 启动临时浏览器。

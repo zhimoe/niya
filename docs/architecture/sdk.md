@@ -1,6 +1,6 @@
 # Embedding Niya
 
-`src/niya/sdk.nim` is the supported embedding API. It runs without a TTY, does not import the TUI, and keeps each `NiyaAgent` independent. Internal modules such as `agent.nim`, `session.nim`, and `provider.nim` are implementation details; their APIs may change.
+[src/niya/sdk.nim](../../src/niya/sdk.nim) is the supported embedding API. It runs without a TTY, does not import the TUI, and keeps each `NiyaAgent` independent. Internal modules such as `agent.nim`, `session.nim`, and `provider.nim` are implementation details; their APIs may change.
 
 ## Example
 
@@ -79,7 +79,7 @@ let result = agent.rewind(entryId, files = true, force = false)
 
 Use `sessionId()` and `sessionPath()` to identify the open session. `searchSessions(query, allWorkspaces = false)` limits history searches to its workspace. `securityMode()` reads the permission mode and `setSecurityMode(mode)` changes it.
 
-Enter read-only planning with `setPlanMode(true)`. Use `planMode()` and `plan()` to inspect the current draft. `approvePlan()` returns the approved text, version and prompt. `handoffPlan(notes)` creates a new session with a handoff prompt.
+Enter read-only planning with `setPlanMode(true)`. This disables `edit` (including previews) and `tool_search`. Use `planMode()` and `plan()` to inspect the current draft. `approvePlan()` returns the approved text, version and prompt. `handoffPlan(notes)` creates a new session with a handoff prompt.
 
 `startShellTask(command)` returns the ID accepted by `readShellTaskLog(id)` and `stopShellTask(id)`. Use `listShellTasks()` for status. Completed subagent worktrees support `mergeAgentWorktree(id)` and `discardAgentWorktree(id)`. `askSideQuestion(question)` runs a separate question against session context.
 

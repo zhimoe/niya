@@ -1,5 +1,7 @@
 # Windows 控制台兼容性
 
+[原生控制台回归](../../tests/check_windows_console.py)覆盖自动化输入路径。分包粘贴的限制见[已知问题](../missing-features.md#已知问题)。
+
 ## CMD 中文输入与回退
 
 传统 CMD 可能没有 `TERM`。Niya 根据 `GetConsoleMode` 和启用虚拟终端输出的结果选择全屏。管道、文件和 `NUL` 走非交互入口。全屏帧提交后会把原生控制台光标移到实际的输入单元格，供 IME 放置候选窗口。退出时先刷新输出，再恢复原有代码页和输出模式。 [终端输入实现](../../src/niya/terminal_io.nim) · [TUI 渲染约定](../conventions/tui-rendering.md)

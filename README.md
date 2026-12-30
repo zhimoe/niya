@@ -4,7 +4,9 @@
   <img src="brand/web/logo-transparent-512.png" alt="Niya fox logo" width="112" height="112" />
 </p>
 
-**A fast, single-binary coding agent written in Nim — with zero external Nimble dependencies, OS-level sandboxing, crash-safe file rewind, and a built-in headless HTTP/SSE server.**
+**Niya is a terminal coding agent written in Nim. Run it interactively, automate a task, or embed the runtime in your application.**
+
+[Quick start](#quick-start) · [Interface comparison](docs/architecture/interfaces.md) · [Documentation](docs/README.md) · [Development](AGENTS.md)
 
 [![Nim](https://img.shields.io/badge/Nim-2.4%2B%20(--mm%3Ayrc)-FFE953?logo=nim&logoColor=111)](https://nim-lang.org/)
 [![Dependencies](https://img.shields.io/badge/Nimble%20deps-zero-2ea44f)](#build-from-source)
@@ -21,10 +23,10 @@ Niya is a multi-interface coding agent runtime built for terminal workflows, edi
 
 | Mode | Invocation | Use Case |
 | --- | --- | --- |
-| **Interactive TUI** | `niya` / `niya --no-alt-screen` | Diff-buffered fullscreen terminal UI with streaming Markdown, diffs, `/search`, `/rewind`, and mouse copy |
+| **Interactive TUI** | `niya` / `niya --no-alt-screen` | Fullscreen by default, inline with `--no-alt-screen` |
 | **Headless CLI** | `niya -p "..."` / `niya --mode json` | One-shot scripting and structured JSONL event streams with deterministic exit codes |
 | **JSONL RPC** | `niya rpc` | Bidirectional stdin/stdout control protocol with live steering, follow-ups, tree inspection, and rewind |
-| **Editor ACP** | `niya acp` | Native Agent Client Protocol v1/v2 server over stdio (tested with Zed) |
+| **Editor ACP** | `niya acp` | Native Agent Client Protocol v1/v2 server over stdio |
 | **HTTP + SSE API** | `niya serve --port 4096` | Authenticated local HTTP API with per-session worker threads, SSE replay (`Last-Event-ID`), and interactive approval dialogs |
 | **Remote terminal** | `niya connect http://127.0.0.1:4096` | Attach to the server in a fullscreen TUI or use `-p` / `--json` in scripts |
 | **Nim SDK** | `import niya/sdk` | In-process [embedding API](docs/architecture/sdk.md) driving the full runtime without a TTY |
@@ -35,13 +37,13 @@ Niya is a multi-interface coding agent runtime built for terminal workflows, edi
 
 ### Install a Prebuilt Release
 
-macOS 11+ (Intel, or Apple Silicon with Rosetta 2) and Linux x64:
+For macOS 11+ (Intel, or Apple Silicon with Rosetta 2) and Linux x64, run the installer below. On Windows, extract the [x64 zip](https://github.com/zhimoe/niya/releases) and keep its files together.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/zhimoe/niya/main/install.sh | sh
 ```
 
-The installer downloads the latest GitHub release, verifies it against the published `SHA256SUMS`, and installs `niya` to `~/.local/bin`. Set `NIYA_INSTALL_DIR` to choose another directory, or pin a version with `NIYA_VERSION=0.8.6`. Windows users can use the zip package below.
+The installer downloads the latest GitHub release, verifies it against the published `SHA256SUMS`, and installs `niya` to `~/.local/bin`. Set `NIYA_INSTALL_DIR` to choose another directory, or pin a version with `NIYA_VERSION=0.8.6`. Add the install directory to `PATH`.
 
 ### Build from Source
 
@@ -49,38 +51,37 @@ Requires **Nim 2.4.0+** (tested on **Nim 2.4.2**, using `--mm:yrc` for thread-sa
 
 ```sh
 nim c -d:release -o:niya src/niya.nim
-./niya
+niya --version
 ```
 
 ### Configure Credentials & Run
 
-Niya reads configuration from `~/.niya/agent` by default (`%USERPROFILE%\.niya\agent` on Windows). Use `NIYA_AGENT_DIR` or `--agent-dir <path>` to change it. Existing installations should review the [migration guide and server boundaries](docs/architecture/dual-mode.md) before upgrading. Project configuration now lives in `.niya/`.
+Niya reads configuration from `~/.niya/agent` by default (`%USERPROFILE%\.niya\agent` on Windows). Use `NIYA_AGENT_DIR` or `--agent-dir <path>` to change it. Existing installations should review the [migration guide and server boundaries](docs/architecture/dual-mode.md) before upgrading. Project configuration lives in `.niya/`. The examples use `niya` on `PATH`. For a local build, use `./niya` or `.\niya.exe`.
 
 ```sh
-# Store a provider API key atomically with 0600 permissions (or use /login inside the TUI)
-./niya auth login anthropic
-./niya auth status anthropic --json
+# Sign in, inspect available models, then start a session
+niya auth login anthropic
+niya --list-models
+niya
 
-# Configure a new OpenAI-compatible endpoint and save the default model
-./niya login local --base-url http://127.0.0.1:8080/v1 --model coder --thinking high
+# One-shot prompt referencing a workspace file
+niya -p "Summarize @src/niya/agent.nim"
+```
 
-# Interactive session with explicit model & reasoning effort
-./niya -m anthropic/claude-sonnet-5-5:high
+For a custom OpenAI-compatible endpoint, run `niya login local --base-url http://127.0.0.1:8080/v1 --model coder` with your endpoint and model ID. To validate a response against an existing schema, run `niya -p "Return repo stats" --output-schema schema.json --output-file out.json --max-cost 0.50 --timeout 120`.
 
-# One-shot prompt referencing a workspace file, or validated JSON output with cost/time budgets
-./niya -p "Summarize @src/niya/agent.nim"
-./niya -p "Return repo stats" --output-schema schema.json --output-file out.json --max-cost 0.50 --timeout 120
-
+```sh
 # Environment diagnostics & shell autocompletion
-./niya doctor
-./niya completions zsh > ~/.zsh/completions/_niya
+niya doctor
+mkdir -p ~/.zsh/completions
+niya completions zsh > ~/.zsh/completions/_niya
 
 # Structured JSONL stream or bidirectional RPC
-./niya --mode json "List files in src/"
-./niya --mode rpc
+niya --mode json "List files in src/"
+niya --mode rpc
 
 # Set an optional cap on agent turns per run
-./niya --max-turns 24 -p "Fix failing unit tests"
+niya --max-turns 24 -p "Fix failing unit tests"
 ```
 
 ### Binary Packages
@@ -116,7 +117,7 @@ Verify an extracted package with `./niya --version` (`.\niya.exe --version` in P
 - **Unicode-Accurate Layout:** Unified grapheme-cluster display width across `visibleWidth`, `truncateVisible`, `wrapAnsiText`, and mouse cell selection (CJK, combining marks, ZWJ sequences, skin-tone modifiers, `FE0F`, and flags).
 - **Streaming Markdown & Diffs:** Incremental Markdown, syntax-highlighted code blocks, GFM tables, and unified diffs without dropping mid-stream content in fullscreen mode.
 - **Rich Multiline Editor:** History search (`Ctrl+R`), slash-command & symlink-safe `@file` completion, `$VISUAL`/`$EDITOR` editing (`Ctrl+G`) via `0600` temporary files, bracketed paste collapsing, live steering (`Enter`), follow-up queueing (`Alt+Enter` / `Ctrl+Q` on Windows, configurable via `app.message.followUp` in `~/.niya/agent/keybindings.json`), and interrupt-without-losing-draft (`Esc`).
-- **Plan Mode, Review & Collapsible Logs:** Use `/plan [task|approve|off]` to draft and approve a plan with read-only tools (plus `edit` restricted to `preview: true` dry runs). Drafts capture only clean final replies (`srStop` with no tool calls) and clear on session switch or exit, so a later `/review [base-ref]` or aborted turn cannot overwrite them. Use `/expand` to toggle truncated tool output.
+- **Plan Mode, Review & Collapsible Logs:** Use `/plan [task|approve|off]` to draft and approve a plan with read-only tools (`edit` and `tool_search` are disabled, including edit previews). Drafts capture only clean final replies (`srStop` with no tool calls) and belong to the active session, so a later `/review [base-ref]` or aborted turn cannot overwrite them. Use `/expand` to toggle truncated tool output.
 - **Image Attachments:** Drag PNG, JPEG, GIF or WebP files into the fullscreen prompt from a terminal that inserts the dropped paths as text. Use `Ctrl+V` or `/paste` to attach a clipboard PNG. Press `Ctrl+O` to expand the draft image list, move with the arrow keys, and remove the selected image with Delete or Backspace. Install `chafa` for thumbnails in color terminals. Without draft images, `Ctrl+O` toggles transcript details.
 - **Optional Post-Edit LSP Diagnostics:** Enable `"lsp": {"enabled": true}` in `~/.niya/agent/settings.json` to lazily start configured/detected stdio language servers (`nimlangserver`, `typescript-language-server`, `pyright-langserver`, `gopls`, `rust-analyzer`) and feed post-edit compiler/type diagnostics back to the model.
 - **Runtime status.** `/status` shows the session directory, context usage, token counts and process memory.
@@ -160,16 +161,20 @@ command = "niya"
 - **Persistent Usage Accounting:** Tracks and restores token/cost usage across assistant turns, context compaction, Goal verifier checks, and subagents across session reloads.
 - **Rewind & Recovery:** Eligible `write`/`edit` mutations record before/after snapshots beside a persisted session (`<session>.jsonl.files/`). The per-file snapshot limit is 8 MiB for each version. Interrupted multi-file rewinds preserve a recovery journal instead of half-moving the conversation branch.
 
-```sh
+Use `niya log` to find an entry ID. Preview the rewind with `--dry-run` before restoring files. The following lines show command syntax.
+
+```text
 niya log                                  # inspect the session tree
 niya rewind <entry-id>                    # restore branch + tracked files
 niya rewind <entry-id> --dry-run          # preview restored/deleted files
 niya rewind <entry-id> --no-files         # move conversation branch only
 niya rewind <entry-id> --force            # overwrite user-modified files too
 niya rewind recover status                # inspect a pending recovery journal
-niya checkpoint export <session> <dir>    # portable session + redacted snapshots
+niya checkpoint export <session> <dir>    # export session and eligible snapshots
 niya checkpoint import <dir>              # resume in another workspace/machine
 ```
+
+Checkpoint export redacts known secrets in session text and skips matching snapshot blobs. Other blobs retain their original bytes. Review the bundle before sharing it.
 
 Inside the TUI, `/tree`, `/rewind`, `/fork`, `/resume`, and `/compact` expose the same branch engine.
 
@@ -191,7 +196,7 @@ output_schema: ./schemas/review.json
 You review; you never edit. Quote the lines you rely on.
 ```
 
-- **Goal Mode (`--goal "<condition>"` / `/goal`):** Runs a zero-tool verifier with recent tool/file evidence and workspace diffs before completing a run; failed checks feed structured feedback back into the loop until satisfied. Available in TUI, CLI, RPC, HTTP, ACP, and SDK. See [Goal mode](docs/architecture/goal-mode.md).
+- **Goal Mode (`--goal "<condition>"` / `/goal`):** Runs a zero-tool verifier with recent tool/file evidence and workspace diffs before completing a run; failed checks feed structured feedback back into the loop until satisfied or a configured limit is reached. Available in TUI, CLI, RPC, HTTP, ACP, and SDK. See [Goal mode](docs/architecture/goal-mode.md).
 - **Lifecycle Hooks:** Shell commands at `user_prompt`, `before_tool`, `after_tool`, and `stop` that receive JSON on stdin and `NIYA_HOOK_*` variables, execute under the active sandbox without inheriting API keys, and obey redaction/taint rules. Project hooks require user opt-in (`hooks.allowProject`). See [Hooks](docs/architecture/hooks.md).
 - **MCP (stdio & Streamable HTTP + OAuth):** Manage servers with `niya mcp list|add|remove|login|logout|reconnect|enable|disable` (and `/mcp` in the TUI). Supports OAuth discovery, dynamic client registration, per-tool enable/disable, deferred tool discovery (`tool_search`), resource reads and resource templates (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`), and lazy startup (`"lazy": true` in `mcp.json` or `niya mcp add --lazy`; connects on the first `tool_search` or resource request). Server `notifications/tools/list_changed` notifications refresh `tools/list` and update the tool registry for the next model turn, and MCP `structuredContent` results are preserved as JSON alongside text content. For example, `pi-web-access` (Node ≥ 22.19) exposes web search and page fetch through `npx -y pi-web-access` with `exposure: "direct"`; see the [integration note](docs/research/agent-integrations.md#pi-web-access-mcp网页检索与抓取). Stdio MCP servers inherit the active sandbox, so network-dependent servers need an unsandboxed run or an HTTP MCP endpoint.
 - **Browser automation (`agent-browser`):** Niya injects the `AGENT_BROWSER_*` environment, `AGENT_BROWSER_SKILLS_DIR` (when present), and `<agent-dir>/bin` on `PATH` into model `bash`/`powershell` calls, background shell tasks, and `!` shell commands so the shared `agent-browser` CLI and skill work without manual setup. Configure user-scoped `browser` in `~/.niya/agent/settings.json` (`mode`: `auto-connect` default, `profile`, `cdp`, or `isolated`; `headed`, `cdp`, `profileDir`, `executablePath`). `auto-connect` reuses the running Chrome/Edge login through remote debugging with strict tab pinning; `profile` uses `~/.niya/agent/browser-profile`, switching to CDP port `19222` while a dedicated login window is open; `isolated` runs an ephemeral browser. `niya doctor` reports browser readiness, and RPC/HTTP/SDK expose status, config, login, connect, reset, and debug controls. Browser automation requires an unsandboxed run (`--sandbox off`, the default) because OS sandboxes deny network access and mask `$HOME`. See [browser integration notes](docs/research/agent-integrations.md#浏览器控制与-agent-browser-访问).
@@ -203,20 +208,27 @@ See [Desktop Host API v1](docs/architecture/desktop-host-api.md) for `--print-re
 ```sh
 # Start local API server (binds 127.0.0.1 by default, prints random Bearer token)
 niya serve --port 4096
-
-# In another terminal, set NIYA_HTTP_TOKEN to the server token or use --token-file.
-niya connect http://127.0.0.1:4096
-niya connect http://127.0.0.1:4096 --list
-niya connect http://127.0.0.1:4096 --session <id> -p "Summarize this session"
-
-# Create session, run a prompt, and stream SSE events
-curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:4096/v1/sessions \
-  -d '{"cwd":"/path/to/project"}'
-curl -H "Authorization: Bearer $TOKEN" \
-  http://127.0.0.1:4096/v1/sessions/<id>/prompt -d '{"text":"Fix the test"}'
-curl -H "Authorization: Bearer $TOKEN" \
-  http://127.0.0.1:4096/v1/sessions/<id>/events
 ```
+
+In another terminal, set `NIYA_HTTP_TOKEN` to the server token. Use the remote client or the HTTP API below. The HTTP example uses Python 3 to extract the session ID.
+
+```sh
+niya connect http://127.0.0.1:4096 --list
+niya connect http://127.0.0.1:4096
+```
+
+```sh
+api=http://127.0.0.1:4096/v1
+auth="Authorization: Bearer ${NIYA_HTTP_TOKEN:?Set the server token first}"
+id=$(curl -fsS -H "$auth" -H 'Content-Type: application/json' -d '{}' "$api/sessions" |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["sessionId"])')
+session="$api/sessions/${id:?Session creation failed}"
+curl -fsS -H "$auth" -H 'Content-Type: application/json' \
+  -d '{"text":"Summarize the project"}' "$session/prompt"
+curl -fsSN -H "$auth" "$session/events"
+```
+
+The event stream stays open. Stop curl with Ctrl+C. To release an idle session, run `curl -fsS -H "$auth" -X POST "$session/close"`.
 
 In the remote TUI, use `/detach` to leave a turn running and `/close` to release an idle session. Press Esc to cancel. Sending text while busy steers the turn. Use `/followup` to queue work. The server owns tool execution, the model, MCP connections and workspace. See the [remote guide](docs/architecture/dual-mode.md) for session ownership, images, approvals and recovery.
 
@@ -245,25 +257,13 @@ Print (`-p`) and JSONL (`--mode json`) runs use the process exit codes below. In
 ## Testing & Verification
 
 ```sh
-# Build release binary and run full Nim unit & integration test suite
-nimble test
-
-# Type-check the embedding SDK example
-nim check --hints:off examples/embed_niya.nim
-
-# Run Python PTY, protocol, HTTP/SSE, subagent, and goal/hooks regression suites (macOS / Linux)
-python3 tests/check_tui_scroll.py "$PWD/niya"
-python3 tests/check_tui_rewind.py "$PWD/niya"
-python3 tests/check_acp.py "$PWD/niya"
-python3 tests/check_http.py "$PWD/niya"
-python3 tests/check_browser.py "$PWD/niya"
-python3 tests/check_cross_process_tasks.py "$PWD/niya"
-python3 tests/check_subagents.py "$PWD/niya"
-python3 tests/check_subagent_advanced.py "$PWD/niya"
-python3 tests/check_goal_hooks.py "$PWD/niya"
+nim check --hints:off --styleCheck:error src/niya.nim
+python3 scripts/check_repo_hygiene.py
+nimble unit   # Fast checks without rebuilding the CLI
+nimble test   # Release build, unit tests and integration tests
 ```
 
----
+See [AGENTS.md](AGENTS.md) for SDK checks, platform-specific tests and optional integrations. The [CI workflow](.github/workflows/ci.yml) defines the automated matrix.
 
 ## Documentation
 
@@ -272,8 +272,8 @@ python3 tests/check_goal_hooks.py "$PWD/niya"
 - [Architecture overview](docs/architecture/README.md) — module boundaries and runtime lifecycle
 - [Embedding SDK](docs/architecture/sdk.md) — driving Niya from Nim code
 - [Transcript safety](docs/architecture/transcript-safety.md) · [Hooks](docs/architecture/hooks.md) · [Goal mode](docs/architecture/goal-mode.md)
-- [TUI rendering conventions](docs/lessons/tui-rendering.md) · [Runtime defect lessons](docs/lessons/runtime-defects.md) · [Release checks](docs/lessons/release-checks.md)
-- [Missing features & gaps](docs/missing-features.md)
+- [TUI rendering conventions](docs/conventions/tui-rendering.md) · [TUI troubleshooting](docs/lessons/tui-rendering.md) · [Runtime defect lessons](docs/lessons/runtime-defects.md) · [Release checks](docs/lessons/release-checks.md)
+- [Open issues and validation gaps](docs/missing-features.md)
 
 ## License
 

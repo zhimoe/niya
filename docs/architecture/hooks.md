@@ -131,6 +131,8 @@ NIYA_MESSAGE
 
 ## 测试
 
+[实现](../../src/niya/hooks.nim) · [单元测试](../../tests/test_hooks.nim) · [端到端验证](../../tests/check_goal_hooks.py)
+
 - `user_prompt` 阻断与 context。
 - `before_tool` 拒绝危险命令，正常命令不受影响。
 - `after_tool` append/replace 对模型和 transcript 一致。

@@ -1,6 +1,6 @@
 # TUI 渲染实现调研
 
-以下为 Niya 排查滚动与闪烁问题时对 Rust、Go 和 TypeScript 终端库的实现对照。实测复现及帧数见 [TUI 渲染踩坑记录](../lessons/tui-rendering.md)。
+实现与验收以 [Niya 渲染约定](../conventions/tui-rendering.md)为准。以下为 Niya 排查滚动与闪烁问题时对 Rust、Go 和 TypeScript 终端库的实现对照。实测复现及帧数见 [TUI 渲染踩坑记录](../lessons/tui-rendering.md)。
 
 | 实现 | 如何控制绘制 | 对 Niya 的启发 |
 | --- | --- | --- |

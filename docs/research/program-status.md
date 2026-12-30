@@ -22,7 +22,7 @@ Niya 支持开放终端协议 Program Status Protocol（OSC 7501，由 Rex 提�
 
 [`tui.nim`](../../src/niya/tui.nim) 中，全屏从 `TurnRunner` 获取最终回复，行内从 `runPrompt` 获取最终回复。两条路径共用审批和提问回调中的等待上报。Herdr 继续走独立状态出口。[后台轮次结果](../../src/niya/turn_runner.nim)
 
-tmux 3.8 的本地传输探针中，外层 PTY 只有在启用 `allow-passthrough` 且使用 tmux DCS 封装时收到 OSC。当前优先支持终端直连。后续可以在独立改动中实现多路复用器透传、MCP OAuth 等待和后台子 Agent 记录。[tmux 透传说明](https://man.openbsd.org/tmux#allow-passthrough) · [协议的子记录](https://www.superlogical.com/rex/docs/build/program-status#records-and-ids)
+tmux 3.8 的本地传输探针中，外层 PTY 只有在启用 `allow-passthrough` 且使用 tmux DCS 封装时收到 OSC。当前优先支持终端直连。扩展方向见[未完成事项](../missing-features.md)。[tmux 透传说明](https://man.openbsd.org/tmux#allow-passthrough) · [协议的子记录](https://www.superlogical.com/rex/docs/build/program-status#records-and-ids)
 
 ## Rex 验收
 

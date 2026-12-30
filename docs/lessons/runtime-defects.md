@@ -37,8 +37,8 @@
 - **回归**：[trust.nim](../../src/niya/trust.nim) · [tools.nim](../../src/niya/tools.nim) · [test_config_trust.nim](../../tests/test_config_trust.nim) · [test_tools_skills_mcp.nim](../../tests/test_tools_skills_mcp.nim)
 
 ### Plan Mode 草案误捕获、跨会话残留与只读绕过
-- **根因**：Plan Mode 每轮只要有非空文本（含调工具前旁白、中断/报错半截文本）就覆盖 `lastPlanText` 并自增版本；切会话或退出 Plan Mode 从未清理旧草案；`PlanReadOnlyTools` 含 `tool_search` 却不含 `edit`，导致既可借 `tool_search` 激活写类 MCP，又无法调用 `edit(preview=true)`；`/reload` 替换 `toolRegistry` 后破坏只读限制。
-- **不变量**：仅在 `srStop` 且无工具调用时捕获计划草案；`enterPlanMode`/`exitPlanMode`/`restoreSessionState` 统一清空草案；`PlanReadOnlyTools` 包含 `edit`（仅允许 `preview=true`）并排除 `tool_search`；`tool_search` 在只读模式下拒绝激活外部工具；`/reload` 后调用 `reapplyPlanMode()`。
+- **根因**：Plan Mode 每轮只要有非空文本（含调工具前旁白、中断/报错半截文本）就覆盖 `lastPlanText` 并自增版本；切会话或退出 Plan Mode 从未清理旧草案；`PlanReadOnlyTools` 曾允许借 `tool_search` 激活写类 MCP；`/reload` 替换 `toolRegistry` 后破坏只读限制。
+- **不变量**：仅在 `srStop` 且无工具调用时捕获计划草案；退出规划时清空草案，切换会话时仅恢复目标会话自己的活动草案；`PlanReadOnlyTools` 排除 `edit`（包括预览）和 `tool_search`；`tool_search` 在只读模式下拒绝激活外部工具；`/reload` 后调用 `reapplyPlanMode()`。
 - **回归**：[agent.nim](../../src/niya/agent.nim) · [tools.nim](../../src/niya/tools.nim) · [test_provider_agent.nim](../../tests/test_provider_agent.nim)
 
 ## 3. 上下文、子 Agent 协议、工具输出与计费

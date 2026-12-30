@@ -1,5 +1,7 @@
 # Niya 全仓工程审计报告（2026-12-29）
 
+> 本文是修复前的历史快照。请按编号查阅[整改结果](docs/lessons/repo-audit-2026-12-29-results.md)，当前待办见[未完成事项](docs/missing-features.md)。
+
 > 审计模式：**只读审计（未修改任何既有源码/配置/测试）**。基于 `HEAD = 3025932` 及当前工作区磁盘状态（含未提交的 39 个修改文件与 5 个未跟踪文件：`src/niya/remote.nim`、`tests/check_connect.py`、`tests/check_independent_home.py`、`docs/architecture/dual-mode.md`、`docs/conventions/tui-activity-spec.md`）。
 
 ## 系统核心架构与边界（3 句话复述）

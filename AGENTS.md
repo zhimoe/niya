@@ -1,18 +1,20 @@
 # Niya 开发指南
 
-Niya 是基于 Nim（`>= 2.4.0`，`--mm:yrc`、`--threads:on`、`-d:ssl`）开发的终端 Agent CLI，提供全屏 TUI、stdio RPC、ACP、本地 HTTP/SSE 服务与 Nim SDK，需同时兼容 macOS、Linux 与 Windows 原生控制台。
+Niya 是基于 Nim（`>= 2.4.0`，`--mm:yrc`、`--threads:on`、`-d:ssl`）开发的终端 Agent CLI，提供全屏与行内 TUI、远端客户端 `connect`、stdio RPC、ACP、本地 HTTP/SSE 服务与 Nim SDK，需同时兼容 macOS、Linux 与 Windows 原生控制台。
 
 ## 常用命令
 
-以下均在仓库根目录运行，与 [CI 配置](.github/workflows/ci.yml) 一致：
+在仓库根目录执行。自动运行范围见 [CI 配置](.github/workflows/ci.yml)。快速单测、浏览器和跨进程任务脚本可在本地单独运行。
 
 - 静态与命名风格检查（CI 必检）：`nim check --hints:off --styleCheck:error src/niya.nim`
+- SDK 与测试入口（CI 必检）：`nim check --hints:off --styleCheck:error src/niya/sdk.nim`、`nim check --hints:off --styleCheck:error tests/test_all.nim`。非 Windows 另跑 `sh -n install.sh`。
 - 嵌入 SDK 示例检查：`nim check --hints:off --styleCheck:error examples/embed_niya.nim`
 - 快速单测：`nimble unit`。模块依赖、测试注册与资源回收检查：`python3 scripts/check_repo_hygiene.py`。
 - 构建发布二进制：`nim c -d:release -o:niya src/niya.nim`（或 `nimble build`）
 - 完整构建并运行单元测试与集成测试：`nimble test`
 - 发布版本：先同步 `src/niya/release_info.nim`，再推送 `vX.Y.Z` 标签。标签会触发 [Release 工作流](.github/workflows/release.yml)，自动构建 macOS / Linux / Windows x64 包、生成 `SHA256SUMS` 并发布 GitHub Release。已有标签可在 Actions 中手动输入标签补发。安装脚本为 [install.sh](install.sh)。
 - 按改动面运行 Python 端到端 / PTY 回归（需先构建可执行文件）：
+  - 配置目录隔离与远端连接（全平台）：`python3 tests/check_independent_home.py "$PWD/niya"`、`python3 tests/check_connect.py "$PWD/niya"`。
   - TUI 滚动、鼠标与拖选（macOS/Linux）：`python3 tests/check_tui_scroll.py "$PWD/niya"`
   - TUI 文件回退（macOS/Linux）：`python3 tests/check_tui_rewind.py "$PWD/niya"`
   - TUI 文件链接与预览面板（macOS/Linux）：`python3 tests/check_tui_preview.py "$PWD/niya"`
@@ -27,6 +29,8 @@ Niya 是基于 Nim（`>= 2.4.0`，`--mm:yrc`、`--threads:on`、`-d:ssl`）开�
 
 修改对应模块前，先阅读相关文档，避免重复踩坑或破坏既有不变量：
 
+- [文档索引](docs/README.md)汇总现行约定和历史记录。新增未完成事项合并到[统一清单](docs/missing-features.md)，完成后移除对应条目。
+- 修改配置迁移、远端连接或 HTTP/SSE 前，查阅[双模运行与迁移](docs/architecture/dual-mode.md)、[宿主 API](docs/architecture/desktop-host-api.md)和[前端能力对照](docs/architecture/interfaces.md)。
 - 整体架构、入口与模块职责：[架构文档](docs/architecture/README.md)
 - **修改 TUI 渲染、视口滚动、鼠标/键盘输入、宽字符或 ANSI 处理**（`tui.nim`、`tui_dock.nim`、`viewport.nim`、`terminal_io.nim`、`editor.nim`、`markdown.nim`）：必读 [TUI 渲染约定](docs/conventions/tui-rendering.md)，并参考 [TUI 渲染踩坑记录](docs/lessons/tui-rendering.md)
 - **修改并发、子 Agent、worktree、权限/沙箱、文件写入、上下文压缩、Plan Mode 或 Provider**：必读 [运行时与安全历史缺陷](docs/lessons/runtime-defects.md)

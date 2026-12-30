@@ -121,6 +121,8 @@ Verifier 是一个**无工具、单次调用**的模型请求：
 
 ## 测试
 
+[实现](../../src/niya/goal.nim) · [单元测试](../../tests/test_goal.nim) · [端到端验证](../../tests/check_goal_hooks.py)
+
 - goal 写入/读取/取消/恢复；sidecar 不改变 Pi JSONL。
 - 满足后退役，不继续。
 - 不满足时带 feedback 继续，达到上限停止。

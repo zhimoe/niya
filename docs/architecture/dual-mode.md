@@ -56,7 +56,7 @@ niya connect http://127.0.0.1:4096 -p "分析截图" --image ./screen.png
 - 不指定 ID 时创建会话。指定 ID 时优先附着到打开的会话，否则按工作区重新打开。用 --cwd 指定服务端目录。--list 查询当前工作区历史。打印模式会尝试关闭自己打开且已空闲的会话，附着到已有会话则保留。TUI 退出或 /detach 后服务继续运行并占用会话槽；用 /close 关闭空闲会话。
 - 远端输入不会执行客户端 Shell 或展开本地 @file。--image 明确选择要发送的本地图片，可重复指定，包含 Base64 的整个请求限 8 MiB。通过管道输入时读取提示文本。-p 默认只打印最终回答，--json 输出事件。无人值守时拒绝权限请求、取消问题，避免自动授权。
 - 在全屏界面按 Esc 中断，输入新提示可插话，/followup 排队。/status、/stats、/goal、/plan、/btw、/diff、/tree、/search、/model、/thinking、/mode、/agents、/tasks 和 /resources 提供对应操作。/tasks 和 /agents 目前只显示列表。行内降级模式在生成期间通过 Ctrl+C 中断。
-- /goal --cycles 3 --budget 1 --verify "nimble test" 修复失败测试 会在服务端设置目标并启动第一轮。/plan <任务> 开启只读规划，/plan show 检查草稿，/plan approve 提交已批准计划。直接调用 HTTP 设置目标或批准计划时，宿主负责提交第一条提示。
+- /goal --cycles 3 --budget 1 --verify "nimble test" 修复失败测试 会在服务端设置目标并启动第一轮。`/plan <任务>` 开启只读规划，/plan show 检查草稿，/plan approve 提交已批准计划。直接调用 HTTP 设置目标或批准计划时，宿主负责提交第一条提示。
 - 客户端从快照开始，按游标拉取增量。读请求遇到网络错误最多重试两次，写操作不会盲重放。历史截断时重新同步。断开后保留会话 ID，用 --session 恢复。若提交时连接丢失，先检查历史再决定是否重发。
 
 ## 权限规则
@@ -101,6 +101,6 @@ MCP 按注册后的工具名匹配。精确名称和 mcp(...) 通配规则共同
 | 2b0caff | MCP 发现处理翻页、动态列表更新和 OAuth，不让循环游标消耗全部请求预算 | test_tools_skills_mcp.nim、test_cli_e2e.nim |
 | f94a74f、62aed3d | 两级折叠保留子项状态，按声明顺序展示并发进度，同组失败不被后续成功覆盖 | test_mote_ris_alignment.nim、test_tui_markdown_rpc.nim |
 | 3b6ee98、ae1ee40 | 活动符号、排队提示、历史多行与输入区稳定性分别验收 | [活动规范](../conventions/tui-activity-spec.md)、check_tui_scroll.py |
-| 39664e0 | 区分用户拒绝与被中断的审批，跨端恢复时不得重放为持久拒绝 | 发布前补齐各协议中断场景 |
+| 39664e0 | 区分用户拒绝与被中断的审批，跨端恢复时不得重放为持久拒绝 | [跨端验收](../missing-features.md) |
 
-发布 1.0 前还需核验 Linux 原生沙箱、Windows 原生控制台、跨端长会话恢复、端点故障注入、活动折叠与回放，并按[发布清单](../lessons/release-checks.md)验收。Mote 的 WebSocket、Web Terminal、网关及多语言 SDK 不属于当前 HTTP/SSE 接口承诺。
+发布验证见[发布清单](../lessons/release-checks.md)。Mote 的 WebSocket、Web Terminal、网关及多语言 SDK 不属于当前 HTTP/SSE 接口承诺。

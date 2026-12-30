@@ -1,9 +1,6 @@
-# TUI Activity Display Specification (Mote & Ris)
+# TUI 活动呈现参考（Mote / Ris）
 
-> 面向 **Mote**（Go / Bubble Tea）与 **Ris**（Rust / Ratatui）的统一 TUI 活动呈现规范。  
-> 综合对标 **Claude Code**、**OpenAI Codex CLI**、**Antigravity CLI (Agy)** 以及 Mote / Ris 现有实现，定义思考块、工具分类与合并、并行批次文案、以及 Subagents 展示的一套统一契约。
-
----
+这份设计快照保留工具分组、并发状态、折叠与鼠标交互的设计依据。下文工具名、快捷键和类型属于参考项目。Niya 的实现约束见[渲染约定](tui-rendering.md)，具体行为见[对齐测试](../../tests/test_mote_ris_alignment.nim)。
 
 ## 1. 设计原则
 
@@ -279,30 +276,3 @@ Mote 支持非阻塞 `spawn_agent` + `wait_agent` + `send_agent` + `merge_agent`
 - **键盘联动**：`Ctrl+O` 优先切换最近一个可折叠 Turn 或工具/思考组；`/expand all` 两层全开，`/expand collapse` 两层全收。
 
 ---
-
-## 9. 落地对照表（Mote & Ris）
-
-### 8.1 Mote（Go）改造清单
-
-| 模块 | 文件 | 落地状态与要点 |
-| :--- | :--- | :--- |
-| 思考图标与宽度守卫 | `internal/transport/tui/render.go`<br>`internal/transport/tui/glyph_guard_test.go` | **已落地**：`✧`/`✦` 思考图标、顺时针 8 点盲文 spinner，以及扫描全包字符串字面量的 `TestGlyphWidthInvariants` 单列宽度守卫 |
-| 工具分类与分组 | `internal/protocol/tool_kind.go`<br>`internal/transport/tui/render.go` | **已落地**：`ToolKind` → 9 类 `toolCategory`（含 `Web`/`Git`/`Mcp`/`Agent`/`Standalone`/`SilentMeta`）、`SilentMeta` 穿越分组、组内失败升格与内联错误行、`apply_patch` 多文件路径解析 |
-| 并行批次与墙钟耗时 | `internal/transport/tui/render.go`<br>`internal/transport/tui/tui.go`<br>`internal/transport/tui/session_view.go` | **已落地**：`batchID`、`startedAt`/`finishedAt` 区间并集墙钟耗时与并行 `(done/total)` 进度 |
-| 思考活动计数与两级展开 | `internal/transport/tui/activity.go`<br>`internal/transport/tui/mouse.go` | **已落地**：`activityCounts` 全类别统计、Turn 级折叠摘要行与鼠标单击/拖拽分离命中表 |
-| Subagent 树形与遥测 | `internal/transport/tui/render.go`<br>`internal/transport/tui/tui.go` | **已落地**：单子代理卡片、同批次树形块（`├─`/`└─`）、按 `subagent_id` 隔离的实时进度与 TTL 缓存状态栏徽标 |
-
-### 8.2 Ris（Rust）改造清单
-
-| 模块 | 文件 | 改动要点 |
-| :--- | :--- | :--- |
-| 思考图标与展开态 | `crates/ris-tui/src/render.rs` | `render_reasoning` 静态图标从 `✻` 对齐为 `✧`（折叠）/ `✦`（展开，muted）；补齐思考行关联活动摘要（可选） |
-| 工具分类与分组 | `crates/ris-tui/src/render.rs` | 扩展 `ToolCat` 为 `Explore`/`Edit`/`Command`/`Web`/`Git`/`Mcp`/`Agent`/`Standalone`/`SilentMeta`（优先读 `ToolPresentation.kind` 而非硬编码工具名）；**修复 `ToolKind::Task` 落入 `Other` 被吞掉成 `Ran 2 tools` 的问题**；去掉行内双图标叠加（单行仅保留行首状态符号） |
-| 并行批次与墙钟耗时 | `crates/ris-wire/src/item.rs`<br>`crates/ris-core/src/turn.rs`<br>`crates/ris-tui/src/render.rs` | `ItemKind::ToolCall` 可选携带 `batch_id` 与 `started_at_ms`；`render_tool_group` 展示并行进度与墙钟耗时 |
-| Subagent 树形与遥测 | `crates/ris-core/src/turn.rs`<br>`crates/ris-core/src/tools/misc.rs`<br>`crates/ris-tui/src/render.rs` | `run_subagent` 的 `progress` 升级为结构化遥测（或约定格式：`tool_count` / `tokens` / `last_action`）；同批次 ≥2 个 `ToolKind::Task` 渲染为 `├─`/`└─` + `⎿` 树形块；底部状态栏补充活跃子代理 badge |
-
-### 8.3 推荐实施节奏
-
-- **Phase 1（低风险、立即可见收益）**：扩展 `Web` / `Git` / `Mcp` / `SilentMeta` 分类、修复 `ris` 中并行 `Task` 被吞的问题、同步升级 `activityCounts` 与思考图标。
-- **Phase 2（并行体验升级）**：引入 `batch_id` 与墙钟耗时计算、运行中 `(done/total)` 进度文案、失败项组内联显示、500–700ms 实时 hint 防抖。
-- **Phase 3（Subagent 一等公民视图）**：透出子代理 `tool_count` / `tokens` / `last_action` 实时进度，落地单子代理卡片与并行子代理树形块。
