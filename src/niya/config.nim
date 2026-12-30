@@ -759,7 +759,11 @@ proc removeStoredCredential*(agentDir, providerId: string): bool =
   writeFileAtomic(authPath, parsed.get.pretty() & "\n", mode0600 = true)
   true
 
-proc addCustomEndpoint*(agentDir, providerId, modelId, baseUrl: string) =
+proc addCustomEndpoint*(agentDir, providerId, modelId, baseUrl: string,
+                        api = "openai-completions", contextWindow = 0, maxTokens = 0,
+                        vision = true, reasoning = false) =
+  if providerId.strip().len == 0 or modelId.strip().len == 0 or baseUrl.strip().len == 0:
+    raise newException(ValueError, "Custom provider requires providerId, baseUrl, and modelId")
   let path = agentDir / "models.json"
   let parsed = loadJsonObjectStrict(path)
   if parsed.isNone:
@@ -768,8 +772,10 @@ proc addCustomEndpoint*(agentDir, providerId, modelId, baseUrl: string) =
   if not root.hasKey("providers"): root["providers"] = newJObject()
   if root["providers"].kind != JObject or root["providers"].hasKey(providerId):
     raise newException(IOError, "Cannot add provider to models.json")
-  root["providers"][providerId] = %*{"api": "openai-completions", "baseUrl": baseUrl,
-    "models": [{"id": modelId}]}
+  var modelNode = %*{"id": modelId, "reasoning": reasoning, "input": (if vision: %*["text", "image"] else: %*["text"])}
+  if contextWindow > 0: modelNode["contextWindow"] = %contextWindow
+  if maxTokens > 0: modelNode["maxTokens"] = %maxTokens
+  root["providers"][providerId] = %*{"api": api, "baseUrl": baseUrl, "models": [modelNode]}
   writeFileAtomic(path, root.pretty() & "\n", mode0600 = true)
 
 proc saveDefaultModelInSettings*(agentDir, providerId, modelId: string, thinking = ""): bool =

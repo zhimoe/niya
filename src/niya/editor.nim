@@ -487,9 +487,11 @@ proc refreshAutocomplete*(ed: InputEditor) =
   let line = ed.lines[ed.cursorLine]
   let uptoCursor = line[0 ..< clamp(ed.cursorCol, 0, line.len)]
 
-  # 1. Slash command completion at start of line 0 (`/...` with no space yet)
+  # 1. Slash command completion at start of line 0 (`/...` with no space or path separator yet)
   if ed.cursorLine == 0 and uptoCursor.startsWith("/") and ' ' notin uptoCursor and '\t' notin uptoCursor:
     let query = uptoCursor[1 .. ^1]
+    if '/' in query or '\\' in query:
+      return
     var matches: seq[AutocompleteItem] = @[]
     for cmd in ed.commands:
       var sc = fuzzyScore(query, cmd.name)

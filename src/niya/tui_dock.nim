@@ -8,6 +8,7 @@ import ./[types, config, trust, provider, tools, skills, session, agent, brand, 
 
 type
   DraftImage* = object
+    id*: int
     name*: string
     bytes: int
     image: ContentBlock
@@ -38,6 +39,7 @@ type
     shellTaskNotice*: string
     nextShellTaskPaint: MonoTime
     draftImages*: seq[DraftImage]
+    nextImageId: int
     attachmentIndex*: int
     mouseSelection*: Option[ScreenSelection]
     drawnFrame: seq[string]
@@ -665,6 +667,100 @@ proc currentWorkingStatus*(vp: DockViewport, width = 100): string =
 
 proc printAboveDock*(vp: DockViewport, text: string)
 
+proc isSlashCommandInput*(line: string): bool =
+  ## Return true only for single-line `/command` inputs, never for filesystem paths like `/var/folders/...`.
+  let trimmed = line.strip()
+  if trimmed.len == 0 or '\n' in trimmed or not trimmed.startsWith("/"):
+    return false
+  let spIdx = trimmed.find({' ', '\t'})
+  let cmd = if spIdx < 0: trimmed else: trimmed[0 ..< spIdx]
+  if cmd.len < 2:
+    return false
+  let rest = cmd[1 .. ^1]
+  if '/' in rest or '\\' in rest:
+    return false
+  rest != "." and rest != ".."
+
+proc formatImageChip*(id: int): string =
+  "[Image #" & $id & "]"
+
+proc formatImageBadges*(images: openArray[DraftImage]): string =
+  var parts: seq[string] = @[]
+  for idx, img in images:
+    let id = if img.id > 0: img.id else: idx + 1
+    parts.add(formatImageChip(id))
+  parts.join(" ")
+
+proc parseImageChipAt*(text: string, pos: int): tuple[tokLen: int, id: int] =
+  if pos < 0 or pos + 9 >= text.len or not text.continuesWith("[Image #", pos):
+    return (0, 0)
+  let closePos = text.find(']', start = pos + 8)
+  if closePos <= pos + 8:
+    return (0, 0)
+  let digits = text[pos + 8 ..< closePos]
+  for ch in digits:
+    if ch notin {'0'..'9'}:
+      return (0, 0)
+  try:
+    let id = parseInt(digits)
+    if id <= 0: return (0, 0)
+    return (closePos - pos + 1, id)
+  except ValueError:
+    return (0, 0)
+
+proc findImageChipIds*(text: string): seq[int] =
+  var i = 0
+  while i < text.len:
+    let (tokLen, id) = parseImageChipAt(text, i)
+    if tokLen > 0:
+      result.add(id)
+      i += tokLen
+    else:
+      inc i
+
+proc stripImageChips*(text: string, targetId = 0): string =
+  var i = 0
+  while i < text.len:
+    let (tokLen, id) = parseImageChipAt(text, i)
+    if tokLen > 0 and (targetId == 0 or id == targetId):
+      i += tokLen
+      if i < text.len and text[i] == ' ':
+        inc i
+    else:
+      result.add(text[i])
+      inc i
+  result = result.strip()
+
+proc hexDigitValue(c: char): int =
+  case c
+  of '0'..'9': ord(c) - ord('0')
+  of 'a'..'f': ord(c) - ord('a') + 10
+  of 'A'..'F': ord(c) - ord('A') + 10
+  else: -1
+
+proc percentDecodePath(s: string): string =
+  var i = 0
+  while i < s.len:
+    if s[i] == '%' and i + 2 < s.len:
+      let hi = hexDigitValue(s[i + 1])
+      let lo = hexDigitValue(s[i + 2])
+      if hi >= 0 and lo >= 0:
+        result.add(chr((hi shl 4) or lo))
+        i += 3
+        continue
+    result.add(s[i])
+    inc i
+
+proc unescapeShellPath(s: string): string =
+  if '\\' notin s:
+    return s
+  var i = 0
+  while i < s.len:
+    if s[i] == '\\' and i + 1 < s.len and s[i + 1] in {' ', '(', ')', '\'', '"', '\\', '&', ';'}:
+      inc i
+    result.add(s[i])
+    inc i
+
 proc isDroppedAbsolutePath(path: string): bool =
   when defined(windows):
     path.startsWith("\\\\") or path.startsWith("//") or
@@ -672,52 +768,138 @@ proc isDroppedAbsolutePath(path: string): bool =
   else:
     path.startsWith('/')
 
-proc droppedImagePaths(paste: string): seq[string] =
+proc normalizeDroppedImageCandidate(raw: string): string =
+  var s = raw.strip()
+  if s.len == 0 or '\0' in s:
+    return ""
+  if s.len >= 2 and ((s[0] == '\'' and s[^1] == '\'') or (s[0] == '"' and s[^1] == '"')):
+    s = s[1 .. ^2]
+  else:
+    s = unescapeShellPath(s)
+  if s.toLowerAscii().startsWith("file://"):
+    var rest = s[7 .. ^1]
+    if rest.toLowerAscii().startsWith("localhost/"):
+      rest = rest[9 .. ^1]
+    s = percentDecodePath(rest)
+  if not isDroppedAbsolutePath(s) or detectPromptImageMime(s).len == 0:
+    return ""
+  s
+
+proc tokenizePasteSegments(s: string): seq[tuple[raw: string, isWs: bool]] =
+  var i = 0
+  while i < s.len:
+    if s[i] in {' ', '\t', '\n', '\r'}:
+      let start = i
+      while i < s.len and s[i] in {' ', '\t', '\n', '\r'}:
+        inc i
+      result.add((s[start ..< i], true))
+      continue
+    let start = i
+    var quote = '\0'
+    while i < s.len:
+      let ch = s[i]
+      if quote != '\0':
+        if ch == quote: quote = '\0'
+        elif ch == '\\' and quote == '"' and i + 1 < s.len: inc i
+        inc i
+        continue
+      if ch == '\\' and i + 1 < s.len:
+        i += 2
+        continue
+      if ch in {'\'', '"'}:
+        quote = ch
+        inc i
+        continue
+      if ch in {' ', '\t', '\n', '\r'}:
+        break
+      inc i
+    result.add((s[start ..< i], false))
+
+proc droppedImagePaths*(paste: string): seq[string] =
   let input = paste.strip()
   if input.len == 0 or '\0' in input:
     return
-  # Some terminals paste a single path with literal spaces.
-  if isDroppedAbsolutePath(input) and detectPromptImageMime(input).len > 0 and fileExists(input):
-    return @[input]
-  when defined(windows):
-    result = parseCmdLine(input)
-  else:
-    var word = ""
-    var quote = '\0'
-    var i = 0
-    while i < input.len:
-      let ch = input[i]
-      if ch == '\\' and quote != '\'' and i + 1 < input.len:
-        inc i
-        word.add(input[i])
-      elif quote != '\0':
-        if ch == quote: quote = '\0'
-        else: word.add(ch)
-      elif ch in {'"', '\''}:
-        quote = ch
-      elif ch in Whitespace:
-        if word.len > 0:
-          result.add(word)
-          word = ""
-      else:
-        word.add(ch)
-      inc i
-    if quote != '\0':
-      return @[]
-    if word.len > 0: result.add(word)
-  for path in result:
-    if not isDroppedAbsolutePath(path) or detectPromptImageMime(path).len == 0 or not fileExists(path):
-      return @[]
+  let single = normalizeDroppedImageCandidate(input)
+  if single.len > 0 and fileExists(single):
+    return @[single]
+  for seg in tokenizePasteSegments(paste):
+    if seg.isWs: continue
+    let cand = normalizeDroppedImageCandidate(seg.raw)
+    if cand.len > 0 and fileExists(cand):
+      result.add(cand)
 
 proc clearDraftImages*(vp: DockViewport) =
   if vp.isNil:
     return
   vp.draftImages.setLen(0)
+  vp.nextImageId = 0
   vp.attachmentIndex = -1
 
-proc takeDraftImages*(vp: DockViewport): seq[ContentBlock] =
-  for attachment in vp.draftImages:
-    result.add(attachment.image)
+proc insertImageChip(vp: DockViewport, id: int) =
+  if vp.isNil or vp.ed.isNil:
+    return
+  let chip = formatImageChip(id)
+  let curLine = vp.ed.lines[vp.ed.cursorLine]
+  let before = if vp.ed.cursorCol > 0: curLine[0 ..< min(vp.ed.cursorCol, curLine.len)] else: ""
+  let prefix = if before.len == 0 or before.endsWith(" "): "" else: " "
+  vp.ed.insertTextAtCursor(prefix & chip & " ")
+
+proc tryDeleteImageChipAtCursor(vp: DockViewport, backward: bool): bool =
+  if vp.isNil or vp.ed.isNil or vp.draftImages.len == 0:
+    return false
+  let curLine = vp.ed.lines[vp.ed.cursorLine]
+  let col = clamp(vp.ed.cursorCol, 0, curLine.len)
+  var startPos = -1
+  var endPos = -1
+  var targetId = 0
+  if backward:
+    var trimCol = col
+    if trimCol > 0 and curLine[trimCol - 1] == ' ':
+      dec trimCol
+    if trimCol > 0 and curLine[trimCol - 1] == ']':
+      let openPos = curLine.rfind("[Image #", last = trimCol - 1)
+      if openPos >= 0:
+        let (tokLen, id) = parseImageChipAt(curLine, openPos)
+        if tokLen > 0 and openPos + tokLen == trimCol:
+          startPos = openPos
+          endPos = col
+          targetId = id
+  else:
+    let (tokLen, id) = parseImageChipAt(curLine, col)
+    if tokLen > 0:
+      startPos = col
+      endPos = col + tokLen
+      if endPos < curLine.len and curLine[endPos] == ' ':
+        inc endPos
+      targetId = id
+  if startPos < 0 or targetId <= 0:
+    return false
+  vp.ed.lines[vp.ed.cursorLine] = curLine[0 ..< startPos] & curLine[endPos .. ^1]
+  vp.ed.cursorCol = startPos
+  vp.ed.refreshAutocomplete()
+  var idx = -1
+  for i, img in vp.draftImages:
+    if img.id == targetId:
+      idx = i
+      break
+  if idx >= 0:
+    vp.draftImages.delete(idx)
+    if vp.draftImages.len == 0:
+      vp.nextImageId = 0
+      vp.attachmentIndex = -1
+    elif vp.attachmentIndex >= 0:
+      vp.attachmentIndex = min(vp.attachmentIndex, vp.draftImages.high)
+  true
+
+proc takeDraftImages*(vp: DockViewport, promptText = ""): seq[ContentBlock] =
+  let present = if promptText.strip().len > 0: findImageChipIds(promptText) else: @[]
+  if present.len > 0:
+    for attachment in vp.draftImages:
+      if attachment.id in present:
+        result.add(attachment.image)
+  else:
+    for attachment in vp.draftImages:
+      result.add(attachment.image)
   vp.clearDraftImages()
 
 proc attachClipboardImage*(vp: DockViewport): string =
@@ -725,42 +907,85 @@ proc attachClipboardImage*(vp: DockViewport): string =
   if not clip.ok: return clip.error
   let padding = if clip.dataBase64.endsWith("=="): 2
                 elif clip.dataBase64.endsWith("="): 1 else: 0
-  vp.draftImages.add(DraftImage(name: "Clipboard image", bytes: clip.dataBase64.len div 4 * 3 - padding,
+  inc vp.nextImageId
+  let id = vp.nextImageId
+  vp.draftImages.add(DraftImage(id: id, name: "Clipboard image", bytes: clip.dataBase64.len div 4 * 3 - padding,
     image: imageBlock(clip.dataBase64, clip.mimeType)))
+  vp.insertImageChip(id)
+
+proc readValidatedDroppedImage(vp: DockViewport, path: string, permission: PermissionPromptCallback): Option[DraftImage] =
+  let mime = detectPromptImageMime(path)
+  if mime.len == 0:
+    return none(DraftImage)
+  try:
+    let denial = vp.rt.security.checkUserAttachedImageRead(path, permission)
+    if denial.len > 0:
+      vp.printAboveDock(styleWarning(denial))
+      return none(DraftImage)
+    let file = open(path)
+    defer: file.close()
+    let size = file.getFileSize()
+    if size <= 0 or size > MaxAttachmentBytes:
+      vp.printAboveDock(styleWarning("Cannot attach " & path.extractFilename() & " (expected 1 byte to 10 MB)"))
+      return none(DraftImage)
+    var data = newString(size.int)
+    if file.readChars(data) != data.len or not file.endOfFile():
+      vp.printAboveDock(styleWarning("Image changed while reading " & path.extractFilename()))
+      return none(DraftImage)
+    let valid = case mime
+      of "image/png": data.startsWith("\x89PNG\r\n\x1a\n")
+      of "image/jpeg": data.startsWith("\xff\xd8\xff")
+      of "image/gif": data.startsWith("GIF87a") or data.startsWith("GIF89a")
+      of "image/webp": data.len >= 12 and data.startsWith("RIFF") and data[8 .. 11] == "WEBP"
+      else: false
+    if not valid:
+      vp.printAboveDock(styleWarning("Invalid image " & path.extractFilename()))
+      return none(DraftImage)
+    inc vp.nextImageId
+    return some(DraftImage(id: vp.nextImageId, name: path.extractFilename(), bytes: data.len,
+      image: imageBlock(base64.encode(data), mime)))
+  except CatchableError:
+    vp.printAboveDock(styleWarning("Cannot read image " & path.extractFilename()))
+    return none(DraftImage)
 
 proc attachDroppedImages(vp: DockViewport, paste: string, permission: PermissionPromptCallback): bool =
-  let paths = droppedImagePaths(paste)
-  for path in paths:
-    let mime = detectPromptImageMime(path)
-    try:
-      let denial = vp.rt.security.checkFileRead(path, permission)
-      if denial.len > 0:
-        vp.printAboveDock(styleWarning(denial))
-        continue
-      let file = open(path)
-      defer: file.close()
-      let size = file.getFileSize()
-      if size <= 0 or size > MaxAttachmentBytes:
-        vp.printAboveDock(styleWarning("Cannot attach " & path.extractFilename() & " (expected 1 byte to 10 MB)"))
-        continue
-      var data = newString(size.int)
-      if file.readChars(data) != data.len or not file.endOfFile():
-        vp.printAboveDock(styleWarning("Image changed while reading " & path.extractFilename()))
-        continue
-      let valid = case mime
-        of "image/png": data.startsWith("\x89PNG\r\n\x1a\n")
-        of "image/jpeg": data.startsWith("\xff\xd8\xff")
-        of "image/gif": data.startsWith("GIF87a") or data.startsWith("GIF89a")
-        of "image/webp": data.len >= 12 and data.startsWith("RIFF") and data[8 .. 11] == "WEBP"
-        else: false
-      if not valid:
-        vp.printAboveDock(styleWarning("Invalid image " & path.extractFilename()))
-        continue
-      vp.draftImages.add(DraftImage(name: path.extractFilename(), bytes: data.len,
-        image: imageBlock(base64.encode(data), mime)))
-    except CatchableError:
-      vp.printAboveDock(styleWarning("Cannot read image " & path.extractFilename()))
-  paths.len > 0
+  let trimmed = paste.strip()
+  let single = normalizeDroppedImageCandidate(trimmed)
+  if single.len > 0 and fileExists(single):
+    let imgOpt = vp.readValidatedDroppedImage(single, permission)
+    if imgOpt.isSome:
+      let img = imgOpt.get
+      vp.draftImages.add(img)
+      vp.insertImageChip(img.id)
+    return true
+
+  let segs = tokenizePasteSegments(paste)
+  var rewritten = ""
+  var attachedCount = 0
+  var sawCandidate = false
+  for seg in segs:
+    if seg.isWs:
+      rewritten.add(seg.raw)
+      continue
+    let cand = normalizeDroppedImageCandidate(seg.raw)
+    if cand.len > 0 and fileExists(cand):
+      sawCandidate = true
+      let imgOpt = vp.readValidatedDroppedImage(cand, permission)
+      if imgOpt.isSome:
+        let img = imgOpt.get
+        vp.draftImages.add(img)
+        inc attachedCount
+        rewritten.add(formatImageChip(img.id))
+      continue
+    rewritten.add(seg.raw)
+
+  if not sawCandidate:
+    return false
+  if attachedCount > 0 and rewritten.len > 0 and not rewritten.endsWith(" ") and not rewritten.endsWith("\n"):
+    rewritten.add(" ")
+  if rewritten.len > 0 and not vp.ed.isNil:
+    vp.ed.insertTextAtCursor(rewritten)
+  true
 
 proc attachmentLabel*(image: DraftImage): string =
   let name = stripAnsi(image.name).splitWhitespace().join(" ")
@@ -798,8 +1023,12 @@ proc draftAttachmentRows(vp: DockViewport, width, rows: int): seq[string] =
   let expanded = vp.attachmentIndex >= 0
   let hint = if expanded: " · ↑/↓ select · Del remove · Esc close"
              else: " · Ctrl+O"
-  let summary = if count == 1 and not expanded: attachmentLabel(vp.draftImages[0])
-                else: $count & (if count == 1: " image attached" else: " images attached")
+  let summary = if count == 1 and not expanded:
+                  formatImageChip(if vp.draftImages[0].id > 0: vp.draftImages[0].id else: 1) & " · " & attachmentLabel(vp.draftImages[0])
+                else:
+                  formatImageBadges(vp.draftImages[0 ..< min(count, 3)]) &
+                    (if count > 3: " +" & $(count - 3) else: "") & " · " &
+                    $count & (if count == 1: " image attached" else: " images attached")
   result.add(styleHint("  " & truncateVisible(summary, max(1, width - visibleWidth(hint) - 2)) & hint))
   if expanded:
     let shown = min(count, max(1, min(3, rows)))
@@ -1165,7 +1394,12 @@ proc handleDockKey*(vp: DockViewport, ev: KeyEvent,
         vp.loadAttachmentPreview()
         return none(EditorOutcome)
       of kkDelete, kkBackspace:
+        let removedId = vp.draftImages[vp.attachmentIndex].id
         vp.draftImages.delete(vp.attachmentIndex)
+        if removedId > 0 and not vp.ed.isNil:
+          vp.ed.setText(stripImageChips(vp.ed.currentText(), removedId))
+        if vp.draftImages.len == 0:
+          vp.nextImageId = 0
         vp.attachmentIndex = min(vp.attachmentIndex, vp.draftImages.high)
         vp.loadAttachmentPreview()
         return none(EditorOutcome)
@@ -1178,7 +1412,16 @@ proc handleDockKey*(vp: DockViewport, ev: KeyEvent,
       vp.preview.closePreview()
       vp.mouseSelection = none(ScreenSelection)
       return none(EditorOutcome)
+    if ev.kind == kkBackspace and vp.tryDeleteImageChipAtCursor(backward = true):
+      return none(EditorOutcome)
+    if ev.kind == kkDelete and vp.tryDeleteImageChipAtCursor(backward = false):
+      return none(EditorOutcome)
     if not vp.rt.isNil and shellPrefixLen(vp.ed.currentText()) == 0:
+      when defined(macosx):
+        if ev.kind == kkPaste and ev.text.len == 0:
+          let error = vp.attachClipboardImage()
+          if error.len > 0: vp.printAboveDock(styleMuted(error))
+          return none(EditorOutcome)
       let pathKeys = vp.collectDroppedPathKeys(ev)
       if ev.kind == kkPaste or pathKeys.len > 1:
         var pasted = ev.text

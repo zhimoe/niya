@@ -36,6 +36,11 @@
 - `Esc` 或点击头行 `← back` 关闭预览；指针位于预览区时滚轮和 `PageUp/PageDown/Home/End` 滚动预览，否则仍滚动 transcript。预览打开期间禁用历史区 `DECSTBM` 行块复用，避免连带滚动右侧面板。预览打开、关闭、终端尺寸变化和会话重建都必须重新计算布局与滚动边界。
 - 文件链接行的 SGR 与 OSC 8 仍须逐行闭合，`fitScreenRow`、裁剪和换行保持链接目标可命中。PTY 回归为 `tests/check_tui_preview.py`，单元测试在 `tests/test_tui_markdown_rpc.nim`。
 
+### 图片粘贴与行内 `[Image #N]` Chip（Mote / Angus / Niya 统一契约）
+
+- 粘贴或拖入本地图片（含 Rex 终端 `Cmd+V` 写入的 `/var/folders/.../rex-clipboard-*.png` 与 Finder 拖图）或按 `Ctrl+V` / `Alt+V` / `/paste` 附加剪贴板图片时，在输入框光标处插入原子 `[Image #N]`（纯 ASCII `EAW=N`），退格/删除整块移除 chip 及对应草稿附件；macOS 收到空粘贴时自动回退读取剪贴板 PNG。
+- 用户主动粘贴/拖入的图片放行工作区外路径（如 `/var/folders/...` 临时截图），但仍须通过敏感路径拦截、魔数校验（PNG/JPEG/GIF/WebP）和 10 MiB 体积上限；绝对路径（首词含第二个 `/` 或 `\`）绝不进入 Slash Command 解析。详见 [活动呈现规范第 9 节](tui-activity-spec.md)。
+
 ## 行宽、Unicode 和 ANSI
 
 - 按终端可见列数布局，用 `visibleWidth`、`truncateVisible`、`wrapAnsiText` 处理样式文本。字符串的字节长度适合切片和字节限额，显示宽度还取决于宽字符、组合字符和 emoji。修改宽度或裁剪逻辑时，验证中日韩字符、组合重音、带变体选择符的 emoji 与 ZWJ 序列。单个 Unicode 属性给出的宽度需要按实际终端验证。 [Unicode UAX #11](https://unicode.org/reports/tr11/) · [Unicode UAX #29](https://unicode.org/reports/tr29/)

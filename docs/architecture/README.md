@@ -56,6 +56,7 @@ Git worktree isolation starts from the parent's committed `HEAD`. Niya removes u
 | `src/niya/clipboard.nim` | Native clipboard writers and OSC 52 encoding. |
 | `src/niya/headless.nim` | Print and JSONL runners, output schema checks and output files. |
 | `src/niya/http_runtime.nim` | Proxy resolution and per-thread TLS and dispatcher ownership. |
+| `src/niya/ssl_trust.nim` | Build TLS contexts; embed the CA bundle and materialize it on Windows. |
 | `src/niya/memory.nim` | User memory storage and retrieval. |
 | `src/niya/network_policy.nim` | Validate public HTTP destinations and DNS results. |
 | `src/niya/question_json.nim` | Decode question options and validate dialog answers. |
@@ -66,6 +67,7 @@ Git worktree isolation starts from the parent's committed `HEAD`. Niya removes u
 | `src/niya/web_fetch.nim` | Bounded HTTP requests, redirect checks, JSON selectors and web search. |
 | `src/niya/cli_options.nim` | Validate shared CLI, ACP and HTTP option values. |
 | `src/niya/config.nim` | Load settings, models, credentials, and project instructions. Resolve `$ENV` and `!command` config values. |
+| `src/niya/catalog.nim` | Embed the offline curated model catalog (OpenAI, Claude, DeepSeek, Qwen, Gemini), sync `models.dev` into `models-store.json`, and validate custom provider parameters. |
 | `src/niya/trust.nim` | Resolve project trust and enforce workspace and command permissions. |
 | `src/niya/types.nim` | Define messages, content blocks, stream events, and Pi v3 JSON codecs. |
 | `src/niya/provider.nim` | Register provider adapters, stream SSE responses, resolve credentials, and retry eligible requests. |

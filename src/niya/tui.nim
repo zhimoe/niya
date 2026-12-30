@@ -2,7 +2,7 @@
 
 import std/[algorithm, atomics, json, monotimes, options, os, sequtils, sets, strutils, tables, times]
 from std/unicode import toLower
-import ./[types, config, trust, provider, tools, skills, mcp, session, agent, brand, terminal_io, keybindings, editor, markdown, viewport, file_preview, utf8, release_info, herdr, program_status, workspace_diff, subagents, subagent_profiles, rewind, file_snapshots, taint, goal, plan_state, session_ops, turn_runner, headless, shell_tasks, doctor, memory, checkpoint]
+import ./[types, config, catalog, trust, provider, tools, skills, mcp, session, agent, brand, terminal_io, keybindings, editor, markdown, viewport, file_preview, utf8, release_info, herdr, program_status, workspace_diff, subagents, subagent_profiles, rewind, file_snapshots, taint, goal, plan_state, session_ops, turn_runner, headless, shell_tasks, doctor, memory, checkpoint]
 
 import ./tui_dock
 export headless, tui_dock
@@ -705,6 +705,17 @@ proc applyChosenModel(rt: AgentRuntime, m: ModelConfig, thinkOpt = none(Thinking
 proc handleModelSlash(rt: AgentRuntime, arg: string, vp: DockViewport) =
   let pat = arg.strip()
   let lowPat = pat.toLowerAscii()
+  if lowPat == "refresh":
+    let res = refreshModelsStoreFromModelsDev(rt.cfg.agentDir, proxyUrl = rt.cfg.settings.httpProxy)
+    if not res.ok:
+      vp.printAboveDock("  " & styleWarning(res.error))
+      return
+    rt.cfg = loadRuntimeConfig(rt.cfg.cwd, rt.cfg.agentDir, rt.cfg.projectTrusted, rt.configOverrides)
+    rt.providerRegistry = newProviderRegistry(rt.cfg, rt.providerRegistry.transport)
+    if not vp.ed.isNil:
+      vp.ed.modelItems = buildModelAutocompleteItems(rt)
+    vp.printAboveDock("  " & styleSuccess("✓ Refreshed model catalog from models.dev (" & $res.count & " models synced)."))
+    return
   if lowPat == "default" or lowPat.startsWith("default "):
     let targetSpec = if pat.len > 7: pat[7 .. ^1].strip() else: ""
     if targetSpec.len == 0:
@@ -1326,7 +1337,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
                consumeDraftImages = true) =
     reporter.report(hsWorking)
     defer: reporter.report(hsIdle)
-    let turnImages = if consumeDraftImages: vp.takeDraftImages() else: @[]
+    let turnImages = if consumeDraftImages: vp.takeDraftImages(prompt) else: @[]
     let usageBefore = rt.session.totalUsage
     let startedAt = getMonoTime()
     block:
@@ -1470,8 +1481,8 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
 
     if tryRunShell(trimmed): continue
 
-    # 2. Slash commands (except `/skill:<name>` and matching `/<prompt-template>`, which run as agent prompts)
-    if trimmed.startsWith("/") and not trimmed.startsWith("/skill:"):
+    # 2. Slash commands (except `/skill:<name>`, matching `/<prompt-template>`, or filesystem paths like `/var/...`)
+    if isSlashCommandInput(trimmed) and not trimmed.startsWith("/skill:"):
       if expandPromptTemplateCommand(trimmed, rt.promptTemplates).isSome:
         if vp.fullScreen: vp.beginUserTurn(outcome.displayText, cols)
         runTurn(rawInput)
@@ -1696,8 +1707,10 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
           else:
             vp.printAboveDock("  " & styleMuted("No collapsible tool outputs available."))
       of "/paste":
-        if arg.toLowerAscii() == "clear":
+        if arg.toLowerAscii() in ["clear", "off"]:
           discard vp.takeDraftImages()
+          if not vp.ed.isNil:
+            vp.ed.setText(stripImageChips(vp.ed.currentText()))
           vp.printAboveDock("  " & styleMuted("Cleared draft images."))
         else:
           let error = vp.attachClipboardImage()
@@ -2623,9 +2636,10 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
     # 3. Normal user message or `/skill:<name>` -> render user block in the transcript + run docked agent turn
     if vp.fullScreen:
       var display = outcome.displayText
-      for attachment in vp.draftImages:
-        if display.len > 0: display.add("\n")
-        display.add("[Image: " & attachmentLabel(attachment) & "]")
+      if vp.draftImages.len > 0 and findImageChipIds(display).len == 0:
+        let badges = formatImageBadges(vp.draftImages)
+        if display.len > 0: display.add(" ")
+        display.add(badges)
       vp.beginUserTurn(display, cols)
     runTurn(rawInput)
 

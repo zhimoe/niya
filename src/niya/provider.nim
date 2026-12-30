@@ -1,9 +1,9 @@
 # Extensible LLM provider registry and real-time SSE streaming adapters (OpenAI, DeepSeek, and OpenAI-compatible endpoints).
 
-import std/[asyncdispatch, httpclient, json, monotimes, options, os, strutils, tables, times]
+import std/[asyncdispatch, httpclient, json, monotimes, options, os, sets, strutils, tables, times]
 import ./http_runtime
 export http_runtime
-import ./[redaction, types, config, utf8, release_info]
+import ./[redaction, types, config, catalog, utf8, release_info]
 
 type
   ProviderRequest* = object
@@ -2182,10 +2182,18 @@ proc builtInProviders(): OrderedTable[string, ProviderConfig] =
     modelOverrides: initTable[string, JsonNode]()
   )
 
-  # Endpoint & protocol definitions for Anthropic, Google Gemini, and OpenAI-compatible gateways
-  # (models are hydrated on demand from ~/.niya/agent/models-store.json, models.json, or explicit --model IDs)
+  # Endpoint & protocol definitions for Anthropic, Google Gemini, Qwen, and OpenAI-compatible gateways
+  # Hydrate curated offline models for OpenAI, Claude, DeepSeek, Qwen, and Gemini from models_catalog.json
+  # (further refreshed on demand via `/model refresh` into ~/.niya/agent/models-store.json).
+  let embeddedCatalog = loadEmbeddedCatalogProviders()
   let anthEnvBase = getEnv("ANTHROPIC_BASE_URL").strip()
   let anthUrl = if anthEnvBase.len > 0: anthEnvBase else: "https://api.anthropic.com"
+  var anthModels: seq[ModelConfig] = @[]
+  if embeddedCatalog.hasKey("anthropic"):
+    for m in embeddedCatalog["anthropic"].models:
+      var cm = m
+      cm.baseUrl = anthUrl
+      anthModels.add(cm)
   result["anthropic"] = ProviderConfig(
     id: "anthropic",
     name: "Anthropic",
@@ -2193,12 +2201,18 @@ proc builtInProviders(): OrderedTable[string, ProviderConfig] =
     api: "anthropic-messages",
     compat: defaultCompat(),
     envVars: @["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN"],
-    models: @[],
+    models: anthModels,
     modelOverrides: initTable[string, JsonNode]()
   )
 
   let gemEnvBase = getEnv("GEMINI_BASE_URL").strip()
   let gemUrl = if gemEnvBase.len > 0: gemEnvBase else: "https://generativelanguage.googleapis.com/v1beta"
+  var gemModels: seq[ModelConfig] = @[]
+  if embeddedCatalog.hasKey("google"):
+    for m in embeddedCatalog["google"].models:
+      var cm = m
+      cm.baseUrl = gemUrl
+      gemModels.add(cm)
   result["google"] = ProviderConfig(
     id: "google",
     name: "Google Gemini",
@@ -2206,9 +2220,25 @@ proc builtInProviders(): OrderedTable[string, ProviderConfig] =
     api: "google-generative-ai",
     compat: defaultCompat(),
     envVars: @["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-    models: @[],
+    models: gemModels,
     modelOverrides: initTable[string, JsonNode]()
   )
+
+  if embeddedCatalog.hasKey("qwen"):
+    result["qwen"] = embeddedCatalog["qwen"]
+  # Append additional offline curated OpenAI & DeepSeek models without duplicating existing entries.
+  for pid in ["deepseek", "openai"]:
+    if embeddedCatalog.hasKey(pid) and result.hasKey(pid):
+      var existing = initHashSet[string]()
+      for m in result[pid].models:
+        existing.incl(m.id.toLowerAscii())
+      for m in embeddedCatalog[pid].models:
+        if m.id.toLowerAscii() notin existing:
+          var cm = m
+          cm.baseUrl = result[pid].baseUrl
+          cm.api = result[pid].api
+          cm.compat = result[pid].compat
+          result[pid].models.add(cm)
 
   let gatewayEndpoints = [
     ("openrouter", "OpenRouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
@@ -2388,13 +2418,23 @@ proc resolveHeaders(reg: ProviderRegistry, cfg: ConfigBundle, model: ModelConfig
 
 proc synthesizeAdHocModel(p: ProviderConfig, modelId: string): ModelConfig =
   let api = if p.api.len > 0: p.api else: "openai-completions"
+  let catOpt = lookupCatalogModel(p.id, modelId)
+  if catOpt.isSome:
+    var m = catOpt.get
+    m.id = modelId
+    m.provider = p.id
+    m.api = api
+    if p.baseUrl.len > 0: m.baseUrl = p.baseUrl
+    m.compat = p.compat
+    return m
   let low = modelId.toLowerAscii()
   let isReasoning = "reasoner" in low or "deepseek-v4" in low or "deepseek-flash" in low or
                     low.startsWith("o1") or low.startsWith("o3") or low.startsWith("o4") or
                     low.startsWith("gpt-5") or low.startsWith("gpt-6") or
                     low.startsWith("claude-") or low.startsWith("gemini-") or
-                    low.startsWith("k3") or "thinking" in low
-  makeBuiltInModel(p.id, modelId, modelId, api, p.baseUrl, isReasoning, 128_000, 32_768, 0.0, 0.0, p.compat)
+                    low.startsWith("qwen3") or low.startsWith("k3") or "thinking" in low
+  # Permissive vision pass-through for unknown/new models (never hard-block locally).
+  makeBuiltInModel(p.id, modelId, modelId, api, p.baseUrl, isReasoning, 128_000, 32_768, 0.0, 0.0, p.compat, vision = true)
 
 proc isProviderConfigured(reg: ProviderRegistry, cfg: ConfigBundle, providerId: string, cliApiKey = ""): bool =
   ## Return true when providerId has usable credentials (auth.json, env, models.json, or --api-key) or explicit models.json entry.

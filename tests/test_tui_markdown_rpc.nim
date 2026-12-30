@@ -1,7 +1,7 @@
 # Comprehensive unit & E2E tests for TUI width/wrapping, InputEditor, Markdown/Syntax renderer, Gemini SSE, Prompt Templates, Fuzzy Edit, Session Tree/Export, and `--mode rpc`.
 
 import std/[json, options, os, osproc, sequtils, streams, strutils, tables, unittest]
-import ../src/niya/[amber_theme, types, config, trust, provider, tools, skills, mcp, session, agent, subagents, shell_tasks, terminal_io, keybindings, editor, markdown, viewport, file_preview, tui, session_ops, rewind, workspace_diff, prompt]
+import ../src/niya/[amber_theme, types, config, catalog, trust, provider, tools, skills, mcp, session, agent, subagents, shell_tasks, terminal_io, keybindings, editor, markdown, viewport, file_preview, tui, session_ops, rewind, workspace_diff, prompt]
 
 proc readRpcOutput(stream: Stream): string =
   ## Windows pipes can return a short read between two JSONL responses.
@@ -1862,3 +1862,91 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     let narrowText = narrowLines.mapIt(stripAnsi(it)).join("\n")
     check "/rewind" in narrowText
     check "Rewind conversation branch" in narrowText
+
+  test "image paste chips, Rex temp paths, and slash command disambiguation":
+    check isSlashCommandInput("/help")
+    check isSlashCommandInput("/paste clear")
+    check not isSlashCommandInput("/var/folders/42/tmp/rex-clipboard-abc.png")
+    check not isSlashCommandInput("/Users/demo/screen.png")
+    check not isSlashCommandInput("/help\nsecond line")
+    check not isSlashCommandInput("/")
+
+    check formatImageChip(1) == "[Image #1]"
+    check findImageChipIds("compare [Image #1] and [Image #2]") == @[1, 2]
+    check stripImageChips("see [Image #1] here") == "see here"
+    check stripImageChips("see [Image #1] and [Image #2]", targetId = 1) == "see and [Image #2]"
+
+    let tmpDir = getTempDir() / ("niya_img_paste_" & $nowUnixMs())
+    createDir(tmpDir)
+    defer: removeDir(tmpDir)
+    let imgPath = tmpDir / "rex-clipboard-demo.png"
+    writeFile(imgPath, "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR")
+    check droppedImagePaths(imgPath) == @[imgPath]
+    check droppedImagePaths("file://" & imgPath) == @[imgPath]
+
+    let wsDir = getTempDir() / ("niya_img_ws_" & $nowUnixMs())
+    createDir(wsDir)
+    defer: removeDir(wsDir)
+    let policy = newSecurityPolicy(wsDir, wsDir / ".niya-agent", smAuto)
+    policy.sandboxMode = sandboxWorkspaceWrite
+    # User-pasted screenshot outside workspace is permitted, while sensitive paths remain blocked.
+    check policy.checkUserAttachedImageRead(imgPath) == ""
+    let envFile = tmpDir / ".env.png"
+    writeFile(envFile, "\x89PNG\r\n\x1a\n")
+    check policy.checkUserAttachedImageRead(envFile).len > 0
+
+  test "unified offline catalog (OpenAI, Claude, DeepSeek, Qwen) and models.dev sync":
+    let catProvs = loadEmbeddedCatalogProviders()
+    check catProvs.hasKey("deepseek")
+    check catProvs.hasKey("openai")
+    check catProvs.hasKey("anthropic")
+    check catProvs.hasKey("qwen")
+    check catProvs.hasKey("google")
+
+    let dsFlash = lookupCatalogModel("deepseek", "deepseek-flash")
+    require dsFlash.isSome
+    check "image" in dsFlash.get.inputs
+    check dsFlash.get.reasoning
+    check dsFlash.get.contextWindow == 1_000_000
+
+    let qwenCoder = lookupCatalogModel("qwen", "qwen3-coder-plus")
+    require qwenCoder.isSome
+    check qwenCoder.get.reasoning
+    check qwenCoder.get.contextWindow == 1_000_000
+
+    let qwenVl = lookupCatalogModel("qwen", "qwen-vl-max")
+    require qwenVl.isSome
+    check "image" in qwenVl.get.inputs
+
+    let claude = lookupCatalogModel("anthropic", "claude-opus-5-5")
+    require claude.isSome
+    check "image" in claude.get.inputs
+
+    # Online models.dev payload merges while keeping curated offline entries intact.
+    let (storeObj, count) = parseModelsDevToStoreJson("""
+      {
+        "qwen": {
+          "name": "Qwen",
+          "api": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+          "models": {
+            "qwen3-next-online": {
+              "id": "qwen3-next-online",
+              "name": "Qwen3 Next Online",
+              "reasoning": true,
+              "modalities": {"input": ["text", "image"]},
+              "limit": {"context": 524288, "output": 32768},
+              "cost": {"input": 0.4, "output": 1.2, "cache_read": 0.08}
+            }
+          }
+        }
+      }
+    """)
+    check count == 1
+    check storeObj.hasKey("qwen")
+    check storeObj.hasKey("deepseek")
+
+    # Custom provider required parameters validation.
+    check validateCustomProviderParams("proxy", "openai-completions", "https://api.example.com/v1", "qwen3-coder-plus", "").len > 0
+    check validateCustomProviderParams("local", "openai-completions", "http://127.0.0.1:8000/v1", "qwen3-coder-plus", "") == ""
+    check validateCustomProviderParams("proxy", "openai-completions", "https://api.example.com/v1", "qwen3-coder-plus", "sk-test") == ""
+    check validateCustomProviderParams("proxy", "invalid-api", "https://api.example.com/v1", "m", "sk-test").len > 0

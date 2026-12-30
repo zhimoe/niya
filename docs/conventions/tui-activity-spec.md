@@ -276,3 +276,13 @@ Mote 支持非阻塞 `spawn_agent` + `wait_agent` + `send_agent` + `merge_agent`
 - **键盘联动**：`Ctrl+O` 优先切换最近一个可折叠 Turn 或工具/思考组；`/expand all` 两层全开，`/expand collapse` 两层全收。
 
 ---
+
+## 9. 图片粘贴、拖入与附件样式规范（Mote / Angus / Niya 统一契约）
+
+对标 **Claude Code**、**OpenAI Codex CLI** 与 **Antigravity CLI (Agy)**，统一三端在终端粘贴图片、拖入本地截图及提交后展示的交互与视觉契约：
+
+- **行内原子 Chip**：每张附加图片按草稿内 1-based 递增分配 `[Image #1]`、`[Image #2]`（纯 ASCII `EAW=N`），插入输入框当前光标处；退格/删除整块移除 chip 及对应附件，不再泄露 `/var/folders/.../rex-clipboard-*.png` 等原始临时路径。
+- **紧凑附件摘要栏**：输入框邻近展示附件摘要（如 `[Image #1] · screenshot.png (42 KB)` 或 `2 images attached`）与清理/预览提示（Niya 保留 `Ctrl+O` 预览与删除，三端统一支持 `/paste clear`）。
+- **历史消息展示**：用户消息已含 `[Image #N]` 时原位保留高亮；纯图或无行内 chip 时展示 `[Image #1]` 徽标，不回显临时文件路径。
+- **四路统一入口**：Bracketed Paste 本地图片路径拦截（含 Rex `Cmd+V`、Finder 多图拖入、空格转义、引号、`file://` 与图文混排）、macOS 空粘贴回退剪贴板、`Ctrl+V` / `Alt+V`、`/paste` / `/paste clear`。
+- **路径与安全边界**：首词含第二个 `/` 或 `\` 的绝对路径（如 `/var/...`）严禁按 Slash Command 报错 `Unknown command`；用户主动粘贴/拖入的图片放行工作区外临时/桌面目录（如 `/var/folders/.../rex-clipboard-*.png`），同时坚持敏感路径拒绝与魔数/大小校验（PNG/JPEG/GIF/WebP，`<= 10 MiB`）。

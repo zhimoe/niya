@@ -435,6 +435,27 @@ proc checkFileRead*(policy: SecurityPolicy, path: string,
     discard
   ""
 
+proc checkUserAttachedImageRead*(policy: SecurityPolicy, path: string,
+                                 promptOverride: PermissionPromptCallback = nil): string =
+  ## Validate a local image explicitly pasted or dragged by the user (e.g. Rex temp PNG or Desktop screenshot).
+  ## Unlike LLM file tools, user-pasted images may live outside the workspace, while sensitive/denied paths stay blocked.
+  if policy.isNil:
+    return ""
+  let (sensitive, why) = policy.isSensitivePath(path)
+  if sensitive:
+    return "Cannot attach sensitive file: " & why
+  if policy.agentDir.len > 0 and isPathWithinDir(policy.agentDir, path):
+    return "Cannot attach file inside agent configuration directory: " & path
+  let (ruleDec, matchedRule) = policy.evaluatePermissionRules("read", path)
+  case ruleDec
+  of prdDeny:
+    return "Blocked by permission deny rule (" & matchedRule & "): " & path
+  of prdAsk:
+    return policy.askOrDeny(paSensitiveFile, path, "Matched permission ask rule: " & matchedRule, promptOverride)
+  else:
+    discard
+  ""
+
 proc checkMcpAccess*(policy: SecurityPolicy, name: string): string =
   ## Check both spellings of resource aliases before dispatching to the transport.
   if policy.isNil: return ""
