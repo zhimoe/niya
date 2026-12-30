@@ -12,7 +12,7 @@ niya serve --workspace /path/to/repo --port 0 --print-ready \
 监听成功后 stdout 输出一行并立即刷新，诊断走 stderr。启动失败时没有 ready 行，进程非零退出。示例中的版本、PID 和端口随运行环境变化。
 
 ```json
-{"type":"ready","protocolVersion":1,"niyaVersion":"0.8.6","url":"http://127.0.0.1:54321","workspace":"/path/to/repo","pid":12345}
+{"type":"ready","protocolVersion":1,"niyaVersion":"1.0.0","url":"http://127.0.0.1:54321","workspace":"/path/to/repo","pid":12345}
 ```
 
 - 宿主提供 `--token-file`、`--token` 或 `NIYA_HTTP_TOKEN` 时 ready 不含密钥。自动生成时仅在 ready 中附带 `token`。请勿记录 ready 原文。

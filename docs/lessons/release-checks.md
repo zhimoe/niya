@@ -4,7 +4,7 @@
 
 ## 自动发布
 
-推送形如 `v0.8.6` 的标签会触发 [Release 工作流](../../.github/workflows/release.yml)：
+推送形如 `v1.0.0` 的标签会触发 [Release 工作流](../../.github/workflows/release.yml)：
 
 1. 校验标签与 `src/niya/release_info.nim` 的 `NiyaVersion` 一致，且标签提交可从 `origin/main` 到达。
 2. 在 Linux 上执行 `nim check`、`nimble test` 和嵌入示例检查，然后构建 Linux 与 Windows x64 包。
@@ -12,11 +12,11 @@
 4. 解包冒烟测试、生成 `SHA256SUMS`，创建或更新 GitHub Release。
 
 ```sh
-git tag -a v0.8.6 -m "Niya 0.8.6"
-git push origin v0.8.6
+git tag -a v1.0.0 -m "Niya 1.0.0"
+git push origin v1.0.0
 ```
 
-已有标签可以在 Actions 的 Release 工作流里手动输入标签补发，例如 `v0.8.6`；工作流会校验标签指向的提交仍满足上述版本和分支条件。若旧标签带有后续才修复的 lint 问题，可同时勾选 `skip_lint` 跳过风格检查；新版本仍应通过标签推送触发的完整检查。自动工作流只覆盖编译、单元/集成测试和包结构检查，下面的打包与发布验收步骤仍用于发布前的人工交互验证。
+已有标签可以在 Actions 的 Release 工作流里手动输入标签补发，例如 `v1.0.0`；工作流会校验标签指向的提交仍满足上述版本和分支条件。若旧标签带有后续才修复的 lint 问题，可同时勾选 `skip_lint` 跳过风格检查；新版本仍应通过标签推送触发的完整检查。自动工作流只覆盖编译、单元/集成测试和包结构检查，下面的打包与发布验收步骤仍用于发布前的人工交互验证。
 
 ## 打包
 
