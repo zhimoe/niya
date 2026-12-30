@@ -27,7 +27,10 @@ class ModelServer(http.server.BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         content = request["messages"][-1]["content"]
         self.server.prompts.put(content)
-        chunk = {"choices": [{"delta": {"content": "ECHO:" + str(content)}, "finish_reason": "stop"}]}
+        # Distinguish fresh replies from earlier ECHO rows still visible in
+        # the console. The input hint can also be visible before a turn starts.
+        reply = "ECHO:images-received" if isinstance(content, list) else "ECHO:" + content
+        chunk = {"choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]}
         body = ("data: " + json.dumps(chunk) + "\n\ndata: [DONE]\n\n").encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -222,6 +225,7 @@ def check_console(binary, root):
                             send_keys(keys, "\r")
                             submitted = server.prompts.get(timeout=8)
                             assert submitted == pasted.replace("\r\n", "\n"), repr(submitted)
+                            wait_for("ECHO:xxxfirst", child)
                             wait_for(label, child)
                             # Console hosts inject dropped files as a batch of Unicode key records.
                             image_data = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0l"
@@ -240,7 +244,7 @@ def check_console(binary, root):
                                     if part["type"] == "image_url"] == [
                                 "data:image/png;base64," + image_data
                             ] * 2
-                            wait_for("ECHO:", child)
+                            wait_for("ECHO:images-received", child)
                             wait_for(label, child)
                         elif no_alt:
                             send_keys(keys, "/session\r")
@@ -249,7 +253,10 @@ def check_console(binary, root):
                             wait_for("History search", child)
                             send_keys(keys, "\x07")
                         send_keys(keys, "/quit\r")
-                        assert child.wait(timeout=8) == 0
+                        try:
+                            assert child.wait(timeout=8) == 0
+                        except subprocess.TimeoutExpired as exc:
+                            raise AssertionError(f"/quit timed out ({term=}, {no_alt=}):\n{screen()}") from exc
                     finally:
                         if child.poll() is None:
                             child.kill()
