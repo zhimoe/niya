@@ -1,1 +1,1 @@
-const NiyaVersion* = "1.0.0"
+const NiyaVersion* = "1.0.2"

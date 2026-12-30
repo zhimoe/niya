@@ -5,7 +5,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/zhimoe/niya/main/install.sh | sh
 #
 # Environment variables:
-#   NIYA_VERSION       Release tag to install, for example 1.0.0 or v1.0.0.
+#   NIYA_VERSION       Release tag to install, for example 1.0.2 or v1.0.2.
 #   NIYA_INSTALL_DIR   Directory that receives the niya binary (default: ~/.local/bin).
 #   NIYA_RELEASES_URL  Release base URL (default: https://github.com/zhimoe/niya/releases).
 
