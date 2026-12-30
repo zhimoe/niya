@@ -1760,9 +1760,11 @@ proc searchExcerpt*(text: string, terms: openArray[string], width: int): string 
   truncateVisible(leading & plain[first .. ^1], width)
 
 proc selectSearchableOption*(title: string, options: openArray[QuestionOption], initialQuery = "",
-                             selectedQuery: ptr string = nil): int =
-  ## Return the selected original index, or -1 on cancellation.
-  if options.len == 0: return -1
+                             selectedQuery: ptr string = nil,
+                             allowToggleAll = false,
+                             toggleAllHint = ""): int =
+  ## Return the selected original index, -2 when Ctrl+A toggles scope (if allowToggleAll), or -1 on cancellation.
+  if options.len == 0 and not allowToggleAll: return -1
   var searchable: seq[string]
   for option in options:
     searchable.add(unicode.toLower(option.label & " " & option.description))
@@ -1783,8 +1785,9 @@ proc selectSearchableOption*(title: string, options: openArray[QuestionOption], 
       if matched: matches.add(index)
     cursor = clamp(cursor, 0, max(0, matches.high))
     let first = clamp(cursor - visible + 1, 0, max(0, matches.len - visible))
+    let togglePart = if allowToggleAll and toggleAllHint.len > 0: " · " & toggleAllHint else: ""
     var lines = @[styleBold(title), "  Filter: " & fitScreenRow(stripAnsi(query), max(1, cols - 12)),
-      styleMuted("  ↑/↓ move · PgUp/PgDn page · Enter select · Esc cancel")]
+      styleMuted("  ↑/↓ move · PgUp/PgDn page" & togglePart & " · Enter select · Esc cancel")]
     if matches.len == 0: lines.add(styleMuted("  No matching entries"))
     for position in first ..< min(matches.len, first + visible):
       let option = options[matches[position]]
@@ -1823,6 +1826,11 @@ proc selectSearchableOption*(title: string, options: openArray[QuestionOption], 
         clearRenderedLines(rendered)
         if not selectedQuery.isNil: selectedQuery[] = query
         return matches[cursor]
+    of kkCtrlA:
+      if allowToggleAll:
+        clearRenderedLines(rendered)
+        if not selectedQuery.isNil: selectedQuery[] = query
+        return -2
     of kkEscape, kkCtrlC, kkCtrlD, kkEof:
       clearRenderedLines(rendered)
       return -1

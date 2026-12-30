@@ -2567,27 +2567,43 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
       of "/resume":
         let resumeArg = arg.strip()
         let lowResume = resumeArg.toLowerAscii()
-        let crossWs = lowResume == "all" or lowResume == "--all" or resumeArg.len > 0
-        var sessions: seq[SessionSummaryInfo] = @[]
-        if lowResume == "all" or lowResume == "--all":
-          sessions = opListSessions(rt, allWorkspaces = true)
-        elif resumeArg.len > 0:
-          for hit in opSearchSessions(rt, resumeArg, allWorkspaces = true, limit = 50):
-            sessions.add(hit.summary)
-        else:
-          sessions = opListSessions(rt)
+        var showAll = lowResume == "all" or lowResume == "--all" or resumeArg.len > 0
+        var filterQuery = if lowResume in ["all", "--all"]: "" else: resumeArg
+        proc loadResumeSessions(allWs: bool, q: string): seq[SessionSummaryInfo] =
+          if q.len > 0:
+            for hit in opSearchSessions(rt, q, allWorkspaces = allWs, limit = 50):
+              result.add(hit.summary)
+          else:
+            result = opListSessions(rt, allWorkspaces = allWs)
+        var sessions = loadResumeSessions(showAll, filterQuery)
+        if sessions.len == 0 and not showAll:
+          let allSessions = loadResumeSessions(true, "")
+          if allSessions.len > 0:
+            vp.printAboveDock("  " & styleBrand("No saved sessions in this workspace (" &
+              $allSessions.len & " in other workspaces · run /resume --all)"))
+            continue
         if sessions.len == 0:
           vp.printAboveDock("  " & styleBrand(
-            if crossWs: "No saved sessions matched across workspaces."
+            if showAll: "No saved sessions matched across workspaces."
             else: "No saved sessions found for this workspace."))
         else:
+          var chosen = -1
           suspendEditor()
-          let chosen = try:
-            pickSavedSession(sessions, showWorkspace = crossWs,
-              title = (if crossWs: "Resume session (all workspaces)" else: "Resume session"))
+          try:
+            while true:
+              var nextQuery = filterQuery
+              chosen = pickSavedSession(sessions, showWorkspace = showAll,
+                title = (if showAll: "Resume session (all workspaces)" else: "Resume session"),
+                initialQuery = filterQuery, selectedQuery = addr nextQuery, allowToggleAll = true)
+              if chosen == -2:
+                showAll = not showAll
+                filterQuery = nextQuery
+                sessions = loadResumeSessions(showAll, "")
+                continue
+              break
           finally:
             resumeEditor()
-          if chosen >= 0:
+          if chosen >= 0 and chosen < sessions.len:
             let swRes = opSwitchSession(rt, sessions[chosen].filePath)
             if swRes.ok:
               vp.restoreTranscript()

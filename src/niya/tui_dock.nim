@@ -242,8 +242,8 @@ const
       group: scgSession,
       summary: "Pick and resume a saved session (--all or query across workspaces)",
       details: @[
-        "/resume                   Browse saved sessions in the current workspace",
-        "/resume --all             Browse saved sessions across all workspaces",
+        "/resume                   Browse saved sessions in the current workspace (Ctrl+A toggles all)",
+        "/resume --all             Browse saved sessions across all workspaces (Ctrl+A toggles current)",
         "/resume <query>           Search and pick matching sessions across workspaces"
       ]
     ),
@@ -2226,7 +2226,9 @@ proc showConversationMatch*(vp: DockViewport, item: ConversationSearchItem, quer
 proc pickSavedSession*(sessions: openArray[SessionSummaryInfo],
                        showWorkspace = false,
                        title = "Resume session",
-                       initialQuery = ""): int =
+                       initialQuery = "",
+                       selectedQuery: ptr string = nil,
+                       allowToggleAll = false): int =
   var options: seq[QuestionOption]
   for info in sessions:
     let wsTag = if showWorkspace and info.cwd.len > 0:
@@ -2234,7 +2236,9 @@ proc pickSavedSession*(sessions: openArray[SessionSummaryInfo],
       else: ""
     options.add(QuestionOption(label: info.displayName,
       description: wsTag & info.id & " · " & $info.messageCount & " messages · " & info.timestamp))
-  selectSearchableOption(title, options, initialQuery)
+  let toggleHint = if showWorkspace: "Ctrl+A current workspace" else: "Ctrl+A all workspaces"
+  selectSearchableOption(title, options, initialQuery, selectedQuery = selectedQuery,
+    allowToggleAll = allowToggleAll, toggleAllHint = toggleHint)
 
 proc usageDelta*(after, before: Usage): Usage =
   Usage(
