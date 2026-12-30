@@ -43,7 +43,7 @@ For macOS 11+ (Intel, or Apple Silicon with Rosetta 2) and Linux x64, run the in
 curl -fsSL https://raw.githubusercontent.com/zhimoe/niya/main/install.sh | sh
 ```
 
-The installer downloads the latest GitHub release, verifies it against the published `SHA256SUMS`, and installs `niya` to `~/.local/bin`. Set `NIYA_INSTALL_DIR` to choose another directory, or pin a version with `NIYA_VERSION=1.0.2`. Add the install directory to `PATH`.
+The installer downloads the latest GitHub release, verifies it against the published `SHA256SUMS`, and installs `niya` to `~/.local/bin`. Set `NIYA_INSTALL_DIR` to choose another directory, or pin a version with `NIYA_VERSION=1.0.4`. Add the install directory to `PATH`.
 
 ### Build from Source
 
