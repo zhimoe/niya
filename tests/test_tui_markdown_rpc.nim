@@ -1863,7 +1863,7 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     check "/rewind" in narrowText
     check "Rewind conversation branch" in narrowText
 
-  test "image paste chips, Rex temp paths, and slash command disambiguation":
+  test "fast-reject paste, attachment bar, Rex temp paths, and slash command disambiguation":
     check isSlashCommandInput("/help")
     check isSlashCommandInput("/paste clear")
     check not isSlashCommandInput("/var/folders/42/tmp/rex-clipboard-abc.png")
@@ -1871,10 +1871,20 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     check not isSlashCommandInput("/help\nsecond line")
     check not isSlashCommandInput("/")
 
+    # Ordinary CJK, emoji, backslash, multiline, and oversized pastes fast-reject cleanly.
+    for sample in [
+      "你好世界",
+      "测试一下中文粘贴",
+      "😀🎉🚀✨",
+      r"路径\中文\测试",
+      "\"带引号\\中文测试\"",
+      "第一行\n/tmp/not-scanned.png",
+      "a".repeat(MaxImagePasteInspectBytes + 16) & ".png",
+    ]:
+      check not mightContainImagePath(sample)
+      check droppedImagePaths(sample).len == 0
+
     check formatImageChip(1) == "[Image #1]"
-    check findImageChipIds("compare [Image #1] and [Image #2]") == @[1, 2]
-    check stripImageChips("see [Image #1] here") == "see here"
-    check stripImageChips("see [Image #1] and [Image #2]", targetId = 1) == "see and [Image #2]"
 
     let tmpDir = getTempDir() / ("niya_img_paste_" & $nowUnixMs())
     createDir(tmpDir)
@@ -1884,16 +1894,48 @@ with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
     check droppedImagePaths(imgPath) == @[imgPath]
     check droppedImagePaths("file://" & imgPath) == @[imgPath]
 
+    # file:// URI with percent-encoded Chinese filename resolves cleanly via std/uri.
+    let cjkImg = tmpDir / "截图.png"
+    writeFile(cjkImg, "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR")
+    check droppedImagePaths("file://" & tmpDir & "/%E6%88%AA%E5%9B%BE.png") == @[cjkImg]
+
+    # Attachment bar keeps editor text pure and Backspace on empty input pops last attachment.
     let wsDir = getTempDir() / ("niya_img_ws_" & $nowUnixMs())
     createDir(wsDir)
     defer: removeDir(wsDir)
-    let policy = newSecurityPolicy(wsDir, wsDir / ".niya-agent", smAuto)
+    let agentDir = wsDir / ".niya-agent"
+    createDir(agentDir)
+    let cfg = loadConfigBundle(wsDir, agentDir, projectTrusted = false, loadContext = false)
+    let reg = newProviderRegistry(cfg)
+    let (model, _) = reg.resolveModel(cfg, "openai/gpt-4o", "", "")
+    let sess = newSessionManager(wsDir, wsDir / "sessions", persist = false)
+    defer: sess.close()
+    let policy = newSecurityPolicy(wsDir, agentDir, smAuto)
     policy.sandboxMode = sandboxWorkspaceWrite
+    let rt = newAgentRuntime(cfg, reg, newToolRegistry(DefaultBuiltInTools), nil, @[], policy, sess, model, tlOff)
+    defer: rt.close()
+
     # User-pasted screenshot outside workspace is permitted, while sensitive paths remain blocked.
     check policy.checkUserAttachedImageRead(imgPath) == ""
     let envFile = tmpDir / ".env.png"
     writeFile(envFile, "\x89PNG\r\n\x1a\n")
     check policy.checkUserAttachedImageRead(envFile).len > 0
+
+    let ed = newInputEditor(workspaceRoot = wsDir)
+    let vp = DockViewport(rt: rt, ed: ed, transcript: newTranscript(), fullScreen: true, suspended: false, attachmentIndex: -1)
+    ed.setText("请分析这张截图")
+    discard vp.handleDockKey(KeyEvent(kind: kkPaste, text: imgPath), nil)
+    check vp.draftImages.len == 1
+    check ed.currentText() == "请分析这张截图"
+
+    # Non-empty Backspace edits text without dropping the attachment.
+    discard vp.handleDockKey(KeyEvent(kind: kkBackspace), nil)
+    check vp.draftImages.len == 1
+
+    # Empty-input Backspace pops the last attached image cleanly.
+    ed.setText("")
+    discard vp.handleDockKey(KeyEvent(kind: kkBackspace), nil)
+    check vp.draftImages.len == 0
 
   test "unified offline catalog (OpenAI, Claude, DeepSeek, Qwen) and models.dev sync":
     let catProvs = loadEmbeddedCatalogProviders()

@@ -1,6 +1,6 @@
 # Interactive Docked TUI (persistent bottom input bar, live status border, searchable /model selector, streaming Markdown).
 
-import std/[atomics, base64, json, monotimes, options, os, sets, strutils, tables, tempfiles, times]
+import std/[atomics, base64, json, monotimes, options, os, sets, strutils, tables, tempfiles, times, uri]
 when not defined(windows):
   from std/posix import SIGTERM, SIGHUP, exitnow, signal
 from std/unicode import toLower
@@ -681,75 +681,27 @@ proc isSlashCommandInput*(line: string): bool =
     return false
   rest != "." and rest != ".."
 
+const MaxImagePasteInspectBytes* = 4096
+
+proc mightContainImagePath*(s: string): bool =
+  ## O(n) fast-reject filter so ordinary text, multiline code, Chinese prose,
+  ## emoji, or large log pastes skip all path parsing and filesystem stat calls.
+  if s.len == 0 or s.len > MaxImagePasteInspectBytes or '\n' in s:
+    return false
+  let low = s.toLowerAscii()
+  for ext in [".png", ".jpg", ".jpeg", ".gif", ".webp"]:
+    if ext in low:
+      return true
+  false
+
 proc formatImageChip*(id: int): string =
   "[Image #" & $id & "]"
 
 proc formatImageBadges*(images: openArray[DraftImage]): string =
   var parts: seq[string] = @[]
-  for idx, img in images:
-    let id = if img.id > 0: img.id else: idx + 1
-    parts.add(formatImageChip(id))
+  for idx, _ in images:
+    parts.add(formatImageChip(idx + 1))
   parts.join(" ")
-
-proc parseImageChipAt*(text: string, pos: int): tuple[tokLen: int, id: int] =
-  if pos < 0 or pos + 9 >= text.len or not text.continuesWith("[Image #", pos):
-    return (0, 0)
-  let closePos = text.find(']', start = pos + 8)
-  if closePos <= pos + 8:
-    return (0, 0)
-  let digits = text[pos + 8 ..< closePos]
-  for ch in digits:
-    if ch notin {'0'..'9'}:
-      return (0, 0)
-  try:
-    let id = parseInt(digits)
-    if id <= 0: return (0, 0)
-    return (closePos - pos + 1, id)
-  except ValueError:
-    return (0, 0)
-
-proc findImageChipIds*(text: string): seq[int] =
-  var i = 0
-  while i < text.len:
-    let (tokLen, id) = parseImageChipAt(text, i)
-    if tokLen > 0:
-      result.add(id)
-      i += tokLen
-    else:
-      inc i
-
-proc stripImageChips*(text: string, targetId = 0): string =
-  var i = 0
-  while i < text.len:
-    let (tokLen, id) = parseImageChipAt(text, i)
-    if tokLen > 0 and (targetId == 0 or id == targetId):
-      i += tokLen
-      if i < text.len and text[i] == ' ':
-        inc i
-    else:
-      result.add(text[i])
-      inc i
-  result = result.strip()
-
-proc hexDigitValue(c: char): int =
-  case c
-  of '0'..'9': ord(c) - ord('0')
-  of 'a'..'f': ord(c) - ord('a') + 10
-  of 'A'..'F': ord(c) - ord('A') + 10
-  else: -1
-
-proc percentDecodePath(s: string): string =
-  var i = 0
-  while i < s.len:
-    if s[i] == '%' and i + 2 < s.len:
-      let hi = hexDigitValue(s[i + 1])
-      let lo = hexDigitValue(s[i + 2])
-      if hi >= 0 and lo >= 0:
-        result.add(chr((hi shl 4) or lo))
-        i += 3
-        continue
-    result.add(s[i])
-    inc i
 
 proc unescapeShellPath(s: string): string =
   if '\\' notin s:
@@ -777,10 +729,13 @@ proc normalizeDroppedImageCandidate(raw: string): string =
   else:
     s = unescapeShellPath(s)
   if s.toLowerAscii().startsWith("file://"):
-    var rest = s[7 .. ^1]
-    if rest.toLowerAscii().startsWith("localhost/"):
-      rest = rest[9 .. ^1]
-    s = percentDecodePath(rest)
+    try:
+      let parsed = parseUri(s)
+      if parsed.scheme.toLowerAscii() != "file":
+        return ""
+      s = decodeUrl(parsed.path, decodePlus = false)
+    except CatchableError:
+      return ""
   if not isDroppedAbsolutePath(s) or detectPromptImageMime(s).len == 0:
     return ""
   s
@@ -817,7 +772,7 @@ proc tokenizePasteSegments(s: string): seq[tuple[raw: string, isWs: bool]] =
 
 proc droppedImagePaths*(paste: string): seq[string] =
   let input = paste.strip()
-  if input.len == 0 or '\0' in input:
+  if not mightContainImagePath(input) or '\0' in input:
     return
   let single = normalizeDroppedImageCandidate(input)
   if single.len > 0 and fileExists(single):
@@ -835,71 +790,21 @@ proc clearDraftImages*(vp: DockViewport) =
   vp.nextImageId = 0
   vp.attachmentIndex = -1
 
-proc insertImageChip(vp: DockViewport, id: int) =
-  if vp.isNil or vp.ed.isNil:
-    return
-  let chip = formatImageChip(id)
-  let curLine = vp.ed.lines[vp.ed.cursorLine]
-  let before = if vp.ed.cursorCol > 0: curLine[0 ..< min(vp.ed.cursorCol, curLine.len)] else: ""
-  let prefix = if before.len == 0 or before.endsWith(" "): "" else: " "
-  vp.ed.insertTextAtCursor(prefix & chip & " ")
-
-proc tryDeleteImageChipAtCursor(vp: DockViewport, backward: bool): bool =
-  if vp.isNil or vp.ed.isNil or vp.draftImages.len == 0:
+proc popLastDraftImage*(vp: DockViewport): bool =
+  if vp.isNil or vp.draftImages.len == 0:
     return false
-  let curLine = vp.ed.lines[vp.ed.cursorLine]
-  let col = clamp(vp.ed.cursorCol, 0, curLine.len)
-  var startPos = -1
-  var endPos = -1
-  var targetId = 0
-  if backward:
-    var trimCol = col
-    if trimCol > 0 and curLine[trimCol - 1] == ' ':
-      dec trimCol
-    if trimCol > 0 and curLine[trimCol - 1] == ']':
-      let openPos = curLine.rfind("[Image #", last = trimCol - 1)
-      if openPos >= 0:
-        let (tokLen, id) = parseImageChipAt(curLine, openPos)
-        if tokLen > 0 and openPos + tokLen == trimCol:
-          startPos = openPos
-          endPos = col
-          targetId = id
-  else:
-    let (tokLen, id) = parseImageChipAt(curLine, col)
-    if tokLen > 0:
-      startPos = col
-      endPos = col + tokLen
-      if endPos < curLine.len and curLine[endPos] == ' ':
-        inc endPos
-      targetId = id
-  if startPos < 0 or targetId <= 0:
-    return false
-  vp.ed.lines[vp.ed.cursorLine] = curLine[0 ..< startPos] & curLine[endPos .. ^1]
-  vp.ed.cursorCol = startPos
-  vp.ed.refreshAutocomplete()
-  var idx = -1
-  for i, img in vp.draftImages:
-    if img.id == targetId:
-      idx = i
-      break
-  if idx >= 0:
-    vp.draftImages.delete(idx)
-    if vp.draftImages.len == 0:
-      vp.nextImageId = 0
-      vp.attachmentIndex = -1
-    elif vp.attachmentIndex >= 0:
-      vp.attachmentIndex = min(vp.attachmentIndex, vp.draftImages.high)
+  vp.draftImages.setLen(vp.draftImages.len - 1)
+  if vp.draftImages.len == 0:
+    vp.nextImageId = 0
+    vp.attachmentIndex = -1
+  elif vp.attachmentIndex >= 0:
+    vp.attachmentIndex = min(vp.attachmentIndex, vp.draftImages.high)
   true
 
 proc takeDraftImages*(vp: DockViewport, promptText = ""): seq[ContentBlock] =
-  let present = if promptText.strip().len > 0: findImageChipIds(promptText) else: @[]
-  if present.len > 0:
-    for attachment in vp.draftImages:
-      if attachment.id in present:
-        result.add(attachment.image)
-  else:
-    for attachment in vp.draftImages:
-      result.add(attachment.image)
+  discard promptText
+  for attachment in vp.draftImages:
+    result.add(attachment.image)
   vp.clearDraftImages()
 
 proc attachClipboardImage*(vp: DockViewport): string =
@@ -911,7 +816,6 @@ proc attachClipboardImage*(vp: DockViewport): string =
   let id = vp.nextImageId
   vp.draftImages.add(DraftImage(id: id, name: "Clipboard image", bytes: clip.dataBase64.len div 4 * 3 - padding,
     image: imageBlock(clip.dataBase64, clip.mimeType)))
-  vp.insertImageChip(id)
 
 proc readValidatedDroppedImage(vp: DockViewport, path: string, permission: PermissionPromptCallback): Option[DraftImage] =
   let mime = detectPromptImageMime(path)
@@ -949,42 +853,41 @@ proc readValidatedDroppedImage(vp: DockViewport, path: string, permission: Permi
     return none(DraftImage)
 
 proc attachDroppedImages(vp: DockViewport, paste: string, permission: PermissionPromptCallback): bool =
+  if not mightContainImagePath(paste):
+    return false
   let trimmed = paste.strip()
   let single = normalizeDroppedImageCandidate(trimmed)
   if single.len > 0 and fileExists(single):
     let imgOpt = vp.readValidatedDroppedImage(single, permission)
     if imgOpt.isSome:
-      let img = imgOpt.get
-      vp.draftImages.add(img)
-      vp.insertImageChip(img.id)
+      vp.draftImages.add(imgOpt.get)
     return true
 
   let segs = tokenizePasteSegments(paste)
-  var rewritten = ""
-  var attachedCount = 0
+  var remaining = ""
   var sawCandidate = false
   for seg in segs:
     if seg.isWs:
-      rewritten.add(seg.raw)
+      if remaining.len > 0:
+        remaining.add(seg.raw)
       continue
     let cand = normalizeDroppedImageCandidate(seg.raw)
     if cand.len > 0 and fileExists(cand):
       sawCandidate = true
       let imgOpt = vp.readValidatedDroppedImage(cand, permission)
       if imgOpt.isSome:
-        let img = imgOpt.get
-        vp.draftImages.add(img)
-        inc attachedCount
-        rewritten.add(formatImageChip(img.id))
+        vp.draftImages.add(imgOpt.get)
       continue
-    rewritten.add(seg.raw)
+    remaining.add(seg.raw)
 
   if not sawCandidate:
     return false
-  if attachedCount > 0 and rewritten.len > 0 and not rewritten.endsWith(" ") and not rewritten.endsWith("\n"):
-    rewritten.add(" ")
-  if rewritten.len > 0 and not vp.ed.isNil:
-    vp.ed.insertTextAtCursor(rewritten)
+  let cleanRemaining = remaining.strip()
+  if cleanRemaining.len > 0 and not vp.ed.isNil:
+    let curLine = vp.ed.lines[vp.ed.cursorLine]
+    let before = if vp.ed.cursorCol > 0: curLine[0 ..< min(vp.ed.cursorCol, curLine.len)] else: ""
+    let prefix = if before.len == 0 or before.endsWith(" "): "" else: " "
+    vp.ed.insertTextAtCursor(prefix & cleanRemaining)
   true
 
 proc attachmentLabel*(image: DraftImage): string =
@@ -1022,9 +925,9 @@ proc draftAttachmentRows(vp: DockViewport, width, rows: int): seq[string] =
   if count == 0: return
   let expanded = vp.attachmentIndex >= 0
   let hint = if expanded: " · ↑/↓ select · Del remove · Esc close"
-             else: " · Ctrl+O"
+             else: " · Backspace or Ctrl+O"
   let summary = if count == 1 and not expanded:
-                  formatImageChip(if vp.draftImages[0].id > 0: vp.draftImages[0].id else: 1) & " · " & attachmentLabel(vp.draftImages[0])
+                  formatImageChip(1) & " · " & attachmentLabel(vp.draftImages[0])
                 else:
                   formatImageBadges(vp.draftImages[0 ..< min(count, 3)]) &
                     (if count > 3: " +" & $(count - 3) else: "") & " · " &
@@ -1394,10 +1297,7 @@ proc handleDockKey*(vp: DockViewport, ev: KeyEvent,
         vp.loadAttachmentPreview()
         return none(EditorOutcome)
       of kkDelete, kkBackspace:
-        let removedId = vp.draftImages[vp.attachmentIndex].id
         vp.draftImages.delete(vp.attachmentIndex)
-        if removedId > 0 and not vp.ed.isNil:
-          vp.ed.setText(stripImageChips(vp.ed.currentText(), removedId))
         if vp.draftImages.len == 0:
           vp.nextImageId = 0
         vp.attachmentIndex = min(vp.attachmentIndex, vp.draftImages.high)
@@ -1412,9 +1312,7 @@ proc handleDockKey*(vp: DockViewport, ev: KeyEvent,
       vp.preview.closePreview()
       vp.mouseSelection = none(ScreenSelection)
       return none(EditorOutcome)
-    if ev.kind == kkBackspace and vp.tryDeleteImageChipAtCursor(backward = true):
-      return none(EditorOutcome)
-    if ev.kind == kkDelete and vp.tryDeleteImageChipAtCursor(backward = false):
+    if ev.kind == kkBackspace and vp.ed.currentText().len == 0 and vp.popLastDraftImage():
       return none(EditorOutcome)
     if not vp.rt.isNil and shellPrefixLen(vp.ed.currentText()) == 0:
       when defined(macosx):
@@ -2093,8 +1991,11 @@ proc restoreEntries(vp: DockViewport, branchEntries: openArray[SessionEntry],
       for b in msg.userBlocks:
         if b.kind == ckImage: inc imgCount
       if imgCount > 0:
-        let tag = "[" & $imgCount & (if imgCount == 1: " image]" else: " images]")
-        text = if text.len > 0: text & "\n" & tag else: tag
+        var badges: seq[string] = @[]
+        for i in 1 .. imgCount:
+          badges.add(formatImageChip(i))
+        let tag = badges.join(" ")
+        text = if text.len > 0: text & " " & tag else: tag
       vp.transcript.separateUserBlock()
       discard vp.transcript.beginSegment(segUser, promptTitle(text), entry.id,
         prompt = promptEchoText(text))

@@ -1764,9 +1764,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
             vp.printAboveDock("  " & styleMuted("No collapsible tool outputs available."))
       of "/paste":
         if arg.toLowerAscii() in ["clear", "off"]:
-          discard vp.takeDraftImages()
-          if not vp.ed.isNil:
-            vp.ed.setText(stripImageChips(vp.ed.currentText()))
+          vp.clearDraftImages()
           vp.printAboveDock("  " & styleMuted("Cleared draft images."))
         else:
           let error = vp.attachClipboardImage()
@@ -2709,7 +2707,7 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
     # 3. Normal user message or `/skill:<name>` -> render user block in the transcript + run docked agent turn
     if vp.fullScreen:
       var display = outcome.displayText
-      if vp.draftImages.len > 0 and findImageChipIds(display).len == 0:
+      if vp.draftImages.len > 0:
         let badges = formatImageBadges(vp.draftImages)
         if display.len > 0: display.add(" ")
         display.add(badges)

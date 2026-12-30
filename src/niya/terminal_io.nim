@@ -2040,18 +2040,22 @@ proc readClipboardImage*(): tuple[ok: bool, dataBase64: string, mimeType: string
       try:
         when not defined(windows):
           try: setFilePermissions(tmpPath, {fpUserRead, fpUserWrite}) except CatchableError: discard
-        let script = "set outPath to POSIX file " & strutils.escape(tmpPath) & "\n" &
-          "try\n" &
-          "  set imgData to the clipboard as «class PNGf»\n" &
-          "  set fh to open for access outPath with write permission\n" &
-          "  set eof fh to 0\n" &
-          "  write imgData to fh\n" &
-          "  close access fh\n" &
-          "  return \"ok\"\n" &
-          "on error\n" &
-          "  return \"no_image\"\n" &
-          "end try"
-        let (outp, code) = capture(@[findExe("osascript"), "-e", script])
+        const jxaScript = """function run(argv) {
+  ObjC.import("AppKit");
+  var outPath = argv[0];
+  var pb = $.NSPasteboard.generalPasteboard;
+  var img = $.NSImage.alloc.initWithPasteboard(pb);
+  if (img.isNil()) { return "no_image"; }
+  var tiff = img.TIFFRepresentation;
+  if (tiff.isNil()) { return "no_image"; }
+  var rep = $.NSBitmapImageRep.imageRepWithData(tiff);
+  if (rep.isNil()) { return "no_image"; }
+  var pngType = typeof $.NSBitmapImageFileTypePNG !== "undefined" ? $.NSBitmapImageFileTypePNG : 4;
+  var png = rep.representationUsingTypeProperties(pngType, $({}));
+  if (png.isNil()) { return "no_image"; }
+  return png.writeToFileAtomically(outPath, true) ? "ok" : "write_failed";
+}"""
+        let (outp, code) = capture(@[findExe("osascript"), "-l", "JavaScript", "-e", jxaScript, tmpPath])
         if code == 0 and outp.strip() == "ok" and fileExists(tmpPath):
           if getFileSize(tmpPath) > MaxClipImageBytes: return (false, "", "", "Clipboard image exceeds 10 MB limit.")
           return finalizePngBytes(readFile(tmpPath))
@@ -2060,7 +2064,7 @@ proc readClipboardImage*(): tuple[ok: bool, dataBase64: string, mimeType: string
       finally:
         if fileExists(tmpPath):
           try: removeFile(tmpPath) except CatchableError: discard
-    return (false, "", "", "No PNG image found on macOS clipboard.")
+    return (false, "", "", "No image found on macOS clipboard.")
 
   elif defined(windows):
     let ps = if findExe("powershell.exe").len > 0: findExe("powershell.exe") else: findExe("powershell")
