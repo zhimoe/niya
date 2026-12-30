@@ -1491,7 +1491,7 @@ when defined(windows):
     let expected = newWideCString(text)
     let started = getMonoTime()
     var matched, lastRecord, scanned: int
-    var previousCr = false
+    var previousCr, skippedBom: bool
     while true:
       for i in scanned ..< count.int:
         let key = records[i].key
@@ -1503,6 +1503,11 @@ when defined(windows):
           # Older conhost builds may synthesize Alt+numpad for Unicode text.
           if key.wVirtualKeyCode in 0x60 .. 0x69 and (key.dwControlKeyState and 0x02) != 0: continue
         let unit = cast[uint16](key.uChar)
+        # clip.exe can keep the UTF-16 byte order mark in CF_UNICODETEXT
+        # even when conhost emits only the following text as input events.
+        if matched == 0 and cast[uint16](expected[0]) == 0xfeff and unit != 0xfeff:
+          inc matched
+          skippedBom = true
         if cast[uint16](expected[matched]) == 0 and not (previousCr and unit == 10): break
         for repetition in 0 ..< max(1, cast[uint16](key.wRepeatCount).int):
           if previousCr and unit == 10:
@@ -1526,7 +1531,7 @@ when defined(windows):
     var consumed: cint
     if readConsoleInput(handle, addr records[0], lastRecord.cint, addr consumed) == 0 or consumed != lastRecord:
       return false
-    consolePasteText = text
+    consolePasteText = if skippedBom: text[3 .. ^1] else: text
     true
 
   proc readInputByte(timeoutMs: int, detectPaste = false): int =

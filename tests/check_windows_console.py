@@ -217,9 +217,11 @@ def check_console(binary, root):
                                     records.clear()
                                     time.sleep(0.015)
                             wait_for("second paste line", child)
-                            assert server.prompts.empty(), "Pasting submitted the prompt"
+                            if not server.prompts.empty():
+                                raise AssertionError(f"Pasting submitted the prompt: {server.prompts.get_nowait()!r}")
                             send_keys(keys, "\r")
-                            assert server.prompts.get(timeout=8) == pasted.replace("\r\n", "\n")
+                            submitted = server.prompts.get(timeout=8)
+                            assert submitted == pasted.replace("\r\n", "\n"), repr(submitted)
                             wait_for(label, child)
                             # Console hosts inject dropped files as a batch of Unicode key records.
                             image_data = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0l"
