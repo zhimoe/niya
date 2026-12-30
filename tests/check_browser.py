@@ -135,6 +135,11 @@ def main():
             "\"$AGENT_BROWSER_EXECUTABLE_PATH\" \"$AGENT_BROWSER_SKILLS_DIR\" \"$PATH\""
         )
 
+        if os.name == "nt":
+            # Git Bash prepends its runtime paths and maps drives to MSYS paths.
+            # Verify actual executable resolution, converting back to native form.
+            dump_env_cmd = dump_env_cmd.replace('"$PATH"', '"$(cygpath -aw "$(command -v agent-browser.exe)")"')
+
         # Default status, auto-detected local agent-browser binary, and shell env injection.
         res = run_rpc(binary, agent, workspace, env, [
             {"id": "s0", "type": "get_browser_status"},
@@ -165,7 +170,10 @@ def main():
         assert auto_parts[2] == "1", auto_parts
         assert norm(auto_parts[4]) == norm(fake_chrome), auto_parts
         assert norm(auto_parts[5]) == norm(skill_dir), auto_parts
-        assert norm(auto_parts[6]).split(os.pathsep)[0] == norm(bin_dir), auto_parts
+        if os.name == "nt":
+            assert os.path.samefile(auto_parts[6], fake_agent_browser), auto_parts
+        else:
+            assert norm(auto_parts[6].split(os.pathsep)[0]) == norm(bin_dir), auto_parts
 
         cdp_parts = res["env_cdp"]["data"]["output"].split("|")
         assert cdp_parts[0] == "", cdp_parts

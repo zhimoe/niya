@@ -22,6 +22,12 @@ niya serve --workspace /path/to/repo --port 0 --print-ready \
 - `GET /v1/capabilities` 返回 protocolVersion、niyaVersion、workspace、additionalDirs、subagentsEnabled、features、limits。按功能名启用 UI，子代理还需 `--subagents`，浏览器控制对应 `browser`。默认 8 个活跃会话，可用 `--max-sessions` 调整。请求体上限 8 MiB，每会话最多 32 个 SSE 订阅，历史窗口 512 条，单订阅队列 256 条。
 - 错误体形如 `{"error":"Session is busy","code":"busy"}`。常见错误包括 400 invalid_request、401 unauthorized、403 outside_workspace / forbidden、404 not_found、405 unsupported、409 busy / not_running / session_locked、422 not_a_git_worktree、429 或 503 queue_full、500 internal。
 
+## 请求与连接限制
+
+- `limits.maxConnections` 为 128。未读完的请求、空闲长连接与 SSE 均占用名额。达到上限后暂停接收新连接，已有连接释放后继续。
+- `limits.readTimeoutMs` 为 10000。每次请求须在 10 秒内传完请求行、头部和正文。已读到请求行时超时返回 408，否则关闭连接。此期限不限制已开始的模型执行或 SSE 推送。
+- `GET /v1/models` 和 `GET /v1/providers` 在工作线程读取配置和执行凭据命令。两者合计最多同时运行 4 个查询，超出时返回 503。客户端应稍后重试。
+
 ## 增量终端客户端
 
 `niya connect` 需要 capabilities.features 中的 `updates`。现有 SSE 客户端可保持原有实现。

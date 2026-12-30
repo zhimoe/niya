@@ -11,6 +11,9 @@ import os
 from pathlib import Path
 import queue
 import re
+import socket
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import subprocess
 import sys
 import tempfile
@@ -215,6 +218,72 @@ def wait_for_event(events, kind, start=0, timeout=10, predicate=None):
     raise AssertionError(f"Timed out waiting for {kind}: {events[-10:]}")
 
 
+def check_catalog_and_reads(port, token, agent, workspace):
+    # Hold credential lookup open until another request has been served.
+    config = agent / "models.json"
+    original = config.read_text(encoding="utf-8")
+    settings = json.loads(original)
+    settings["providers"]["local-test"]["apiKey"] = "!python3 slow_key.py"
+    config.write_text(json.dumps(settings), encoding="utf-8")
+    (workspace / "slow_key.py").write_text(
+        "from pathlib import Path\nimport time\nPath('started').touch()\n"
+        "for _ in range(250):\n"
+        "    if Path('release').exists(): break\n"
+        "    time.sleep(.02)\nprint('test-key')\n", encoding="utf-8")
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for path in ("/v1/models", "/v1/providers"):
+                (workspace / "started").unlink(missing_ok=True)
+                (workspace / "release").unlink(missing_ok=True)
+                pending = pool.submit(request, port, "GET", path, token)
+                try:
+                    deadline = time.monotonic() + 5
+                    while not (workspace / "started").exists() and time.monotonic() < deadline:
+                        time.sleep(.02)
+                    assert (workspace / "started").exists(), path
+                    start = time.monotonic()
+                    assert request(port, "GET", "/v1/health")[0] == 200
+                    assert time.monotonic() - start < 2 and not pending.done(), path
+                finally:
+                    (workspace / "release").touch()
+                status, data = pending.result(timeout=10)
+                assert status == 200 and "test-key" not in json.dumps(data), data
+    finally:
+        config.write_text(original, encoding="utf-8")
+
+    limits = request(port, "GET", "/v1/capabilities", token)[1]["limits"]
+    assert limits["maxConnections"] == 128
+    assert limits["readTimeoutMs"] == 10000
+    # Incomplete request lines must occupy slots too. A queued request is
+    # served once an accepted client closes, without restarting the server.
+    address = ("127.0.0.1", port)
+    with ExitStack() as stack:
+        clients = [stack.enter_context(socket.create_connection(address, timeout=5))
+                   for _ in range(limits["maxConnections"] + 1)]
+        queued = clients[-1]
+        queued.sendall(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        queued.settimeout(.25)
+        try:
+            queued.recv(1)
+            raise AssertionError("server exceeded the connection limit")
+        except socket.timeout:
+            pass
+        clients[0].close()
+        queued.settimeout(5)
+        response = http.client.HTTPResponse(queued)
+        response.begin()
+        assert response.status == 200, response.status
+        response.close()
+    with socket.create_connection(("127.0.0.1", port), timeout=15) as client:
+        client.sendall(b"POST /v1/sessions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\n{")
+        assert request(port, "GET", "/v1/health")[0] == 200
+        response = http.client.HTTPResponse(client)
+        response.begin()
+        assert response.status == 408, response.status
+        response.close()
+    assert request(port, "GET", "/v1/health")[0] == 200
+
+
 def main():
     binary = str(Path(sys.argv[1]).resolve())
     with tempfile.TemporaryDirectory(prefix="niya-http-") as tmp, \
@@ -252,11 +321,13 @@ def main():
                                      text=True, timeout=10, check=True)
         assert "Usage: niya serve" in help_result.stdout
         with subprocess.Popen([binary, "serve", "--port", "0", "--print-ready",
-                               "--exit-on-stdin-close", "--permission-timeout", "0"],
+                               "--exit-on-stdin-close", "--permission-timeout", "0", "--agent-dir", str(agent)],
                               cwd=workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               env={k: v for k, v in env.items() if k != "NIYA_HTTP_TOKEN"}) as child:
             handshake = json.loads(child.stdout.readline())
             assert handshake["token"]
+            check_catalog_and_reads(int(handshake["url"].rsplit(":", 1)[1]),
+                                    handshake["token"], agent, workspace)
             child.stdin.close()
             child.wait(timeout=5)
             assert child.returncode == 0

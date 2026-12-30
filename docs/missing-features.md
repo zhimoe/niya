@@ -4,13 +4,11 @@
 
 ## 已知问题
 
-- **Windows 多行粘贴健壮性**：`terminal_io.nim` 的 `takeConsolePaste` 要求剪贴板文本在单次 `PeekConsoleInputW` 完整就绪，且未处理 `wRepeatCount > 1` 或穿插鼠标/焦点事件，大段分包粘贴可能退化为逐行回车提交。
 - **多文件 `edit` 审批体验**：对 `.env`/`.git` 与 `ask` 规则的审批发生在 `beginFileMutation` 阶段（早于 `oldText` 匹配预检且无 diff 预览）。
-- **HTTP 异步循环与连接加固**：`serve.nim` 的 `GET /v1/models` 与 `GET /v1/providers` 在异步循环内执行同步配置与 `!command` 调用，且 `asynchttpserver` 缺少连接数上限与读超时（Slowloris）保护。
-- **Profile `output_schema` 预检失败放行**：`subagent_profiles.nim` 对非法或含不支持关键字的 profile `output_schema` 仅记启动诊断并清空 schema，运行期无校验。
 
 ## 验证缺口
 
+- Windows 原生复验 [Git Bash 的浏览器路径](../tests/check_browser.py)、[跨进程任务退出与停止](../tests/check_cross_process_tasks.py)及[分包粘贴](lessons/windows-console.md)。特别检查包间隔超过匹配窗口、首包过短与剪贴板不可用时的输入行为。
 - 按[发布清单](lessons/release-checks.md)记录候选提交的三平台 CI、Linux 原生 bwrap、Windows CMD 与 Windows Terminal 的 IME、剪贴板和退出恢复，以及 Zed / Neovim 的 ACP 交互结果。
 - 覆盖跨端长会话恢复、端点断流、活动折叠与回放。分别测试主动拒绝与中断审批，恢复后不应把中断记为持久拒绝。
 - [审计整改记录](lessons/repo-audit-2026-12-29-results.md)中仍需专项验证的场景包括线程创建失败、长期文件描述符占用、LSP 日志洪峰和极限内存压力。

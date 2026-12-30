@@ -201,15 +201,21 @@ def check_console(binary, root):
                             send_keys(keys, "\b" * len(phrase))
                             # Legacy conhost encodes pasted CR as VK_RETURN
                             # and removes LF from CRLF before queuing the text.
-                            pasted = "first paste line\r\nsecond paste line 中文🙂\r\n"
+                            pasted = "xxxfirst paste line\r\nsecond paste line 中文🙂\r\n"
                             subprocess.run(["clip.exe"], input=b"\xff\xfe" + pasted.encode("utf-16-le"),
                                            check=True, timeout=5)
-                            records = []
-                            for unit, in struct.iter_unpack("<H", pasted.replace("\r\n", "\r").encode("utf-16-le")):
+                            # A repeated UTF-16 unit, focus and mouse events, then
+                            # a packet boundary before the second line.
+                            records = [struct.pack("<H2xiHHHHI", 1, 1, 3, 0xE7, 0, ord("x"), 0),
+                                       struct.pack("<H18x", 16), struct.pack("<H18x", 2)]
+                            for unit, in struct.iter_unpack("<H", pasted[3:].replace("\r\n", "\r").encode("utf-16-le")):
                                 key, scan = (0x0D, 0x1C) if unit == 13 else (0xE7, 0)
                                 for down in (1, 0):
                                     records.append(struct.pack("<H2xiHHHHI", 1, down, 1, key, scan, unit, 0))
-                            send_records(keys, b"".join(records))
+                                if unit == 13:
+                                    send_records(keys, b"".join(records))
+                                    records.clear()
+                                    time.sleep(0.015)
                             wait_for("second paste line", child)
                             assert server.prompts.empty(), "Pasting submitted the prompt"
                             send_keys(keys, "\r")

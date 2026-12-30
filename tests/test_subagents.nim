@@ -85,6 +85,26 @@ suite "Sub-agent profiles":
     check profile.outputSchema.isSome
     check profile.outputSchema.get()["required"].kind == JArray
 
+  test "invalid profile schemas block the whole batch before preparation":
+    let root = getTempDir() / ("niya_invalid_schema_" & $nowUnixMs())
+    let profiles = root / "agents"
+    createDir(profiles)
+    defer: removeDir(root)
+    writeFile(profiles / "array.json", "[]")
+    for raw in ["", "missing.json", "array.json", "{bad", """{"not":{"type":"string"}}"""]:
+      writeFile(profiles / "reviewer.md", profileMarkdown("Review", "output_schema: " & raw & "\n"))
+      let found = discoverSubagentProfiles(root, root / "ws", false)
+      let reviewer = findProfile(found.profiles, "reviewer").get()
+      require reviewer.invalidOutputSchema
+      check found.diagnostics.len > 0
+      let manager: SubagentManager = nil
+      let response = manager.spawnFromArgs(found.profiles, %*{"tasks":[
+        {"task":"first"}, {"task":"second","agent":"reviewer","output_schema":{}}]},
+        proc(profile: AgentProfile, contextMode: SubagentContext, schema: JsonNode): SubagentRequest =
+          raise newException(ValueError, "unexpected preparation"))
+      check response.isError
+      check "output_schema" in collectText(response.content)
+
   test "spawn is opt-in per profile":
     check not findProfile(discoverSubagentProfiles("", getTempDir(), false).profiles,
       "general").get().spawn

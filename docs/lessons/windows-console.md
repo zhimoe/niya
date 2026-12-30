@@ -1,6 +1,6 @@
 # Windows 控制台兼容性
 
-[原生控制台回归](../../tests/check_windows_console.py)覆盖自动化输入路径。分包粘贴的限制见[已知问题](../missing-features.md#已知问题)。
+[原生控制台回归](../../tests/check_windows_console.py)覆盖自动化输入路径。传统控制台把粘贴的换行编码成普通 Enter。Niya 先比对剪贴板的 UTF-16 文本，展开按键重复次数，匹配时跳过鼠标和焦点记录。前缀匹配后最多等待 80 ms 收齐后续记录，只消费完整匹配的部分，保留末尾独立按下的 Enter。若首包过短、剪贴板不可读或超时，仍可能按普通键处理。实机复验见[验证缺口](../missing-features.md#验证缺口)。
 
 ## CMD 中文输入与回退
 

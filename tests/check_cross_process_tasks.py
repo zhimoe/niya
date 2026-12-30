@@ -87,7 +87,9 @@ def main():
         }}), encoding="utf-8")
 
         # Process A starts a task, switches session (task stays visible), then exits.
-        command = ("printf 'XPROC_START\\n'; while [ ! -f release-xproc ]; do sleep 0.05; done; "
+        # Bound the fixtures even if a leaked pipe handle prevents RPC from returning.
+        command = ("printf 'XPROC_START\\n'; i=0; "
+                   "while [ ! -f release-xproc ] && [ \"$i\" -lt 400 ]; do i=$((i+1)); sleep 0.05; done; "
                    "printf 'XPROC_DONE\\n'; exit 3")
         records = rpc_run(binary, workspace, agent_dir, [
             {"id": "run", "type": "run_task", "command": command},
@@ -119,7 +121,7 @@ def main():
         assert task["exitCode"] == 3, task
 
         # Cross-process stop: start a long task in A, stop it from B.
-        long_command = "printf 'XPROC_SLEEP\\n'; while true; do sleep 0.2; done"
+        long_command = "printf 'XPROC_SLEEP\\n'; i=0; while [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done"
         records = rpc_run(binary, workspace, agent_dir, [
             {"id": "run2", "type": "run_task", "command": long_command},
         ])

@@ -85,7 +85,7 @@ Git worktree isolation starts from the parent's committed `HEAD`. Niya removes u
 | `src/niya/sdk.nim` | Public embedding API (`NiyaAgent`, options, events). |
 | `src/niya/acp.nim` | ACP v1/v2 stdio adapter with per-connection version negotiation. |
 | `src/niya/serve.nim` | Loopback HTTP API, SSE fan-out, and per-session worker threads. |
-| `src/niya/subagent_profiles.nim` | Discover and validate Markdown agent profiles; narrow parent tools and permissions. |
+| `src/niya/subagent_profiles.nim` | Discover Markdown agent profiles and narrow parent permissions. A declared `output_schema` must resolve to a supported JSON object. An invalid profile blocks the entire spawn batch before any worker starts. |
 | `src/niya/subagents.nim` | Supervisor for foreground/background workers, batch spawn, follow-up and steer frames, child questions, nested workers, worktrees, reports, worktree merge/discard, and the spawn/send/list/wait/answer/cancel tools. |
 | `src/niya/subagent_worker.nim` | Private child entry point: profile tools, `ask_parent`, optional persisted session, sandbox, context fork, structured report validation, follow-up/steer/answer routing, and run-generation tracking. |
 | `src/niya/jsonschema.nim` | Validate headless output and structured sub-agent reports against a JSON Schema subset, enforce `const`, and report unsupported validation keywords. |

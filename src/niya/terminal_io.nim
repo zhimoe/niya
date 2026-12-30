@@ -1471,49 +1471,58 @@ when defined(windows):
         return $wide
 
   proc takeConsolePaste(handle: Handle): bool =
-    # Conhost enqueues one paste atomically, but may synthesize the same
-    # VK_RETURN record as a real Enter. Match the queued text to the clipboard
-    # before consuming any of those records.
+    # A conhost paste can arrive in several writes. Only consume a complete
+    # clipboard match, leaving ordinary keystrokes and trailing Enter queued.
     var count: cint
-    if getPendingConsoleInput(handle, addr count) == 0 or count < 2: return false
+    if getPendingConsoleInput(handle, addr count) == 0 or count < 1: return false
     var records = newSeq[ConsoleInputRecord](count)
     if peekConsoleInput(handle, addr records[0], count, addr count) == 0: return false
-    var hasReturn = false
-    for i in 0 ..< count:
-      let key = records[i].key
-      if key.eventType != 1: break
-      if key.bKeyDown != 0 and key.wVirtualKeyCode == 0x0d and key.uChar == 13:
-        hasReturn = true
+    # Avoid opening the clipboard for ordinary individual key presses.
+    var candidate = false
+    for record in records:
+      if record.key.eventType == 1 and record.key.bKeyDown != 0 and
+          (record.key.wVirtualKeyCode in [0x0d'i16, 0xe7'i16] or record.key.uChar == 13 or
+           record.key.wRepeatCount > 1):
+        candidate = true
         break
-    if not hasReturn: return false
-
+    if not candidate and count < 4: return false
     let text = normalizePastedText(readWindowsClipboardText())
     if '\n' notin text: return false
     let expected = newWideCString(text)
-    var matched = 0
+    let started = getMonoTime()
+    var matched, lastRecord, scanned: int
     var previousCr = false
-    var lastRecord = 0
-    for i in 0 ..< count:
-      let key = records[i].key
-      if key.eventType != 1: break
-      if key.bKeyDown == 0 and (key.wVirtualKeyCode != 0x12 or key.uChar == 0): continue
-      if key.uChar == 0:
-        if key.wVirtualKeyCode in [0x10'i16, 0x11'i16, 0x12'i16]: continue
-        # Older conhost builds may synthesize Alt+numpad for Unicode text.
-        if key.wVirtualKeyCode in 0x60 .. 0x69 and (key.dwControlKeyState and 0x02) != 0: continue
-      let unit = cast[uint16](key.uChar)
-      if previousCr and unit == 10:
+    while true:
+      for i in scanned ..< count.int:
+        let key = records[i].key
+        if key.eventType in [2, 16]: continue # Mouse movement or focus change.
+        if key.eventType != 1: return false
+        if key.bKeyDown == 0 and (key.wVirtualKeyCode != 0x12 or key.uChar == 0): continue
+        if key.uChar == 0:
+          if key.wVirtualKeyCode in [0x10'i16, 0x11'i16, 0x12'i16]: continue
+          # Older conhost builds may synthesize Alt+numpad for Unicode text.
+          if key.wVirtualKeyCode in 0x60 .. 0x69 and (key.dwControlKeyState and 0x02) != 0: continue
+        let unit = cast[uint16](key.uChar)
+        if cast[uint16](expected[matched]) == 0 and not (previousCr and unit == 10): break
+        for repetition in 0 ..< max(1, cast[uint16](key.wRepeatCount).int):
+          if previousCr and unit == 10:
+            previousCr = false
+            continue
+          let normalized = if unit == 13: 10'u16 else: unit
+          if normalized == 0 or cast[uint16](expected[matched]) != normalized: return false
+          previousCr = unit == 13
+          inc matched
         lastRecord = i + 1
-        previousCr = false
-        continue
       if cast[uint16](expected[matched]) == 0: break
-      let normalized = if unit == 13: 10'u16 else: unit
-      if normalized == 0 or cast[uint16](expected[matched]) != normalized: return false
-      previousCr = unit == 13
-      inc matched
-      lastRecord = i + 1
-
-    if matched < 2 or cast[uint16](expected[matched]) != 0: return false
+      if matched == 0: return false
+      scanned = count.int
+      while count.int <= scanned:
+        if (getMonoTime() - started).inMilliseconds >= 80: return false
+        sleep(2)
+        if getPendingConsoleInput(handle, addr count) == 0: return false
+      records.setLen(count)
+      if peekConsoleInput(handle, addr records[0], count, addr count) == 0: return false
+    if matched < 2: return false
     var consumed: cint
     if readConsoleInput(handle, addr records[0], lastRecord.cint, addr consumed) == 0 or consumed != lastRecord:
       return false

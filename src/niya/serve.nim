@@ -10,6 +10,9 @@ import ./[question_json, file_snapshots, skills, process_io, types, config, trus
           state_json, release_info, rewind, utf8, cli_options, session_ops, workspace_diff, subagents, mcp, shell_tasks]
 
 const
+  MaxCatalogJobs = 4
+  MaxHttpConnections = 128
+  HttpReadTimeoutMs = 10_000
   SseHistoryLimit* = 512
   SseSubscriberQueueSize* = 256
   MaxSseSubscribersPerSession* = 32
@@ -124,7 +127,7 @@ type
     thread: Thread[HttpSession]
 
   ServeState = ref object
-    globalSubscribers: int
+    globalSubscribers, catalogJobs: int
     opts: ServeOptions
     sessions: Table[string, HttpSession]
     stop: Atomic[bool]
@@ -1071,6 +1074,7 @@ proc capabilities(opts: ServeOptions): JsonNode =
       "rewind","usage","images","plan","tasks","subagents.partial","providers","resources","resources.toggle","events","browser"],
     "limits":{"maxSessions":opts.maxSessions,"sseHistory":SseHistoryLimit,
       "sseQueue":SseSubscriberQueueSize,"maxSubscribers":MaxSseSubscribersPerSession,
+      "maxConnections":MaxHttpConnections,"readTimeoutMs":HttpReadTimeoutMs,
       "maxBodyBytes":8388608,"permissionTimeoutMs":opts.timeout * 1000}}
 
 proc globalEvents(state: ServeState, req: Request) {.async.} =
@@ -1202,6 +1206,61 @@ proc handleBrowserRequest(state: ServeState, req: Request, path: string) {.async
   let res = await runBrowserJob(state, parseEnum[BrowserAction](action), payload)
   await respondRawJson(req, HttpCode(res.status), res.body)
 
+type CatalogJob = ref object
+  workspace, agentDir, cliApiKey: string
+  providersOnly: bool
+  done: Atomic[bool]
+  body: string
+
+proc loadCatalog(job: CatalogJob): string =
+  var models = newJArray()
+  let preCfg = loadConfigBundle(job.workspace, job.agentDir,
+    projectTrusted = false, loadContext = false)
+  let trusted = resolveProjectTrust(job.workspace, job.agentDir,
+    preCfg.settings.defaultProjectTrust)
+  let cfg = loadConfigBundle(job.workspace, job.agentDir,
+    projectTrusted = trusted, loadContext = false)
+  let registry = newProviderRegistry(cfg)
+  let providers = newJObject()
+  for item in registry.listSelectableModels(cfg, job.cliApiKey):
+    let id = item.model.provider
+    let origin = providerOrigin(item.model.baseUrl)
+    if not providers.hasKey(id) or item.configured:
+      providers[id] = %*{"id":id,"name":id,"baseUrl":origin,"configured":item.configured}
+    if item.configured:
+      models.add(modelToRpcJson(item.model))
+  if job.providersOnly:
+    let arr = newJArray()
+    for _, provider in providers: arr.add(provider)
+    return encodeJsonUtf8(%*{"providers":arr})
+  encodeJsonUtf8(%*{"models":models})
+
+proc catalogWorker(job: CatalogJob) {.thread, gcsafe.} =
+  try:
+    {.cast(gcsafe).}:
+      job.body = loadCatalog(job)
+  except CatchableError:
+    discard # Report a generic error without exposing config or credential details.
+  finally:
+    cleanupThreadAsyncDispatcher()
+    job.done.store(true, moRelease)
+
+proc catalogResponse(state: ServeState, providersOnly: bool): Future[string] {.async.} =
+  # Config resolution can run user-defined credential commands.
+  inc state.catalogJobs
+  defer: dec state.catalogJobs
+  let job = CatalogJob(workspace: state.opts.workspace, agentDir: state.opts.agentDir,
+    cliApiKey: state.opts.cliApiKey, providersOnly: providersOnly)
+  var worker: Thread[CatalogJob]
+  createThread(worker, catalogWorker, job)
+  try:
+    while not job.done.load(moAcquire): await sleepAsync(10)
+  finally:
+    joinThread(worker)
+    reset(worker)
+  if job.body.len == 0: raise newException(IOError, "Model discovery failed")
+  return job.body
+
 proc handleRequest(state: ServeState, req: Request) {.async.} =
   try:
     if not hostAllowed(state, header(req, "host")):
@@ -1232,27 +1291,11 @@ proc handleRequest(state: ServeState, req: Request) {.async.} =
       await globalEvents(state, req)
       return
     if path in ["/v1/models", "/v1/providers"] and req.reqMethod == HttpGet:
-      var models = newJArray()
-      let preCfg = loadConfigBundle(state.opts.workspace, state.opts.agentDir,
-        projectTrusted = false, loadContext = false)
-      let trusted = resolveProjectTrust(state.opts.workspace, state.opts.agentDir,
-        preCfg.settings.defaultProjectTrust)
-      let cfg = loadConfigBundle(state.opts.workspace, state.opts.agentDir,
-        projectTrusted = trusted, loadContext = false)
-      let registry = newProviderRegistry(cfg)
-      let providers = newJObject()
-      for item in registry.listSelectableModels(cfg, state.opts.cliApiKey):
-        let id = item.model.provider
-        let origin = providerOrigin(item.model.baseUrl)
-        if not providers.hasKey(id) or item.configured:
-          providers[id] = %*{"id":id,"name":id,"baseUrl":origin,"configured":item.configured}
-        if item.configured:
-          models.add(modelToRpcJson(item.model))
-      if path == "/v1/providers":
-        let arr = newJArray()
-        for _, provider in providers: arr.add(provider)
-        await respondJson(req, Http200, %*{"providers":arr})
-      else: await respondJson(req, Http200, %*{"models": models})
+      if state.catalogJobs >= MaxCatalogJobs:
+        await respondError(req, Http503, "Model discovery busy")
+        return
+      let body = await catalogResponse(state, path == "/v1/providers")
+      await respondRawJson(req, Http200, body)
       return
 
     if path in ["/v1/sessions/search","/v1/sessions/history"] and req.reqMethod == HttpGet:
@@ -2010,8 +2053,10 @@ proc runServer(opts: ServeOptions): int =
   when not defined(windows):
     let previous = posix.signal(SIGTERM, requestTermination)
     defer: discard posix.signal(SIGTERM, previous)
-  let server = newAsyncHttpServer(maxBody = 8 * 1024 * 1024)
+  let server = newAsyncHttpServer(maxBody = 8 * 1024 * 1024, readTimeout = HttpReadTimeoutMs)
   server.listen(Port(opts.port), opts.host)
+  # Count accepted sockets before parsing, including incomplete requests and SSE.
+  let descriptorLimit = activeDescriptors() + MaxHttpConnections
   let state = ServeState(opts: opts, sessions: initTable[string, HttpSession](),
     server: server)
   stderr.writeLine("Niya HTTP API listening on http://" & opts.host & ":" &
@@ -2033,7 +2078,7 @@ proc runServer(opts: ServeOptions): int =
       asyncCheck monitorHost(state)
       while not state.stop.load(moAcquire):
         try:
-          if server.shouldAcceptRequest():
+          if activeDescriptors() < descriptorLimit and server.shouldAcceptRequest():
             await server.acceptRequest(proc(req: Request): Future[void] {.gcsafe.} =
               {.cast(gcsafe).}: handleRequest(state, req))
           else:
@@ -2042,6 +2087,7 @@ proc runServer(opts: ServeOptions): int =
           if state.stop.load(moAcquire):
             break
           await sleepAsync(20)
+      while state.catalogJobs > 0: await sleepAsync(10)
       var remaining: seq[HttpSession] = @[]
       for session in state.sessions.values:
         remaining.add(session)

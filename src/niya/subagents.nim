@@ -601,6 +601,8 @@ proc spawn*(m: SubagentManager, profile: AgentProfile, task, description: string
             background: bool, contextMode: SubagentContext, isolation: SubagentIsolation,
             outputSchema: JsonNode,
             prepare: proc(profile: AgentProfile): SubagentRequest {.closure.}): ToolOutput =
+  if profile.invalidOutputSchema:
+    return subagentToolError("Invalid output_schema for agent profile: " & profile.name)
   if task.len == 0 or task.len > SubagentMaxTaskBytes:
     return subagentToolError("Provide a nonempty task under " & $SubagentMaxTaskBytes & " bytes.")
   var id = ""
@@ -712,6 +714,8 @@ proc resolveSpawnPlan(profiles: seq[AgentProfile], item: JsonNode):
   if profileOpt.isNone:
     return (SpawnPlan(), "Unknown agent profile: " & profileName)
   let profile = profileOpt.get
+  if profile.invalidOutputSchema:
+    return (SpawnPlan(), "Invalid output_schema for agent profile: " & profile.name)
   let (contextMode, contextError) = resolveSpawnContext(profile, item{"context"}.getStr(""))
   if contextError.len > 0:
     return (SpawnPlan(), contextError)

@@ -40,6 +40,7 @@ type
     network*: bool
     outputSchema*: Option[JsonNode]
     outputSchemaPath*: string
+    invalidOutputSchema*: bool
     source*: string
     filePath*: string
 
@@ -121,6 +122,7 @@ proc validateProfileName(name: string): string =
   ""
 
 proc schemaSupportError(schema: JsonNode): string =
+  if schema.kind != JObject: return "expected a JSON object"
   let unsupported = unsupportedKeywords(schema)
   if unsupported.len > 0:
     "uses unsupported keyword(s): " & unsupported.join("; ")
@@ -206,7 +208,11 @@ proc parseProfileFile(filePath, source: string,
     if thinking.isNone:
       diagnostics.add("Invalid thinking level in " & filePath & "; inheriting")
 
-  let schema = loadOutputSchema(filePath, field(fields, ["output_schema", "outputschema"]), diagnostics)
+  let rawSchema = field(fields, ["output_schema", "outputschema"])
+  let schema = loadOutputSchema(filePath, rawSchema, diagnostics)
+  let schemaSpecified = fields.hasKey("output_schema") or fields.hasKey("outputschema")
+  if schemaSpecified and unquoteYamlScalar(rawSchema).strip.len == 0:
+    diagnostics.add("Empty output_schema in " & filePath)
   some(AgentProfile(
     name: name,
     description: description,
@@ -223,6 +229,9 @@ proc parseProfileFile(filePath, source: string,
     network: parseBoolValue(field(fields, ["network"]), true),
     outputSchema: schema.schema,
     outputSchemaPath: schema.path,
+    # Keep invalid overrides visible so discovery cannot fall back to a
+    # less restrictive built-in profile of the same name.
+    invalidOutputSchema: schemaSpecified and schema.schema.isNone,
     source: source,
     filePath: normalizedPath(absolutePath(filePath))
   ))

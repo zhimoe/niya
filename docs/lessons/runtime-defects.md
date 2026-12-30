@@ -24,6 +24,11 @@
 - **不变量**：强杀子进程后必须有界 `waitForExit`；任何工作线程调用 `newAsyncHttpClient`/`waitFor` 前必须调用 `markThreadUsedAsyncDispatcher()`；RPC EOF 必须阻塞 `send`；SDK 所有公开方法统一经 `stateLock`（变更操作使用 `acquireIdleBundle`）。
 - **回归**：[mcp.nim](../../src/niya/mcp.nim) · [lsp.nim](../../src/niya/lsp.nim) · [rpc.nim](../../src/niya/rpc.nim) · [sdk.nim](../../src/niya/sdk.nim)
 
+### Windows 分离进程与 RPC 管道
+
+- 子进程继承 RPC 的标准流句柄时，即使 RPC 已退出，调用者也可能一直等不到 EOF。启动后台监管进程和浏览器时直接调用 `CreateProcessW`，禁用句柄继承，按 Windows 参数规则逐项引用。
+- Git Bash 会前置 MSYS 工具目录，并重写盘符。[环境单测](../../tests/test_browser.nim)检查原生 PATH 顺序，[浏览器端到端回归](../../tests/check_browser.py)检查 Bash 实际解析到的文件。[跨进程回归](../../tests/check_cross_process_tasks.py)覆盖父进程退出、接管和停止。
+
 ## 2. 安全边界与文件写入
 
 ### 安全模式简化引发的提权与 YOLO 绕过

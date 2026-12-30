@@ -464,9 +464,19 @@ proc runProcessPtyCapture*(
 proc launchDetached*(exe: string, args: seq[string]): tuple[ok: bool, error: string] =
   try:
     when defined(windows):
-      # Pass URLs as individual CreateProcess arguments, without cmd expansion.
-      let p = startProcess(exe, args = args, options = {poUsePath, poDaemon})
-      p.close()
+      # A detached supervisor must not keep its parent's RPC pipes alive.
+      # osproc.startProcess enables handle inheritance even with poDaemon.
+      var command = quoteShellWindows(exe)
+      for arg in args: command.add(" " & quoteShellWindows(arg))
+      var startup: STARTUPINFO
+      startup.cb = sizeof(startup).cint
+      var info: PROCESS_INFORMATION
+      var line = newWideCString(command)
+      if createProcessW(nil, line, nil, nil, 0, CREATE_NO_WINDOW,
+                        nil, nil, startup, info) == 0:
+        raiseOSError(osLastError())
+      discard closeHandle(info.hThread)
+      discard closeHandle(info.hProcess)
       (true, "")
     else:
       let p = startProcess("/bin/sh",
