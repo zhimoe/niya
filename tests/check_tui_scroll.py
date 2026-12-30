@@ -188,13 +188,15 @@ class ModelServer(http.server.BaseHTTPRequestHandler):
             self.write_chunk(b"data: [DONE]\n\n")
             self.write_chunk(b"")
             return
-        start_model.wait(timeout=6)
+        # The PTY driver bounds each read and releases both gates in finally.
+        # A separate timer here can end the turn before the driver queues !!.
+        start_model.wait()
         for i in range(120):
             text = {59: "STREAM_HOLD", 119: "STREAM_DONE"}.get(i, f"Streaming chunk {i:03d}\n\n")
             choice = {"delta": {"content": text}, "finish_reason": "stop" if i == 119 else None}
             self.write_chunk(("data: " + json.dumps({"choices": [choice]}) + "\n\n").encode())
             if i == 59:
-                resume_model.wait(timeout=6)
+                resume_model.wait()
             else:
                 time.sleep(0.002)
         usage = {"choices": [], "usage": {"prompt_tokens": 20, "completion_tokens": 7, "total_tokens": 27}}
@@ -450,7 +452,7 @@ with tempfile.TemporaryDirectory(prefix="niya-scroll-") as tmp, \
         os.write(master, b"\x1b")
         read_repaints(master, marker=b"Type a message")
         os.write(master, b"!!printf 'queued-%s\\n' 'shell-done'\r")
-        read_repaints(master, marker=b"Queued: !!printf")
+        read_repaints(master, marker=b"Queued: !!printf", stop_on_marker=True)
         resume_model.set()
         final = read_repaints(master, marker=b"queued-shell-done")
         apply_repaints(live_screen, final)
