@@ -1,50 +1,30 @@
 #!/usr/bin/env python3
-"""Cross-compile and assemble portable Niya packages from macOS or Linux."""
+"""Cross-compile a single-file Niya executable for Windows from macOS or Linux.
+
+OpenSSL 3 is statically linked and the CA certificate bundle is embedded. The
+only runtime external file needed for shell tools is Git for Windows (Bash).
+"""
 
 import argparse
-import hashlib
 from pathlib import Path
 import shlex
 import shutil
 import struct
 import subprocess
 import tempfile
-import urllib.request
-import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGE_README = """# Niya for Windows
-
-Run `niya.exe --version` and `niya.exe --help` from CMD or PowerShell.
-Keep both OpenSSL DLLs and `cacert.pem` beside `niya.exe`.
-
-Niya uses its configuration in `%USERPROFILE%\\.niya\\agent` by default.
-Run `niya.exe auth login <provider>` to configure a provider.
-Git for Windows provides Bash for the shell tool.
-
-The package targets the architecture in its archive name. For troubleshooting,
-use the Windows section of the project README.
-"""
-GIT_FOR_WINDOWS = "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.1/"
 TARGETS = {
     "x64": {
         "cpu": "amd64",
         "zig_target": "x86_64-windows-gnu",
         "machine": 0x8664,
-        "archive": "MinGit-2.56.1-64-bit.zip",
-        "sha256": "4a92850b6e917da4fd010669b614b55dccf5b0ec333a534cc4be4700dfefdafd",
-        "prefix": "ucrt64",
-        "ssl_suffix": "-x64",
     },
     "arm64": {
         "cpu": "arm64",
         "zig_target": "aarch64-windows-gnu",
         "machine": 0xAA64,
-        "archive": "MinGit-2.56.1-arm64.zip",
-        "sha256": "96571e442e90523a90e5fd8661b4c4e43bc192910f3c6db938816e6955b4cc8c",
-        "prefix": "clangarm64",
-        "ssl_suffix": "",
     },
 }
 
@@ -61,64 +41,87 @@ def verify_machine(path, expected):
         raise ValueError(f"Unexpected Windows binary architecture in {path.name}")
 
 
-def package_target(arch, nim, zig, work, output):
-    target = TARGETS[arch]
-    stage = work / arch
-    stage.mkdir()
+def imported_dlls(path):
+    data = path.read_bytes()
+    pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
+    section_count = struct.unpack_from("<H", data, pe_offset + 6)[0]
+    optional_size = struct.unpack_from("<H", data, pe_offset + 20)[0]
+    optional = pe_offset + 24
+    magic = struct.unpack_from("<H", data, optional)[0]
+    dirs_offset = optional + (112 if magic == 0x20B else 96)
+    import_rva, _ = struct.unpack_from("<II", data, dirs_offset + 8)
+    sections = []
+    for index in range(section_count):
+        entry = pe_offset + 24 + optional_size + index * 40
+        virtual_size, virtual_addr, raw_size, raw_ptr = struct.unpack_from("<IIII", data, entry + 8)
+        sections.append((virtual_addr, max(virtual_size, raw_size), raw_ptr))
 
+    def rva_to_offset(rva):
+        for virtual_addr, size, raw_ptr in sections:
+            if virtual_addr <= rva < virtual_addr + size:
+                return raw_ptr + (rva - virtual_addr)
+        raise ValueError(f"Unmapped RVA {rva:#x} in {path.name}")
+
+    names = []
+    offset = rva_to_offset(import_rva)
+    while True:
+        _, _, _, name_rva, _ = struct.unpack_from("<IIIII", data, offset)
+        if name_rva == 0:
+            break
+        name_offset = rva_to_offset(name_rva)
+        end = data.index(b"\0", name_offset)
+        names.append(data[name_offset:end].decode("ascii", errors="replace"))
+        offset += 20
+    return names
+
+
+def package_target(arch, nim, zig, openssl_lib_dir, work, output):
+    target = TARGETS[arch]
+    libraries = [openssl_lib_dir / name for name in ("libssl.a", "libcrypto.a")]
+    if not all(path.is_file() for path in libraries):
+        raise ValueError(f"Missing OpenSSL static libraries in {openssl_lib_dir}")
+
+    exe = work / f"niya-windows-{arch}.exe"
     wrapper = work / f"zig-{arch}"
     wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(zig)} cc -target {target["zig_target"]} "$@"\n')
     wrapper.chmod(0o700)
-    subprocess.run([
+    command = [
         nim, "c", "-d:release", "--os:windows", f'--cpu:{target["cpu"]}', "--cc:clang",
         f"--clang.exe:{wrapper}", f"--clang.linkerexe:{wrapper}", f"--nimcache:{work / ('cache-' + arch)}",
-        f"-o:{stage / 'niya.exe'}", "src/niya.nim",
-    ], cwd=ROOT, check=True)
+        # Nim canonicalizes dynlib names by stripping "lib" and truncating at
+        # '.', so "libssl-3.dll" needs "ssl-3" (not just "ssl") to be
+        # overridden; otherwise the binary still loads the DLL at runtime.
+        "--dynlibOverride:ssl", "--dynlibOverride:crypto",
+        "--dynlibOverride:ssl-3", "--dynlibOverride:crypto-3", "-d:sslVersion=3",
+        *(f"--passL:{shlex.quote(str(path))}" for path in libraries),
+        "--passL:-lws2_32", "--passL:-lgdi32", "--passL:-lcrypt32",
+        f"-o:{exe}", "src/niya.nim",
+    ]
+    subprocess.run(command, cwd=ROOT, check=True)
 
-    download = work / target["archive"]
-    with urllib.request.urlopen(GIT_FOR_WINDOWS + target["archive"], timeout=60) as source:
-        with download.open("wb") as destination:
-            shutil.copyfileobj(source, destination)
-    with download.open("rb") as archive:
-        if hashlib.file_digest(archive, "sha256").hexdigest() != target["sha256"]:
-            raise ValueError(f"Checksum mismatch for {download.name}")
+    verify_machine(exe, target["machine"])
+    dlls = imported_dlls(exe)
+    dynamic_ssl = [name for name in dlls if "libssl" in name.lower() or "libcrypto" in name.lower()]
+    if dynamic_ssl:
+        raise ValueError(f"niya.exe still imports dynamic OpenSSL libraries: {', '.join(dynamic_ssl)}")
+    exe_bytes = exe.read_bytes()
+    runtime_ssl = [name for name in ("libssl-", "libcrypto-") if name.encode() in exe_bytes]
+    if runtime_ssl:
+        raise ValueError(f"niya.exe still references runtime OpenSSL libraries: {', '.join(runtime_ssl)}")
+    if b"-----BEGIN CERTIFICATE-----" not in exe_bytes:
+        raise ValueError("niya.exe does not contain the embedded CA bundle")
 
-    ssl = f'libssl-3{target["ssl_suffix"]}.dll'
-    crypto = f'libcrypto-3{target["ssl_suffix"]}.dll'
-    files = {
-        f"bin/{ssl}": ssl,
-        f"bin/{crypto}": crypto,
-        "etc/ssl/certs/ca-bundle.crt": "cacert.pem",
-        "share/licenses/openssl/LICENSE": "OpenSSL-LICENSE.txt",
-    }
-    with zipfile.ZipFile(download) as archive:
-        for source_path, filename in files.items():
-            (stage / filename).write_bytes(archive.read(f'{target["prefix"]}/{source_path}'))
-    for filename in ("niya.exe", ssl, crypto):
-        verify_machine(stage / filename, target["machine"])
-    if b"-----BEGIN CERTIFICATE-----" not in (stage / "cacert.pem").read_bytes():
-        raise ValueError("The CA bundle contains no PEM certificates")
-    shutil.copyfile(ROOT / "LICENSE", stage / "LICENSE")
-    (stage / "README.md").write_text(PACKAGE_README, encoding="utf-8")
-
-    archive_path = output / f"niya-windows-{arch}.zip"
-    staged_archive = work / archive_path.name
-    members = ["niya.exe", *files.values(), "LICENSE", "README.md"]
-    with zipfile.ZipFile(staged_archive, "w", zipfile.ZIP_DEFLATED) as archive:
-        for filename in sorted(members):
-            archive.write(stage / filename, filename)
-    package_dir = output / arch
-    package_dir.mkdir(exist_ok=True)
-    for filename in members:
-        (stage / filename).replace(package_dir / filename)
-    staged_archive.replace(archive_path)
-    print(f"{arch}: {output / arch} and {archive_path}")
+    target_path = output / exe.name
+    exe.replace(target_path)
+    print(f"{arch}: {target_path}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arch", choices=["all", *TARGETS], default="x64",
+    parser.add_argument("--arch", choices=list(TARGETS), default="x64",
                         help="target architecture (default: x64; use arm64 only for UTM verification)")
+    parser.add_argument("--openssl-lib-dir", type=Path, required=True,
+                        help="directory containing OpenSSL 3 static libssl.a and libcrypto.a")
     args = parser.parse_args()
     nim, zig = shutil.which("nim"), shutil.which("zig")
     if not nim or not zig:
@@ -127,9 +130,8 @@ def main():
     output = ROOT / "dist" / "windows"
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".niya-package-", dir=output) as tmp:
-        for arch in TARGETS if args.arch == "all" else (args.arch,):
-            package_target(arch, nim, zig, Path(tmp), output)
-    (output / "README.md").write_text(PACKAGE_README, encoding="utf-8")
+        package_target(args.arch, nim, zig, args.openssl_lib_dir.resolve(),
+                       Path(tmp), output)
 
 
 if __name__ == "__main__":

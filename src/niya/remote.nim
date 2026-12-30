@@ -1,6 +1,6 @@
 # Terminal client for a Niya server. Never constructs a local runtime or runs tools.
 import std/[asyncdispatch, base64, httpclient, json, monotimes, options, os, strutils, times, uri]
-import ./[agent_events, cli_options, editor, event_json, goal, markdown, terminal_io, question_json, tui_dock, types, utf8]
+import ./[agent_events, cli_options, editor, event_json, goal, markdown, terminal_io, question_json, tui_dock, types, utf8, http_runtime]
 
 type
   RemoteError = object of CatchableError
@@ -60,8 +60,12 @@ proc exchange(r: Remote, path: string, body: JsonNode): Future[JsonNode] {.async
   result = parseJson(raw)
   if result.kind != JObject: raise newException(IOError, "Invalid server response")
 
-proc client(headers: HttpHeaders): AsyncHttpClient =
-  newAsyncHttpClient(maxRedirects = 0, headers = headers, maxBodySize = 64 * 1024 * 1024)
+proc client(headers: HttpHeaders, origin: string): AsyncHttpClient =
+  when defined(ssl):
+    newAsyncHttpClient(maxRedirects = 0, headers = headers, maxBodySize = 64 * 1024 * 1024,
+      sslContext = acquireThreadSslContext(origin, ""))
+  else:
+    newAsyncHttpClient(maxRedirects = 0, headers = headers, maxBodySize = 64 * 1024 * 1024)
 
 proc call(r: Remote, path: string, body: JsonNode = nil): JsonNode =
   # Keep network I/O on the main dispatcher. While waiting for a response the
@@ -239,7 +243,7 @@ proc updates(r: Remote): bool =
       let headers = r.http.headers
       r.http.close()
       if attempt == 2: raise
-      r.http = client(headers)
+      r.http = client(headers, r.origin)
       sleep(100 * (attempt + 1))
   if page{"resync"}.getBool:
     let snap = r.sessionCall("snapshot")
@@ -475,7 +479,7 @@ proc runConnect*(args: seq[string]): int =
   if encodeJsonUtf8(%*{"text":prompt,"images":images}).len > 8 * 1024 * 1024:
     raise newException(CliArgumentError, "Remote prompt exceeds the 8 MiB HTTP limit")
   let headers = newHttpHeaders({"Authorization":"Bearer " & token, "Content-Type":"application/json"})
-  let r = Remote(http: client(headers), origin: origin, printing: prompt.len > 0 or images.len > 0, jsonLines: asJson)
+  let r = Remote(http: client(headers, origin), origin: origin, printing: prompt.len > 0 or images.len > 0, jsonLines: asJson)
   defer: r.http.close()
   try:
     let caps = r.call("capabilities")

@@ -37,7 +37,7 @@ Niya is a multi-interface coding agent runtime built for terminal workflows, edi
 
 ### Install a Prebuilt Release
 
-For macOS 11+ (Intel, or Apple Silicon with Rosetta 2) and Linux x64, run the installer below. On Windows, extract the [x64 zip](https://github.com/zhimoe/niya/releases) and keep its files together.
+For macOS 11+ (Intel, or Apple Silicon with Rosetta 2) and Linux x64, run the installer below. On Windows, download the [x64 executable](https://github.com/zhimoe/niya/releases) and run `niya-windows-x64.exe`.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/zhimoe/niya/main/install.sh | sh
@@ -86,19 +86,19 @@ niya --max-turns 24 -p "Fix failing unit tests"
 
 ### Binary Packages
 
-Packaging writes archives to `dist/<platform>/` and unpacked files to `dist/<platform>/<arch>/`.
+Packaging writes release artifacts to `dist/<platform>/`: macOS and Windows output single executables, while Linux outputs a `tar.gz` archive.
 
-| Platform | Archive | Runtime Requirements |
+| Platform | Artifact | Runtime Requirements |
 | --- | --- | --- |
-| **macOS** | `niya-macos-<arch>.tar.gz` | macOS 11+. OpenSSL 3 is linked into `niya`; uses built-in Seatbelt (`sandbox-exec`) for sandboxing. |
+| **macOS** | `niya-macos-<arch>` | Single executable for macOS 11+. OpenSSL 3 is linked in; uses built-in Seatbelt (`sandbox-exec`) for sandboxing. |
 | **Linux** | `niya-linux-<arch>.tar.gz` | glibc 2.28+, OpenSSL 3, system CA certificates. Install `bubblewrap` (`bwrap`) for OS sandboxing. |
-| **Windows** | `niya-windows-<arch>.zip` | Keep bundled OpenSSL DLLs and `cacert.pem` beside `niya.exe`. Git for Windows provides Bash for shell tools. |
+| **Windows** | `niya-windows-<arch>.exe` | Single `niya.exe` with OpenSSL 3 and CA certificates built in. Git for Windows provides Bash for shell tools. |
 
-Default packaging builds x64 only. Build ARM64 archives with `scripts/package_arm64.py` when verifying in a UTM VM.
+Default packaging builds x64 only. Build ARM64 artifacts with `scripts/package_arm64.py` when verifying in a UTM VM.
 
-Pushing a `v*` tag runs the [release workflow](.github/workflows/release.yml), which checks that `src/niya/release_info.nim` matches the tag, runs the unit and integration suite, builds the macOS, Linux, and Windows x64 packages, smoke-tests them, and publishes them with `SHA256SUMS`. The `install.sh` script consumes those assets. See the [release checklist](docs/lessons/release-checks.md) for the manual verification steps that remain.
+Pushing a `v*` tag runs the [release workflow](.github/workflows/release.yml), which checks that `src/niya/release_info.nim` matches the tag, runs the unit and integration suite, builds the macOS, Linux, and Windows x64 artifacts, smoke-tests them, and publishes them with `SHA256SUMS`. The `install.sh` script consumes those assets. See the [release checklist](docs/lessons/release-checks.md) for the manual verification steps that remain.
 
-Verify an extracted package with `./niya --version` (`.\niya.exe --version` in PowerShell). See the [packaging checklist](docs/lessons/release-checks.md#打包) and [Windows console notes](docs/lessons/windows-console.md).
+Verify a packaged binary with `./niya-macos-x64 --version` or `.\niya-windows-x64.exe --version` in PowerShell. See the [packaging checklist](docs/lessons/release-checks.md#打包) and [Windows console notes](docs/lessons/windows-console.md).
 
 ---
 

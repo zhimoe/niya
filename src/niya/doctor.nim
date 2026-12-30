@@ -1,7 +1,7 @@
 # Environment diagnostics (`niya doctor`) and Shell completion generators (`niya completions`).
 
 import std/[json, net, options, os, osproc, strutils, tables]
-import ./[types, config, provider, tools, mcp, worktree, release_info, browser]
+import ./[types, config, provider, tools, mcp, worktree, release_info, browser, ssl_trust]
 
 type
   DoctorCheck* = object
@@ -32,14 +32,14 @@ proc runDoctorChecks*(cwd, agentDir: string, projectTrusted: bool,
   # 2. TLS / OpenSSL & CA certificates
   when defined(ssl):
     try:
-      let ctx = newContext(verifyMode = CVerifyPeer)
+      let ctx = newNiyaSslContext()
       discard ctx
       result.add(DoctorCheck(name: "tls", status: "ok", detail: "OpenSSL TLS context verified (CVerifyPeer)"))
     except CatchableError as e:
       result.add(DoctorCheck(
         name: "tls", status: "fail",
         detail: "Failed to initialize OpenSSL context: " & e.msg,
-        hint: "Ensure OpenSSL 3 and system CA certificates (or cacert.pem on Windows) are available."
+        hint: "Ensure OpenSSL 3 and CA certificates are available (Windows builds embed them)."
       ))
   else:
     result.add(DoctorCheck(name: "tls", status: "warn", detail: "Built without -d:ssl; HTTPS providers unavailable"))

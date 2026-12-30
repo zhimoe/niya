@@ -19,7 +19,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", nargs="?", choices=[*TARGETS, "all"], default="all")
     parser.add_argument("--openssl-lib-dir", type=Path, help="ARM64 OpenSSL 3 static libraries for macOS")
-    parser.add_argument("--openssl-license", type=Path, help="license for the macOS OpenSSL build")
+    parser.add_argument("--windows-openssl-lib-dir", type=Path,
+                        help="ARM64 Windows OpenSSL 3 static libraries")
     args = parser.parse_args()
 
     targets = ("linux", "windows") if args.target == "all" else (args.target,)
@@ -27,14 +28,18 @@ def main():
         if target == "linux":
             command = [sys.executable, "scripts/package_unix.py", "linux", "--arch", "arm64"]
         elif target == "windows":
-            command = [sys.executable, "scripts/package_windows.py", "--arch", "arm64"]
+            if not args.windows_openssl_lib_dir:
+                parser.error("Windows ARM64 packaging requires --windows-openssl-lib-dir")
+            command = [
+                sys.executable, "scripts/package_windows.py", "--arch", "arm64",
+                "--openssl-lib-dir", str(args.windows_openssl_lib_dir),
+            ]
         else:
-            if not args.openssl_lib_dir or not args.openssl_license:
-                parser.error("macOS ARM64 packaging requires --openssl-lib-dir and --openssl-license")
+            if not args.openssl_lib_dir:
+                parser.error("macOS ARM64 packaging requires --openssl-lib-dir")
             command = [
                 sys.executable, "scripts/package_unix.py", "macos", "--arch", "arm64",
                 "--openssl-lib-dir", str(args.openssl_lib_dir),
-                "--openssl-license", str(args.openssl_license),
             ]
         subprocess.run(command, cwd=ROOT, check=True)
 

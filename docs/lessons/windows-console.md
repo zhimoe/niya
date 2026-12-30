@@ -18,12 +18,12 @@ Windows 下 `readSecretTerminalLine` 曾先调用 `SetConsoleMode` 关闭 `ENABL
 
 ## 用发布包复测
 
-使用当前系统架构的便携包，保留同目录的 OpenSSL DLL 和证书。以下命令以 x64 包为例，ARM64 使用对应目录。 [Windows 构建与打包](../../README.md#binary-packages)
+使用当前系统架构的单文件可执行程序（OpenSSL 3 与 CA 证书已内嵌）。以下命令以 x64 为例，ARM64 使用对应文件。 [Windows 构建与打包](../../README.md#binary-packages)
 
 ```powershell
-python tests/check_windows_console.py dist/windows/x64/niya.exe
-python tests/check_acp.py dist/windows/x64/niya.exe
-python tests/check_http.py dist/windows/x64/niya.exe
+python tests/check_windows_console.py dist/windows/niya-windows-x64.exe
+python tests/check_acp.py dist/windows/niya-windows-x64.exe
+python tests/check_http.py dist/windows/niya-windows-x64.exe
 ```
 
 控制台脚本新开测试窗口，检查无 `TERM` 时启动、Unicode 和 emoji、原生行输入、拖选高亮、`NUL` 和退出后的控制台状态。自动化注入已转换的 Unicode 字符，实际候选窗口、选字与系统剪贴板要在传统 CMD 和 Windows Terminal 中手动核对。ACP 和 HTTP 脚本使用本地模拟模型，覆盖 stdio、loopback、SSE 和权限对话框。

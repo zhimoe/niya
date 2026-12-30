@@ -1,4 +1,5 @@
 import std/[asyncdispatch, deques, net, os, selectors, strutils, uri]
+import ./ssl_trust
 when defined(windows): import std/winlean
 
 proc shouldBypassProxy(url: string): bool =
@@ -65,14 +66,17 @@ proc resolveEffectiveProxy*(url, proxyOverride: string): string =
 when defined(ssl):
   var workerSslCtx {.threadvar.}: SslContext
 
+  proc acquireSslContext*(): SslContext =
+    if workerSslCtx.isNil:
+      workerSslCtx = newNiyaSslContext()
+    workerSslCtx
+
   proc acquireThreadSslContext*(url, proxyUrl: string): SslContext =
     let needSsl = not url.toLowerAscii().startsWith("http://") or
       proxyUrl.toLowerAscii().startsWith("https://")
     if not needSsl:
       return nil
-    if workerSslCtx.isNil:
-      workerSslCtx = newContext(verifyMode = CVerifyPeer)
-    workerSslCtx
+    acquireSslContext()
 
 var threadUsedAsyncDisp {.threadvar.}: bool
 

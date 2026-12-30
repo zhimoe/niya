@@ -192,38 +192,41 @@ jobs:
           tar -xJf "$archive" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/zig-x86_64-linux-$ZIG_VERSION" >> "$GITHUB_PATH"
 
+      - name: Build OpenSSL static libraries
+        env:
+          OPENSSL_VERSION: "3.5.10"
+          OPENSSL_SHA256: "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
+        run: |
+          bash scripts/build_openssl_windows.sh --arch x64 \
+            --output-dir "$RUNNER_TEMP/openssl-windows-x64"
+
       - name: Build package
-        run: python3 scripts/package_windows.py --arch x64
+        run: |
+          python3 scripts/package_windows.py --arch x64 \
+            --openssl-lib-dir "$RUNNER_TEMP/openssl-windows-x64"
 
       - name: Inspect package
         run: |
           python3 - <<'PY'
-          import zipfile
           from pathlib import Path
 
-          archive = Path("dist/windows/niya-windows-x64.zip")
-          expected = {
-              "niya.exe",
-              "libssl-3-x64.dll",
-              "libcrypto-3-x64.dll",
-              "cacert.pem",
-              "OpenSSL-LICENSE.txt",
-              "LICENSE",
-              "README.md",
-          }
-          with zipfile.ZipFile(archive) as package:
-              names = set(package.namelist())
-          missing = sorted(expected - names)
-          if missing:
-              raise SystemExit(f"Missing package members: {', '.join(missing)}")
-          print(f"{archive.name} contains {len(names)} expected files")
+          exe = Path("dist/windows/niya-windows-x64.exe")
+          data = exe.read_bytes()
+          if not data.startswith(b"MZ"):
+              raise SystemExit(f"{exe} is not a Windows executable")
+          for marker in (b"libssl-", b"libcrypto-"):
+              if marker in data:
+                  raise SystemExit(f"{exe} still references runtime OpenSSL ({marker.decode()})")
+          if b"-----BEGIN CERTIFICATE-----" not in data:
+              raise SystemExit(f"{exe} is missing the embedded CA bundle")
+          print(f"{exe.name} is {len(data)} bytes with static OpenSSL and embedded CA")
           PY
 
       - name: Upload package
         uses: actions/upload-artifact@v7
         with:
           name: niya-windows-x64
-          path: dist/windows/niya-windows-x64.zip
+          path: dist/windows/niya-windows-x64.exe
           if-no-files-found: error
 
   macos:
@@ -278,15 +281,14 @@ jobs:
       - name: Build package
         run: |
           python3 scripts/package_unix.py macos --arch x64 \
-            --openssl-lib-dir "$RUNNER_TEMP/openssl-$OPENSSL_VERSION" \
-            --openssl-license "$RUNNER_TEMP/openssl-$OPENSSL_VERSION/LICENSE.txt"
+            --openssl-lib-dir "$RUNNER_TEMP/openssl-$OPENSSL_VERSION"
 
       - name: Smoke test package
         run: |
           version="${{ needs.validate.outputs.version }}"
           smoke="$RUNNER_TEMP/niya-smoke"
           mkdir -p "$smoke"
-          tar -xzf dist/macos/niya-macos-x64.tar.gz -C "$smoke"
+          cp dist/macos/niya-macos-x64 "$smoke/niya"
           lipo -info "$smoke/niya" | tee "$RUNNER_TEMP/niya-lipo.txt"
           grep -q x86_64 "$RUNNER_TEMP/niya-lipo.txt"
           minos=$(otool -l "$smoke/niya" |
@@ -308,7 +310,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: niya-macos-x64
-          path: dist/macos/niya-macos-x64.tar.gz
+          path: dist/macos/niya-macos-x64
           if-no-files-found: error
 
   publish:
@@ -340,8 +342,8 @@ jobs:
           ls -lh
           sha256sum \
             niya-linux-x64.tar.gz \
-            niya-macos-x64.tar.gz \
-            niya-windows-x64.zip \
+            niya-macos-x64 \
+            niya-windows-x64.exe \
             > SHA256SUMS
           sha256sum -c SHA256SUMS
 
@@ -355,7 +357,7 @@ jobs:
           ```
 
           The installer verifies `SHA256SUMS` and installs to `~/.local/bin`.
-          Windows users can download the zip package below.
+          Windows users can download the single-file executable below.
           EOF
 
       - name: Publish release
@@ -371,8 +373,8 @@ jobs:
             echo "Release $RELEASE_TAG already exists; replacing its assets."
             gh release upload "$RELEASE_TAG" \
               release/niya-linux-x64.tar.gz \
-              release/niya-macos-x64.tar.gz \
-              release/niya-windows-x64.zip \
+              release/niya-macos-x64 \
+              release/niya-windows-x64.exe \
               release/SHA256SUMS \
               --clobber
             if [ "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = "true" ]; then
@@ -394,8 +396,8 @@ jobs:
           esac
           gh release create "$RELEASE_TAG" \
             release/niya-linux-x64.tar.gz \
-            release/niya-macos-x64.tar.gz \
-            release/niya-windows-x64.zip \
+            release/niya-macos-x64 \
+            release/niya-windows-x64.exe \
             release/SHA256SUMS \
             --notes "$(cat "$RUNNER_TEMP/release-notes.md")" \
             "${args[@]}"

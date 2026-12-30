@@ -3,6 +3,8 @@
 
 import std/[httpclient, json, options, os, strutils, tables, uri]
 import ./[types, config]
+when defined(ssl):
+  import ./http_runtime
 
 const
   DefaultModelsDevUrl* = "https://models.dev/api.json"
@@ -300,10 +302,19 @@ proc refreshModelsStoreFromModelsDev*(agentDir: string, sourceUrl = DefaultModel
                                       proxyUrl = ""): tuple[ok: bool, count: int, error: string] =
   ## Fetch models.dev/api.json online, merge with embedded curated models, and write models-store.json atomically.
   let target = if sourceUrl.strip().len > 0: sourceUrl.strip() else: DefaultModelsDevUrl
-  var client = if proxyUrl.strip().len > 0:
-      newHttpClient(timeout = 20_000, proxy = newProxy(proxyUrl.strip()))
+  let proxyText = proxyUrl.strip()
+  var client = when defined(ssl):
+      if proxyText.len > 0:
+        newHttpClient(timeout = 20_000, proxy = newProxy(proxyText),
+          sslContext = acquireThreadSslContext(target, proxyText))
+      else:
+        newHttpClient(timeout = 20_000,
+          sslContext = acquireThreadSslContext(target, ""))
     else:
-      newHttpClient(timeout = 20_000)
+      if proxyText.len > 0:
+        newHttpClient(timeout = 20_000, proxy = newProxy(proxyText))
+      else:
+        newHttpClient(timeout = 20_000)
   defer: client.close()
   try:
     client.headers = newHttpHeaders({"Accept": "application/json"})

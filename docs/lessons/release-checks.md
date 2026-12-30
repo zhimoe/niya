@@ -8,8 +8,8 @@
 
 1. 校验标签与 `src/niya/release_info.nim` 的 `NiyaVersion` 一致，且标签提交可从 `origin/main` 到达。
 2. 在 Linux 上执行 `nim check`、`nimble test` 和嵌入示例检查，然后构建 Linux 与 Windows x64 包。
-3. 在 `macos-15-intel` 上用固定版本的 OpenSSL 3（当前为 3.5.10）静态库构建 macOS x64 包，并用 `lipo`、`otool` 检查架构、最低系统版本和动态依赖。
-4. 解包冒烟测试、生成 `SHA256SUMS`，创建或更新 GitHub Release。
+3. 在 `macos-15-intel` 上用固定版本的 OpenSSL 3（当前为 3.5.10）静态库构建 macOS x64 包，并用 `lipo`、`otool` 检查架构、最低系统版本和动态依赖；Windows x64 包同样静态链接 OpenSSL 3，并将 CA 证书包内嵌到 `niya.exe`。
+4. 对产物做冒烟测试、生成 `SHA256SUMS`，创建或更新 GitHub Release。
 
 ```sh
 git tag -a v1.0.0 -m "Niya 1.0.0"
@@ -22,19 +22,20 @@ git push origin v1.0.0
 
 日常发布由标签触发的 CI 完成，以下命令用于本地复现、排查或构建 ARM64 验证包。
 
-从仓库根目录运行。默认只构建 x64 发布包；ARM64 包单独构建，通常只用于 UTM 虚拟机验证。准备 Nim 2.4.2 和 Python 3.11 或更新版本。Linux 与 Windows 目标还需要 Zig。macOS 目标在有 Xcode 命令行工具的 Mac 上构建，并使用 x86_64 的 OpenSSL 3 静态库和对应许可证。
+从仓库根目录运行。默认只构建 x64 发布包；ARM64 包单独构建，通常只用于 UTM 虚拟机验证。准备 Nim 2.4.2 和 Python 3.11 或更新版本。Linux 与 Windows 目标还需要 Zig。macOS 目标在有 Xcode 命令行工具的 Mac 上构建，并使用 x86_64 的 OpenSSL 3 静态库。
 
 ```sh
 python3 scripts/package_unix.py linux
-python3 scripts/package_windows.py
+bash scripts/build_openssl_windows.sh --arch x64
+python3 scripts/package_windows.py \
+  --openssl-lib-dir dist/openssl-windows-x64
 ```
 
 macOS 使用同一脚本，并传入 x86_64 的 OpenSSL 静态库：
 
 ```sh
 python3 scripts/package_unix.py macos \
-  --openssl-lib-dir /path/to/x64/openssl \
-  --openssl-license /path/to/x64/openssl/LICENSE.txt
+  --openssl-lib-dir /path/to/x64/openssl
 ```
 
 从同一份 OpenSSL 3 源码配置 `darwin64-x86_64-cc`，使用 `MACOSX_DEPLOYMENT_TARGET=11.0`、`no-shared no-module no-tests`，再运行 `make build_libs`。
@@ -44,27 +45,28 @@ python3 scripts/package_unix.py macos \
 日常打包不需要 ARM64。仅在需要进入 UTM 虚拟机验证时构建 Linux 或 Windows 版本：
 
 ```sh
+bash scripts/build_openssl_windows.sh --arch arm64
 python3 scripts/package_arm64.py linux
-python3 scripts/package_arm64.py windows
+python3 scripts/package_arm64.py windows \
+  --windows-openssl-lib-dir dist/openssl-windows-arm64
 ```
 
-macOS ARM64 需要 arm64 的 OpenSSL 静态库，配置方式为 `darwin64-arm64-cc`：
+Windows ARM64 使用同一份单文件静态 OpenSSL 布局；构建脚本会为 OpenSSL 补充 `niya-mingwarm64` 配置目标。macOS ARM64 需要 arm64 的 OpenSSL 静态库，配置方式为 `darwin64-arm64-cc`：
 
 ```sh
 python3 scripts/package_arm64.py macos \
-  --openssl-lib-dir /path/to/arm64/openssl \
-  --openssl-license /path/to/arm64/openssl/LICENSE.txt
+  --openssl-lib-dir /path/to/arm64/openssl
 ```
 
-打包脚本在 `dist/<平台>` 下输出归档和可直接运行的架构目录。归档成员、二进制格式和架构核对后，从 `dist` 生成校验表。
+打包脚本在 `dist/<平台>` 下输出产物：macOS 与 Windows 为可直接运行的单文件可执行程序，Linux 为 `tar.gz` 归档。核对二进制格式和架构后，从 `dist` 生成校验表。
 
 ```sh
 cd dist
-shasum -a 256 macos/*.tar.gz linux/*.tar.gz windows/*.zip > SHA256SUMS
+shasum -a 256 macos/niya-macos-x64 linux/niya-linux-x64.tar.gz windows/niya-windows-x64.exe > SHA256SUMS
 shasum -a 256 -c SHA256SUMS
 ```
 
-从归档解出二进制验证 `--version`、`--help` 和至少一条会连接模拟模型的运行路径。macOS 核对 Mach-O 最低系统版本和动态依赖，Linux 核对 ELF 架构与 glibc 版本，Windows 核对 PE 机器类型以及同架构的两份 DLL 和 CA 证书。记录实际使用的系统、是否使用兼容层及尚需确认的宿主环境。
+直接运行产物验证 `--version`、`--help` 和至少一条会连接模拟模型的运行路径。macOS 核对 Mach-O 最低系统版本和动态依赖，Linux 核对 ELF 架构与 glibc 版本，Windows 核对 PE 机器类型、静态链接 OpenSSL（不导入 `libssl`/`libcrypto` DLL）以及内嵌 CA 证书。记录实际使用的系统、是否使用兼容层及尚需确认的宿主环境。
 
 ## 两条曾漏测的交互路径
 

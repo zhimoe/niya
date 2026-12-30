@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a macOS or Linux Niya binary and a matching tar.gz archive."""
+"""Build a macOS single binary or a Linux Niya binary tar.gz archive."""
 
 import argparse
 import os
@@ -21,7 +21,6 @@ def main():
     parser.add_argument("--arch", choices=TARGET_CPUS, default="x64",
                         help="target architecture (default: x64; use arm64 only for UTM verification)")
     parser.add_argument("--openssl-lib-dir", type=Path, help="macOS OpenSSL 3 static libraries")
-    parser.add_argument("--openssl-license", type=Path, help="license for the macOS OpenSSL build")
     args = parser.parse_args()
 
     nim = shutil.which("nim")
@@ -29,11 +28,11 @@ def main():
         parser.error("Nim must be on PATH")
     env = os.environ.copy()
     if args.target == "macos":
-        if not shutil.which("xcrun") or not args.openssl_lib_dir or not args.openssl_license:
-            parser.error("macOS packaging requires Xcode and arm64/x64 OpenSSL libraries and license")
+        if not shutil.which("xcrun") or not args.openssl_lib_dir:
+            parser.error("macOS packaging requires Xcode and arm64/x64 OpenSSL libraries")
         libraries = [args.openssl_lib_dir.resolve() / name for name in ("libssl.a", "libcrypto.a")]
-        if not all(path.is_file() for path in [*libraries, args.openssl_license]):
-            parser.error("provide libssl.a, libcrypto.a and the OpenSSL license")
+        if not all(path.is_file() for path in libraries):
+            parser.error("provide libssl.a and libcrypto.a")
         env["MACOSX_DEPLOYMENT_TARGET"] = "11.0"
     else:
         zig = shutil.which("zig")
@@ -52,7 +51,6 @@ def main():
                         "--dynlibOverride:ssl", "--dynlibOverride:crypto", "-d:sslVersion=3"]
             command += [f"--passL:{shlex.quote(str(path))}" for path in libraries]
             requirements = "Requires macOS 11 or later. OpenSSL 3 is linked into Niya."
-            shutil.copyfile(args.openssl_license, work / "OpenSSL-LICENSE.txt")
         else:
             arch = "x86_64" if args.arch == "x64" else "aarch64"
             wrapper = work / "zig-cc"
@@ -64,6 +62,12 @@ def main():
             command += ["--os:linux", f"--clang.exe:{wrapper}", f"--clang.linkerexe:{wrapper}"]
             requirements = "Requires glibc 2.28 or later, OpenSSL 3 and system CA certificates."
         subprocess.run([*command, "src/niya.nim"], cwd=ROOT, env=env, check=True)
+        if args.target == "macos":
+            target_path = output / f"niya-macos-{args.arch}"
+            (work / "niya").replace(target_path)
+            print(target_path)
+            return
+
         shutil.copyfile(ROOT / "LICENSE", work / "LICENSE")
         (work / "README.md").write_text(
             "# Niya\n\n"
@@ -73,8 +77,6 @@ def main():
             encoding="utf-8",
         )
         members = ["niya", "LICENSE", "README.md"]
-        if args.target == "macos":
-            members.append("OpenSSL-LICENSE.txt")
         archive_name = f"niya-{args.target}-{args.arch}.tar.gz"
         with tarfile.open(work / archive_name, "w:gz") as archive:
             for name in sorted(members):

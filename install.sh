@@ -57,7 +57,11 @@ case "$(uname -m)" in
         ;;
 esac
 
-asset="niya-${platform}-${arch}.tar.gz"
+if [ "$platform" = "macos" ]; then
+    asset="niya-macos-${arch}"
+else
+    asset="niya-linux-${arch}.tar.gz"
+fi
 
 if [ -n "${NIYA_VERSION:-}" ]; then
     tag="$NIYA_VERSION"
@@ -112,12 +116,18 @@ else
 fi
 [ "$actual" = "$expected" ] || fail "checksum verification failed for $asset"
 
-mkdir -p "$workdir/unpack"
-tar -xzf "$workdir/$asset" -C "$workdir/unpack" ||
-    fail "could not extract $asset"
-[ -x "$workdir/unpack/niya" ] || fail "$asset does not contain an executable niya binary"
+if [ "$platform" = "macos" ]; then
+    binary="$workdir/$asset"
+    chmod 0755 "$binary" || fail "could not mark $asset executable"
+else
+    mkdir -p "$workdir/unpack"
+    tar -xzf "$workdir/$asset" -C "$workdir/unpack" ||
+        fail "could not extract $asset"
+    binary="$workdir/unpack/niya"
+fi
+[ -f "$binary" ] || fail "$asset does not contain an executable niya binary"
 
-if ! "$workdir/unpack/niya" --version > /dev/null 2>&1; then
+if ! "$binary" --version > /dev/null 2>&1; then
     if [ "$platform" = "macos" ] && [ "$(uname -m)" = "arm64" ]; then
         fail "the x64 binary could not run. Install Rosetta 2 with 'softwareupdate --install-rosetta', or build from source."
     fi
@@ -130,7 +140,7 @@ fi
 mkdir -p "$INSTALL_DIR" || fail "could not create $INSTALL_DIR"
 target="$INSTALL_DIR/niya"
 staged="$INSTALL_DIR/.niya.$$"
-cp "$workdir/unpack/niya" "$staged" || fail "could not write to $INSTALL_DIR"
+cp "$binary" "$staged" || fail "could not write to $INSTALL_DIR"
 chmod 0755 "$staged" || fail "could not mark $staged executable"
 mv -f "$staged" "$target" || {
     rm -f "$staged"

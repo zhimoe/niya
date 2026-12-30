@@ -269,13 +269,23 @@ proc newProxiedHttpClient(url, configuredProxy: string, timeoutMs: int): HttpCli
   let proxyUrl = resolveEffectiveProxy(url, configuredProxy)
   if proxyUrl.len == 0: checkPublicResolution(parseUri(url).hostname)
   let proxy = if proxyUrl.len > 0: newProxy(proxyUrl) else: nil
-  newHttpClient(
-    userAgent = "Mozilla/5.0 (compatible; niya-agent/1.0)",
-    maxRedirects = 0,
-    maxBodySize = 8 * 1024 * 1024,
-    timeout = timeoutMs,
-    proxy = proxy
-  )
+  when defined(ssl):
+    result = newHttpClient(
+      userAgent = "Mozilla/5.0 (compatible; niya-agent/1.0)",
+      maxRedirects = 0,
+      maxBodySize = 8 * 1024 * 1024,
+      timeout = timeoutMs,
+      sslContext = acquireThreadSslContext(url, proxyUrl),
+      proxy = proxy
+    )
+  else:
+    result = newHttpClient(
+      userAgent = "Mozilla/5.0 (compatible; niya-agent/1.0)",
+      maxRedirects = 0,
+      maxBodySize = 8 * 1024 * 1024,
+      timeout = timeoutMs,
+      proxy = proxy
+    )
 
 proc resolveRedirectTarget(baseUrl, location: string): string =
   let loc = location.strip()
