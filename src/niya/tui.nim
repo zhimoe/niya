@@ -2,7 +2,7 @@
 
 import std/[algorithm, atomics, json, monotimes, options, os, sequtils, sets, strutils, tables, times]
 from std/unicode import toLower
-import ./[types, config, catalog, trust, provider, tools, skills, mcp, session, agent, brand, terminal_io, keybindings, editor, markdown, viewport, file_preview, utf8, release_info, herdr, program_status, workspace_diff, subagents, subagent_profiles, rewind, file_snapshots, taint, goal, plan_state, session_ops, turn_runner, headless, shell_tasks, doctor, memory, checkpoint]
+import ./[types, config, catalog, trust, provider, auth_wizard, tools, skills, mcp, session, agent, brand, terminal_io, keybindings, editor, markdown, viewport, file_preview, utf8, release_info, herdr, program_status, workspace_diff, subagents, subagent_profiles, rewind, file_snapshots, taint, goal, plan_state, session_ops, turn_runner, headless, shell_tasks, doctor, memory, checkpoint]
 
 import ./tui_dock
 export headless, tui_dock
@@ -1919,21 +1919,26 @@ proc runInteractiveRepl*(rt: AgentRuntime, initialPrompt = "", initialFiles: seq
             vp.printAboveDock("  " & styleSuccess("✓ Thinking level: ") & styleBold($res.value))
       of "/login":
         let loginParts = arg.splitWhitespace()
-        let prov = if loginParts.len > 0: loginParts[0] else: rt.currentModel.provider
+        let initialProv = if loginParts.len > 0: loginParts[0] else: ""
         suspendEditor()
         var savedMsg = ""
         var loginStatus = psError
         try:
           programStatus.report(psWaitAuth)
-          stdout.write("  " & styleBrand("Enter API key for '" & prov & "' (or !command / $ENV_VAR): "))
-          stdout.flushFile()
-          var k = ""
-          if readSecretTerminalLine(k) and k.strip().len > 0:
-            saveApiKeyCredential(rt.cfg.agentDir, prov, k.strip())
+          let wizRes = runInteractiveLoginWizard(rt.cfg, rt.providerRegistry, initialProv)
+          if wizRes.error.len > 0:
+            savedMsg = "  " & styleWarning("Login failed: " & oneLine(wizRes.error))
+          elif wizRes.completed:
             rt.cfg.auth = loadAuthFile(rt.cfg.agentDir / "auth.json", rt.cfg.diagnostics)
+            rt.cfg.customProviders = loadModelsJson(rt.cfg.agentDir / "models.json", rt.cfg.diagnostics)
+            rt.providerRegistry = newProviderRegistry(rt.cfg, rt.providerRegistry.transport)
+            if wizRes.providerId.len > 0 and wizRes.modelId.len > 0:
+              discard opSetModel(rt, wizRes.providerId, wizRes.modelId, allowPatternFallback = true)
             rt.refreshStatusSnapshot()
             ed.modelItems = buildModelAutocompleteItems(rt)
-            savedMsg = "  " & styleSuccess("✓ Saved credential for '" & prov & "' in " & (rt.cfg.agentDir / "auth.json"))
+            let targetLabel = if wizRes.modelId.len > 0: wizRes.providerId & "/" & wizRes.modelId else: wizRes.providerId
+            let extra = if wizRes.isCustom: " (models.json + auth.json)" else: " (auth.json)"
+            savedMsg = "  " & styleSuccess("✓ Configured '" & targetLabel & "'" & extra)
             loginStatus = psDone
           else:
             loginStatus = psIdle

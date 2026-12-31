@@ -1,7 +1,7 @@
 # CLI entry point for `niya` coding agent (`niya`, `niya mcp ...`, `niya auth ...`).
 
-import std/[json, options, os, strutils, tables, uri]
-import ./niya/[runtime_factory, remote, types, config, trust, provider, tools, mcp, session, agent, terminal_io, tui, rpc, acp, serve, subagents, subagent_worker, file_snapshots, rewind, checkpoint, utf8, release_info, cli_options, doctor, shell_tasks]
+import std/[json, options, os, strutils, tables]
+import ./niya/[runtime_factory, remote, types, config, catalog, trust, provider, auth_wizard, tools, mcp, session, agent, terminal_io, tui, rpc, acp, serve, subagents, subagent_worker, file_snapshots, rewind, checkpoint, utf8, release_info, cli_options, doctor, shell_tasks]
 
 proc printCliHelp() =
   stdout.writeLine("""
@@ -101,17 +101,19 @@ proc hasHelpFlagBeforeDash(args: openArray[string]): bool =
 proc printAuthHelp() =
   stdout.writeLine("""Usage:
   niya auth login [provider] [--api-key-stdin | --api-key <key>] [--agent-dir <dir>]
-                   [--model <id> [--thinking <level>] [--base-url <url>]]
+                   [--model <id> [--thinking <level>] [--base-url <url>] [--api <wire-api>]]
   niya auth logout <provider> [--agent-dir <dir>]
   niya auth status <provider> [--json] [--agent-dir <dir>]
   niya auth check --provider <provider> [--json] [--agent-dir <dir>]
 
 Options:
-      --provider <name>   Provider ID (may also be passed positionally)
+      --provider <name>   Provider ID (may also be passed positionally; `gemini` maps to `google`)
       --api-key <key>     API key value (or !command / $ENV_VAR); prompts securely if omitted
       --model <id>        Save this provider and model as defaults
       --thinking <level>  Save default reasoning level with --model
-      --base-url <url>    Add a new OpenAI-compatible provider with --model
+      --base-url <url>    Add a new custom provider with --model
+      --api <wire-api>    Wire API for custom provider: openai-completions (default), openai-responses,
+                          anthropic-messages, google-generative-ai
       --api-key-stdin     Read one literal API key from piped stdin
       --json              Emit machine-readable JSON for `check` or `status`
       --agent-dir <dir>   Override ~/.niya/agent directory""")
@@ -200,7 +202,7 @@ proc runAuthSubcommand(args: seq[string]): int =
   var providerId = ""
   var explicitKey = ""
   var keyFromStdin = false
-  var modelId, thinking, baseUrl = ""
+  var modelId, thinking, baseUrl, wireApi = ""
   var asJson = false
   var agentDirOv = ""
 
@@ -214,6 +216,7 @@ proc runAuthSubcommand(args: seq[string]): int =
     of "--model": modelId = optionValue(args, i).strip()
     of "--thinking": thinking = optionValue(args, i).strip().toLowerAscii()
     of "--base-url": baseUrl = optionValue(args, i).strip()
+    of "--api": wireApi = optionValue(args, i).strip().toLowerAscii()
     of "--api-key":
       explicitKey = optionValue(args, i)
     of "--agent-dir":
@@ -227,10 +230,12 @@ proc runAuthSubcommand(args: seq[string]): int =
         raise newException(CliArgumentError, "Unexpected auth argument")
     inc i
 
-  if action != "login" and (explicitKey.len > 0 or modelId.len > 0 or thinking.len > 0 or baseUrl.len > 0):
+  if action != "login" and (explicitKey.len > 0 or modelId.len > 0 or thinking.len > 0 or baseUrl.len > 0 or wireApi.len > 0):
     raise newException(CliArgumentError, "Provider configuration options require login")
-  if modelId.len == 0 and (thinking.len > 0 or baseUrl.len > 0):
-    raise newException(CliArgumentError, "--thinking and --base-url require --model")
+  if modelId.len == 0 and (thinking.len > 0 or baseUrl.len > 0 or wireApi.len > 0):
+    raise newException(CliArgumentError, "--thinking, --base-url, and --api require --model")
+  if wireApi.len > 0 and wireApi notin ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"]:
+    raise newException(CliArgumentError, "Invalid --api wire protocol")
   if thinking.len > 0 and tryParseThinkingLevel(thinking).isNone:
     raise newException(CliArgumentError, "Invalid --thinking level")
   if keyFromStdin and (action != "login" or "--api-key" in args):
@@ -240,28 +245,25 @@ proc runAuthSubcommand(args: seq[string]): int =
 
   case action
   of "login":
-    if providerId.len == 0 and isInteractiveTerminal() and not keyFromStdin:
-      var choices: seq[string]
-      for name in reg.providers.keys:
-        choices.add(name)
-        stdout.writeLine("  " & $choices.len & ") " & name)
-      stdout.write("Provider number or ID: ")
-      stdout.flushFile()
-      if not readTerminalLine(providerId): return 1
-      providerId = providerId.strip()
-      for i, name in choices:
-        if providerId == $(i + 1):
-          providerId = name
-          break
+    if isInteractiveTerminal() and not keyFromStdin and explicitKey.len == 0 and
+        baseUrl.len == 0 and modelId.len == 0 and thinking.len == 0 and wireApi.len == 0:
+      let res = runInteractiveLoginWizard(cfg, reg, providerId)
+      if res.error.len > 0:
+        stderr.writeLine("Error: " & res.error)
+        return 1
+      if res.cancelled or not res.completed:
+        return 1
+      return 0
+    if providerId.len > 0 and baseUrl.len == 0:
+      let mapped = canonicalCatalogProvider(providerId)
+      if reg.providers.hasKey(mapped):
+        providerId = mapped
     if baseUrl.len > 0:
       if reg.providers.hasKey(providerId) or cfg.auth.hasKey(providerId):
         raise newException(CliArgumentError, "Use a new provider ID for a custom endpoint")
-      let endpoint = parseUri(baseUrl)
-      if endpoint.hostname.len == 0 or endpoint.username.len > 0 or endpoint.password.len > 0 or
-          endpoint.query.len > 0 or endpoint.anchor.len > 0 or
-          (endpoint.scheme != "https" and not (endpoint.scheme == "http" and
-            endpoint.hostname in ["localhost", "127.0.0.1", "::1"])):
-        raise newException(CliArgumentError, "Use HTTPS or loopback HTTP without credentials, query or fragment")
+      let urlErr = validateCustomBaseUrl(baseUrl)
+      if urlErr.len > 0:
+        raise newException(CliArgumentError, urlErr)
     if providerId.len == 0:
       stderr.writeLine("Usage: niya auth login <provider> [--api-key-stdin | --api-key <key>]")
       return 1
@@ -283,7 +285,8 @@ proc runAuthSubcommand(args: seq[string]): int =
       stderr.writeLine("Error: empty API key")
       return 1
     if baseUrl.len > 0:
-      addCustomEndpoint(cfg.agentDir, providerId, modelId, baseUrl)
+      let effApi = if wireApi.len > 0: wireApi else: "openai-completions"
+      addCustomEndpoint(cfg.agentDir, providerId, modelId, baseUrl, api = effApi)
     saveApiKeyCredential(cfg.agentDir, providerId, keyVal)
     if modelId.len > 0 and not saveDefaultModelInSettings(cfg.agentDir, providerId, modelId, thinking):
       stderr.writeLine("Credential saved, but settings.json could not be updated")

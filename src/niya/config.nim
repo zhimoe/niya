@@ -759,6 +759,25 @@ proc removeStoredCredential*(agentDir, providerId: string): bool =
   writeFileAtomic(authPath, parsed.get.pretty() & "\n", mode0600 = true)
   true
 
+proc buildCustomModelNode(modelId: string, contextWindow, maxTokens: int,
+                          vision, reasoning: bool): JsonNode =
+  let ctx = if contextWindow > 0: contextWindow else: 128_000
+  let maxOut = if maxTokens > 0: maxTokens else: 16_384
+  %*{
+    "id": modelId,
+    "name": modelId,
+    "reasoning": reasoning,
+    "input": (if vision: %*["text", "image"] else: %*["text"]),
+    "contextWindow": ctx,
+    "maxTokens": maxOut,
+    "cost": {
+      "input": 0.0,
+      "output": 0.0,
+      "cacheRead": 0.0,
+      "cacheWrite": 0.0
+    }
+  }
+
 proc addCustomEndpoint*(agentDir, providerId, modelId, baseUrl: string,
                         api = "openai-completions", contextWindow = 0, maxTokens = 0,
                         vision = true, reasoning = false) =
@@ -772,11 +791,86 @@ proc addCustomEndpoint*(agentDir, providerId, modelId, baseUrl: string,
   if not root.hasKey("providers"): root["providers"] = newJObject()
   if root["providers"].kind != JObject or root["providers"].hasKey(providerId):
     raise newException(IOError, "Cannot add provider to models.json")
-  var modelNode = %*{"id": modelId, "reasoning": reasoning, "input": (if vision: %*["text", "image"] else: %*["text"])}
-  if contextWindow > 0: modelNode["contextWindow"] = %contextWindow
-  if maxTokens > 0: modelNode["maxTokens"] = %maxTokens
-  root["providers"][providerId] = %*{"api": api, "baseUrl": baseUrl, "models": [modelNode]}
+  let modelNode = buildCustomModelNode(modelId, contextWindow, maxTokens, vision, reasoning)
+  root["providers"][providerId] = %*{
+    "name": providerId,
+    "api": api,
+    "baseUrl": baseUrl,
+    "models": [modelNode]
+  }
   writeFileAtomic(path, root.pretty() & "\n", mode0600 = true)
+
+proc upsertCustomEndpoint*(agentDir, providerId, modelId, baseUrl: string,
+                           api = "openai-completions", contextWindow = 0, maxTokens = 0,
+                           vision = true, reasoning = false) =
+  ## Create or update a custom provider entry in ~/.niya/agent/models.json, preserving other models.
+  let pid = providerId.strip()
+  let mid = modelId.strip()
+  let urlStr = baseUrl.strip()
+  if pid.len == 0 or mid.len == 0 or urlStr.len == 0:
+    raise newException(ValueError, "Custom provider requires providerId, baseUrl, and modelId")
+  let path = agentDir / "models.json"
+  let parsed = loadJsonObjectStrict(path)
+  if parsed.isNone:
+    raise newException(IOError, "Cannot update invalid models.json")
+  let root = parsed.get
+  if not root.hasKey("providers") or root["providers"].kind != JObject:
+    root["providers"] = newJObject()
+  let provs = root["providers"]
+  let modelNode = buildCustomModelNode(mid, contextWindow, maxTokens, vision, reasoning)
+  if provs.hasKey(pid) and provs[pid].kind == JObject:
+    let entry = provs[pid]
+    entry["api"] = %api
+    entry["baseUrl"] = %urlStr
+    if not entry.hasKey("name") or entry["name"].kind != JString or entry["name"].getStr().len == 0:
+      entry["name"] = %pid
+    if not entry.hasKey("models") or entry["models"].kind != JArray:
+      entry["models"] = newJArray()
+    var found = false
+    for existing in entry["models"].items:
+      if existing.kind == JObject and existing{"id"}.getStr("") == mid:
+        found = true
+        break
+    if not found:
+      entry["models"].add(modelNode)
+  else:
+    provs[pid] = %*{
+      "name": pid,
+      "api": api,
+      "baseUrl": urlStr,
+      "models": [modelNode]
+    }
+  writeFileAtomic(path, root.pretty() & "\n", mode0600 = true)
+
+proc validateModelsJsonFile*(path: string): string =
+  ## Validate models.json syntax and basic provider/model schema. Returns "" when valid.
+  if not fileExists(path):
+    return "models.json does not exist"
+  let root = try:
+      parseJson(stripUtf8Bom(readFile(path)))
+    except CatchableError as e:
+      return "Invalid JSON: " & e.msg
+  if root.kind != JObject:
+    return "Root of models.json must be a JSON object"
+  if not root.hasKey("providers") or root["providers"].kind != JObject:
+    return "models.json must contain a 'providers' object"
+  const ValidApis = ["openai-completions", "openai-responses", "azure-openai-responses",
+                     "anthropic-messages", "google-generative-ai"]
+  for pid, pnode in root["providers"].pairs:
+    if pnode.kind != JObject:
+      return "Provider '" & pid & "' must be a JSON object"
+    if pnode.hasKey("api"):
+      if pnode["api"].kind != JString or pnode["api"].getStr().strip() notin ValidApis:
+        return "Provider '" & pid & "' has invalid api (expected one of: " & ValidApis.join(", ") & ")"
+    if pnode.hasKey("baseUrl") and pnode["baseUrl"].kind != JString:
+      return "Provider '" & pid & "' baseUrl must be a string"
+    if pnode.hasKey("models"):
+      if pnode["models"].kind != JArray:
+        return "Provider '" & pid & "' models must be an array"
+      for i, mnode in pnode["models"].elems:
+        if mnode.kind != JObject or mnode{"id"}.getStr("").strip().len == 0:
+          return "Provider '" & pid & "' models[" & $i & "] must be an object with a non-empty 'id'"
+  ""
 
 proc saveDefaultModelInSettings*(agentDir, providerId, modelId: string, thinking = ""): bool =
   ## Persist `defaultProvider` and `defaultModel` into ~/.niya/agent/settings.json while preserving existing keys.
@@ -944,7 +1038,7 @@ proc parseModelEntry(providerId, providerApi, providerBaseUrl: string, providerC
     thinkingLevelMap: parseThinkingLevelMap(node{"thinkingLevelMap"})
   ))
 
-proc loadModelsJson(path: string, diagnostics: var seq[string]): Table[string, ProviderConfig] =
+proc loadModelsJson*(path: string, diagnostics: var seq[string]): Table[string, ProviderConfig] =
   ## Load custom and overridden providers from ~/.niya/agent/models.json.
   result = initTable[string, ProviderConfig]()
   let parsed = readJsonFileSafe(path, diagnostics)

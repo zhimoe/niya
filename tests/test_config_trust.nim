@@ -1,7 +1,7 @@
 # Unit tests for Niya configuration loading, value interpolation, project trust, and runtime security policy.
 
-import std/[json, options, os, osproc, strtabs, strutils, tables, unittest]
-import ../src/niya/[types, config, trust, agent, sandbox]
+import std/[json, options, os, osproc, sequtils, strtabs, strutils, tables, unittest]
+import ../src/niya/[types, config, trust, agent, sandbox, provider, auth_wizard]
 
 proc makeTempTestDir(prefix: string): string =
   result = getTempDir() / ("niya_test_" & prefix & "_" & $nowUnixMs())
@@ -566,3 +566,105 @@ suite "Config, Auth, Models, and Trust Security":
       expect CatchableError:
         saveProjectTrust(root, root, some(true))
       check readFile(root / "trust.json") == damaged
+
+  test "standardized login wizard exposes 4 primary providers + Other and persists custom provider + editor validation":
+    let root = makeTempTestDir("auth_wizard_test")
+    defer: removeDir(root)
+    let agentDir = root / "agent"
+    createDir(agentDir)
+
+    proc makeScriptedIO(lines, secrets: seq[string], editorFn: proc(p: string): int = nil): tuple[io: LoginWizardIO, outputs: ref seq[string]] =
+      var lineIdx = 0
+      var secIdx = 0
+      let captured = new(seq[string])
+      captured[] = @[]
+      let lcopy = lines
+      let scopy = secrets
+      let edProc =
+        if editorFn != nil:
+          editorFn
+        else:
+          proc(p: string): int = 0
+      let io = LoginWizardIO(
+        readLine: proc(prompt: string, outLine: var string): bool =
+          captured[].add(prompt)
+          if lineIdx >= lcopy.len: return false
+          outLine = lcopy[lineIdx]
+          inc lineIdx
+          true,
+        readSecret: proc(prompt: string, outLine: var string): bool =
+          captured[].add(prompt)
+          if secIdx >= scopy.len: return false
+          outLine = scopy[secIdx]
+          inc secIdx
+          true,
+        writeLine: proc(msg: string) =
+          captured[].add(msg),
+        openEditor: edProc
+      )
+      (io, captured)
+
+    # 1. Selecting 3 (Gemini) maps to canonical "google"
+    block geminiMenu:
+      let cfg = loadConfigBundle(root, agentDir, projectTrusted = false, loadContext = false)
+      let reg = newProviderRegistry(cfg)
+      let (io, outBuf) = makeScriptedIO(@["3", ""], @["sk-gemini-test"])
+      let res = runInteractiveLoginWizard(cfg, reg, "", io)
+      check res.completed
+      check not res.isCustom
+      check res.providerId == "google"
+      check res.modelId == "gemini-4-neon"
+      check PrimaryLoginProviders.len == 4
+      check outBuf[].anyIt("5) Other (custom provider)" in it)
+      let authJson = parseJson(readFile(agentDir / "auth.json"))
+      check authJson["google"]["key"].getStr() == "sk-gemini-test"
+
+    # 2. Selecting 5 (Other) prompts wire API, base URL, API key, model ID, writes auth.json + models.json, and opens editor with rollback on invalid JSON
+    block otherWithEditorRollback:
+      let cfg = loadConfigBundle(root, agentDir, projectTrusted = false, loadContext = false)
+      let reg = newProviderRegistry(cfg)
+      var editCalls = 0
+      let (io, _) = makeScriptedIO(
+        @["5", "my-gateway", "2", "https://gateway.example.com/v1", "custom-coder", "y", "d"],
+        @["sk-custom-secret"],
+        proc(path: string): int =
+          inc editCalls
+          # Simulate user breaking JSON in editor
+          writeFile(path, "{broken json")
+          0
+      )
+      let res = runInteractiveLoginWizard(cfg, reg, "", io)
+      check res.completed
+      check res.isCustom
+      check res.providerId == "my-gateway"
+      check res.modelId == "custom-coder"
+      check editCalls == 1
+      # Snapshot was restored so models.json stays valid!
+      check validateModelsJsonFile(agentDir / "models.json").len == 0
+      let modelsJson = parseJson(readFile(agentDir / "models.json"))
+      let prov = modelsJson["providers"]["my-gateway"]
+      check prov["api"].getStr() == "openai-responses"
+      check prov["baseUrl"].getStr() == "https://gateway.example.com/v1"
+      check prov["models"][0]["id"].getStr() == "custom-coder"
+      check prov["models"][0]["contextWindow"].getInt() == 128000
+      check not prov.hasKey("apiKey")
+      let authJson = parseJson(readFile(agentDir / "auth.json"))
+      check authJson["my-gateway"]["key"].getStr() == "sk-custom-secret"
+
+    # 3. Direct custom ID (e.g. `niya auth login ollama`) prompts baseUrl & allows keyless localhost
+    block directCustomLocalhost:
+      let cfg = loadConfigBundle(root, agentDir, projectTrusted = false, loadContext = false)
+      let reg = newProviderRegistry(cfg)
+      let (io, _) = makeScriptedIO(
+        @["1", "http://127.0.0.1:11434/v1", "qwen2.5-coder:32b", "n"],
+        @[""]
+      )
+      let res = runInteractiveLoginWizard(cfg, reg, "ollama", io)
+      check res.completed
+      check res.isCustom
+      check res.providerId == "ollama"
+      check res.modelId == "qwen2.5-coder:32b"
+      let modelsJson = parseJson(readFile(agentDir / "models.json"))
+      check modelsJson["providers"]["ollama"]["baseUrl"].getStr() == "http://127.0.0.1:11434/v1"
+      let authJson = parseJson(readFile(agentDir / "auth.json"))
+      check not authJson.hasKey("ollama")

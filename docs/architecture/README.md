@@ -71,6 +71,7 @@ Git worktree isolation starts from the parent's committed `HEAD`. Niya removes u
 | `src/niya/trust.nim` | Resolve project trust and enforce workspace and command permissions. |
 | `src/niya/types.nim` | Define messages, content blocks, stream events, and Pi v3 JSON codecs. |
 | `src/niya/provider.nim` | Register provider adapters, stream SSE responses, resolve credentials, and retry eligible requests. |
+| `src/niya/auth_wizard.nim` | Shared interactive login and custom provider setup wizard (4 primary providers + Other, `$EDITOR` validation/rollback) for CLI and TUI. |
 | `src/niya/tools.nim` | Register workspace tools and handle file edits, shell execution, search, and deferred tool discovery. `write`/`edit` return raw before/after mutations for snapshots; `edit` accepts `files` for atomic multi-file precheck and rollback; foreground shell output spills to a private file with a bounded preview. Shell and user shell environments add `AGENT_BROWSER_*` variables and `<agent-dir>/bin` on `PATH` through `browser.nim`. |
 | `src/niya/browser.nim` | Discover Chrome/Chromium/Edge and the `agent-browser` CLI, detect remote debugging ports, build persistent-profile/CDP/auto-connect/isolated environment, authorize connections, manage the dedicated login window and profile reset, and serialize status/config for doctor, RPC, HTTP, and SDK. |
 | `src/niya/process_io.nim` | Spawn subprocesses, drain their pipes, apply cancellation and timeouts, and support streamed capture without retaining the full output. |
