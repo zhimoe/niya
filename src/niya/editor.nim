@@ -1102,8 +1102,8 @@ proc wrapUserPrompt*(displayText: string, width: int): seq[string] =
   for line in stripAnsi(displayText).replace("\r\n", "\n").split('\n'):
     result.add(wrapAnsiText(line, width, firstIndent = "  ", contIndent = "  "))
 
-# Unified status line shared with mote/jig/ris:
-#   ● <mode> · <model>[:<effort>] · <cwd> (<branch>)    ctx N% · ↑in ↓out tok
+# Unified status line shared with Mote and Angus:
+#   ▪ <mode> · <model>[:<effort>] · <cwd> (<branch>)    ctx N% · ↑in ↓out tok
 
 proc statusJoin(parts: seq[string]): string =
   var kept: seq[string] = @[]
@@ -1115,7 +1115,7 @@ proc statusJoin(parts: seq[string]): string =
 proc statusModeStyled(modeLabel: string): string =
   let raw = modeLabel.strip().toLowerAscii()
   let mode = if raw.len > 0: raw else: "auto"
-  let text = "● " & mode
+  let text = "▪ " & mode
   case mode
   of "plan": styleBold(styleTool(text))
   of "yolo": styleBold(styleWarning(text))
@@ -1240,9 +1240,10 @@ proc renderEditorFrame*(ed: InputEditor, status: EditorStatusInfo, termCols: int
     let hintStr = if searching:
       "Type to filter · Ctrl+R older · Enter recall · Esc cancel"
     elif status.workingStatus.len > 0:
-      "Type a message…"
+      when defined(windows): "Type to steer · Ctrl+Q queues follow-up"
+      else: "Type to steer · Alt+Enter queues follow-up"
     else:
-      "Ask anything · /commands · @file · !shell · Ctrl+J newline"
+      "Ask anything · / commands · @file · !shell · Ctrl+J newline"
     let placeholder = styleHint(hintStr)
     let clippedHint = truncateVisible(placeholder, max(8, contentWidth - 2))
     let cursorBlock = if colorsActive(): "\x1b[7m \x1b[27m" else: "▏"
@@ -1273,8 +1274,8 @@ proc renderEditorFrame*(ed: InputEditor, status: EditorStatusInfo, termCols: int
     result.add(padding)
     if not caret.isNil: inc caret[].row
 
-  # Unified status line shared with mote/jig/ris:
-  # Left:  ● <mode> · <model>[:<effort>] · <cwd> (<branch>) [status badges]
+  # Unified status line shared with Mote and Angus:
+  # Left:  ▪ <mode> · <model>[:<effort>] · <cwd> (<branch>) [status badges]
   # Right: ctx N% · ↑in ↓out tok (no cost)
   let modeLabel = if status.modeLabel.len > 0: status.modeLabel else: "auto"
   let modeStyled = statusModeStyled(modeLabel)

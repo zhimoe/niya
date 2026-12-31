@@ -109,7 +109,7 @@ suite "TUI Layout, Multi-line Input Editor, and Terminal Markdown Renderer":
     ), 80)
     check frame.len == 5
     let footer = stripAnsi(frame[^1])
-    check "● auto" in footer
+    check "▪ auto" in footer
     check "claude-sonnet-4-6:high" in footer
     check "$" notin footer
 
@@ -593,7 +593,7 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
     check frame.len == 16
     let tail = stripAnsi(frame[^1])
     check "local-model" in tail
-    check "● auto" in tail
+    check "▪ auto" in tail
     check "ctx 12%" in tail
     check stripAnsi(frame[^3]).strip() == "draft prompt"
     for row in frame[^4 .. ^2]:
@@ -639,7 +639,7 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
       runningShellTasks: 2
     )
     let full = stripAnsi(renderEditorFrame(ed, status, 120)[^1])
-    check "● auto" in full
+    check "▪ auto" in full
     check "deepseek-flash:high" in full
     check "/workspace/project (main)" in full
     check "2 bg" in full
@@ -649,22 +649,22 @@ suite "Fixed-layout transcript viewport (pinned dock, scrollback, sticky headers
 
     var yolo = status
     yolo.modeLabel = "yolo"
-    check "● yolo" in stripAnsi(renderEditorFrame(ed, yolo, 120)[^1])
+    check "▪ yolo" in stripAnsi(renderEditorFrame(ed, yolo, 120)[^1])
     var plan = status
     plan.modeLabel = "plan"
-    check "● plan" in stripAnsi(renderEditorFrame(ed, plan, 120)[^1])
+    check "▪ plan" in stripAnsi(renderEditorFrame(ed, plan, 120)[^1])
 
     for width in [120, 80, 60, 50, 40, 30]:
       for row in renderEditorFrame(ed, status, width):
         check visibleWidth(row) <= width
       let footer = stripAnsi(renderEditorFrame(ed, status, width)[^1])
-      check "● auto" in footer
+      check "▪ auto" in footer
       check "deepseek-flash:high" in footer
     let medium = stripAnsi(renderEditorFrame(ed, status, 50)[^1])
     check "ctx 12%" in medium
     check "↑" notin medium
     let minimal = stripAnsi(renderEditorFrame(ed, status, 30)[^1])
-    check "● auto" in minimal
+    check "▪ auto" in minimal
 
   test "Screen selection copies displayed Chinese, combining marks, and draft text without ANSI":
     let prevColors = colorsActive()
