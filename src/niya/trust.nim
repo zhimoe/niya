@@ -62,6 +62,7 @@ type
     workspaceReadsOnly*: bool
     noNetwork*: bool
     turnTainted*: bool
+    searchLinks: HashSet[string]
     rules*: PermissionRules
     sessionOutputDirs: Table[string, tuple[device: DeviceId, file: FileId]]
     sessionFetchOrigins*: HashSet[string]
@@ -80,6 +81,25 @@ proc resetSessionPermissions*(policy: SecurityPolicy) =
   policy.sessionOutputDirs.clear()
   policy.sessionFetchOrigins.clear()
   policy.turnTainted = false
+  policy.searchLinks.clear()
+
+proc beginWebTurn*(policy: SecurityPolicy) =
+  if policy.isNil: return
+  acquire(policy.grantLock)
+  defer: release(policy.grantLock)
+  policy.turnTainted = false
+  policy.searchLinks.clear()
+
+proc rememberSearchLink*(policy: SecurityPolicy, link: string) =
+  # Only URLs parsed from result fields, never snippets or model text.
+  if policy.isNil or link.len > 2048 or not link.startsWith("https://") or
+      link.contains({'?', '#', '@', '\\', chr(0)..chr(32), chr(127)}): return
+  let host = link[8..^1].split('/', 1)[0]
+  if '.' notin host or host[^1] notin Letters or
+      not host.allCharsInSet(Letters + Digits + {'.', '-'}): return
+  acquire(policy.grantLock)
+  defer: release(policy.grantLock)
+  if policy.searchLinks.len < 256: policy.searchLinks.incl(link)
 
 proc webFetchOrigin*(rawUrl: string): string =
   ## Normalize an HTTP(S) URL to canonical `scheme://host[:port]` (dropping default ports 80/443 and trailing dots).
@@ -500,6 +520,7 @@ proc checkNetworkAccess*(policy: SecurityPolicy, toolKind, target: string,
     block:
       acquire(policy.grantLock)
       defer: release(policy.grantLock)
+      if policy.mode == smAuto and target in policy.searchLinks: return ""
       if origin.len > 0 and origin in policy.sessionFetchOrigins: return ""
     let prompt = if promptOverride.isNil: policy.prompt else: promptOverride
     if not prompt.isNil:

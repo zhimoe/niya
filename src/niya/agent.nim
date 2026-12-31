@@ -1529,6 +1529,7 @@ proc runPrompt*(
   literalPrompt = false
 ): AgentMessage =
   ## Submit a user prompt and run the agent tool-calling loop to completion.
+  rt.security.beginWebTurn()
   let turnAbort = if abort.isNil: newAbortFlag() else: abort
   let previousIdle = turnAbort.onIdle
   let runStarted = getMonoTime()

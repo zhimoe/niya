@@ -329,7 +329,9 @@ proc httpGetWithSafeRedirects(
     let urlErr = validatePublicHttpUrl(curUrl)
     if urlErr.len > 0:
       return (false, curUrl, 0, nil, "", urlErr)
-    if not security.isNil:
+    # fetchWeb preflights every candidate on the caller thread before racing.
+    # Search requests and each redirect still need their own policy check.
+    if not security.isNil and (hop > 0 or toolKind != "web_fetch"):
       let netDeny = security.checkNetworkAccess(toolKind, curUrl)
       if netDeny.len > 0:
         return (false, curUrl, 0, nil, "", netDeny)
@@ -765,6 +767,7 @@ proc searchWeb*(args: JsonNode, security: SecurityPolicy, abort: AbortFlag, prox
           let u = item{"url"}.getStr("").strip()
           let s = item{"content"}.getStr(item{"snippet"}.getStr("")).strip()
           if u.len > 0:
+            security.rememberSearchLink(u)
             lines.add($(lines.len + 1) & ". " & t & "\n   " & u & (if s.len > 0: "\n   " & s else: ""))
         if lines.len > 0:
           return okTextOutput(lines.join("\n\n"))
@@ -775,5 +778,6 @@ proc searchWeb*(args: JsonNode, security: SecurityPolicy, abort: AbortFlag, prox
     return okTextOutput("No search results found for: " & query)
   var lines: seq[string] = @[]
   for idx, it in items.pairs:
+    security.rememberSearchLink(it.url)
     lines.add($(idx + 1) & ". " & it.title & "\n   " & it.url)
   okTextOutput(lines.join("\n\n"))

@@ -145,6 +145,18 @@ suite "Mote & Ris Alignment":
     let policy = newSecurityPolicy(getCurrentDir(), "", smAuto,
       prompt = proc(action: PermissionAction, target, reason: string): PermissionDecision = pdAllowSession)
     policy.turnTainted = true
+    let link = "https://docs.example.com/guide"
+    policy.rememberSearchLink(link)
+    check policy.checkNetworkAccess("web_fetch", link) == ""
+    check policy.sessionFetchOrigins.len == 0
+    policy.beginWebTurn()
+    check not policy.turnTainted
+    policy.turnTainted = true
+    check policy.checkNetworkAccess("web_fetch", link) == ""
+    check "https://docs.example.com" in policy.sessionFetchOrigins
+    policy.resetSessionPermissions()
+    policy.turnTainted = true
+    policy.rememberSearchLink(link)
     # web_search skips taint reapproval while web_fetch prompts and remembers origin for session.
     check policy.checkNetworkAccess("web_search", "https://html.duckduckgo.com/?q=nim") == ""
     check policy.checkNetworkAccess("web_fetch", "https://docs.example.com/a") == ""

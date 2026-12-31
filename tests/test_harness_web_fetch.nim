@@ -1,5 +1,5 @@
 import std/[httpclient, json, options, os, strutils, tables, unittest]
-import ../src/niya/[config, mcp, prompt, tools, types]
+import ../src/niya/[config, mcp, prompt, tools, trust, types]
 
 suite "niya harness improvements":
   test "system prompt includes task judgment and runtime metadata":
@@ -252,6 +252,20 @@ suite "niya harness improvements":
       if url.startsWith("https://public.example/loop/"):
         return RawHttpFetchResult(status: 302, headers: newHttpHeaders({"Location": "/loop/next"}))
       RawHttpFetchResult(status: 500, headers: newHttpHeaders())
+
+    var prompts = 0
+    let policy = newSecurityPolicy(getCurrentDir(), "", smAuto,
+      prompt = proc(action: PermissionAction, target, reason: string): PermissionDecision =
+        inc prompts
+        pdAllow)
+    policy.turnTainted = true
+    let direct = fetchWeb(%*{"url": "https://public.example/v2/items.json"}, policy, nil, "", ssrfTransport)
+    check not direct.isError
+    check prompts == 1
+    policy.rememberSearchLink("https://public.example/rel-hop")
+    let redirected = fetchWeb(%*{"url": "https://public.example/rel-hop"}, policy, nil, "", ssrfTransport)
+    check not redirected.isError
+    check prompts == 2
 
     let blockedLocal = execWebFetchWithTransport(%*{"url": "https://public.example/go-local"}, nil, ssrfTransport)
     check blockedLocal.isError
